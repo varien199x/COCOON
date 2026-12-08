@@ -145,6 +145,45 @@ export function AlertIcon({ size = 16, className }: IconProps) {
   );
 }
 
+export function CocoonArchMark({ size = 22 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+    >
+      {/* Outer chiral architectural frame in primary ink */}
+      <polygon
+        points="12,2 21,7 21,17 12,22 3,17 3,7"
+        stroke="#eef4fb"
+        strokeWidth="1.5"
+      />
+      {/* Inner rotated azure facet + chiral diagonal axis */}
+      <polygon
+        points="12,6 17.5,12 12,18 6.5,12"
+        stroke="#38bdf8"
+        strokeWidth="1.5"
+      />
+      <line x1="12" y1="2" x2="12" y2="6" stroke="#38bdf8" strokeWidth="1.5" />
+      <line x1="12" y1="18" x2="12" y2="22" stroke="#38bdf8" strokeWidth="1.5" />
+      <rect x="10.75" y="10.75" width="2.5" height="2.5" fill="#eef4fb" />
+    </svg>
+  );
+}
+
+export function Reticle() {
+  return (
+    <>
+      <span className="bk tl" aria-hidden="true" />
+      <span className="bk tr" aria-hidden="true" />
+      <span className="bk bl" aria-hidden="true" />
+      <span className="bk br" aria-hidden="true" />
+    </>
+  );
+}
+
 export function CloseIcon({ size = 16, className }: IconProps) {
   return (
     <svg {...base(size, className)}>

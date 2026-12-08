@@ -4,12 +4,14 @@ import {
   AlertIcon,
   CheckIcon,
   CloseIcon,
+  CocoonArchMark,
   CopyIcon,
   DownloadIcon,
   KeyIcon,
   LockIcon,
   QrCodeIcon,
   RefreshIcon,
+  Reticle,
   SearchIcon,
   SendIcon,
   ShieldCheckIcon,
@@ -81,6 +83,11 @@ function formatTime(ts: number): string {
     second: '2-digit',
     hour12: false,
   });
+}
+
+function splitFingerprintLines(fp: string): [string, string] {
+  const parts = fp.split(':');
+  return [parts.slice(0, 4).join(':'), parts.slice(4).join(':')];
 }
 
 function compactWirePayload(payload: unknown): string {
@@ -661,15 +668,15 @@ export default function App() {
       <header className="telemetry-bar">
         <div className="brand-group">
           <span className="brand-mark">
-            <ShieldCheckIcon size={16} />
+            <CocoonArchMark size={22} />
           </span>
           <span className="brand-title">COCOON</span>
           <span className="brand-version">v2 · CNSA 2.0</span>
         </div>
 
         <div className="telemetry-metrics">
-          <div className="telemetry-chip" title="Active Cryptographic Suite">
-            <LockIcon size={13} />
+          <div className="telemetry-chip featured" title="Active Cryptographic Suite">
+            <span className="dot-atlas" aria-hidden="true" />
             <strong>{SUITE_ID}</strong>
           </div>
           <div className="telemetry-chip" title="Active Hybrid Rekey Epoch">
@@ -684,9 +691,14 @@ export default function App() {
             </strong>
           </div>
           <div className="telemetry-chip" title={connDetail}>
-            <span className={`status-dot ${connState}`} />
+            <span className={`dot-live ${connState}`} aria-hidden="true" />
             <strong>{connState.toUpperCase()}</strong>
           </div>
+        </div>
+
+        <div className="topbar-hairline" aria-hidden="true">
+          <span className="nub-l" />
+          <span className="nub-r" />
         </div>
       </header>
 
@@ -719,7 +731,8 @@ export default function App() {
                     Disconnect
                   </button>
                 ) : (
-                  <button className="btn btn-primary" onClick={handleConnect}>
+                  <button className="btn chip on reticle-host" onClick={handleConnect}>
+                    <Reticle />
                     Connect
                   </button>
                 )}
@@ -741,7 +754,10 @@ export default function App() {
             <div className="field">
               <label>ML-DSA-87 Identity Fingerprint (SHA-384)</label>
               <div className="fingerprint-box">
-                <span>{myFingerprint}</span>
+                <div className="fingerprint-lines">
+                  <span>{splitFingerprintLines(myFingerprint)[0]}</span>
+                  <span>{splitFingerprintLines(myFingerprint)[1]}</span>
+                </div>
                 <button
                   className="btn btn-icon"
                   title="Copy fingerprint"
@@ -865,7 +881,7 @@ export default function App() {
                     onChange={(e) => setPasteBundleText(e.target.value)}
                     placeholder='{"v":2,"userId":"...","dsaPubB64":"...","sigB64":"..."}'
                   />
-                  <button className="btn btn-primary" onClick={handleVerifyPastedBundle}>
+                  <button className="btn chip on" onClick={handleVerifyPastedBundle}>
                     Verify ML-DSA-87 Signature
                   </button>
                 </div>
@@ -888,34 +904,43 @@ export default function App() {
                       <strong>{peerBundle.userId}</strong> — ML-DSA-87 bundle verified
                       {peerOnline !== null ? (peerOnline ? ' (online)' : ' (offline)') : ''}
                     </div>
-                    <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11, marginTop: 2 }}>
-                      {peerFingerprint}
-                    </div>
+                    {peerFingerprint && (
+                      <div
+                        className="fingerprint-lines"
+                        style={{ fontFamily: 'var(--font-mono)', fontSize: 11, marginTop: 4 }}
+                      >
+                        <span>{splitFingerprintLines(peerFingerprint)[0]}</span>
+                        <span>{splitFingerprintLines(peerFingerprint)[1]}</span>
+                      </div>
+                    )}
                   </div>
                 </div>
 
-                <div className="btn-row">
+                <div className="btn-row cta-pad">
                   {isSessionActiveForPeer ? (
                     <button
-                      className="btn btn-primary"
+                      className="btn chip on reticle-host"
                       onClick={handleInitiateOrRekey}
                       disabled={connState !== 'connected'}
                     >
+                      <Reticle />
                       <RefreshIcon size={14} /> Rekey Epoch (E{(ratchetSnapshot?.epoch ?? 1) + 1})
                     </button>
                   ) : (
                     <button
-                      className="btn btn-success"
+                      className="btn chip on reticle-host"
                       onClick={handleInitiateOrRekey}
                       disabled={connState !== 'connected'}
                     >
+                      <Reticle />
                       <LockIcon size={14} /> Initiate Hybrid Handshake
                     </button>
                   )}
                 </div>
 
                 {safetyNumber && (
-                  <div className="safety-box">
+                  <div className="safety-box reticle-host">
+                    <Reticle />
                     <div className="card-header">
                       <span className="card-title">Safety Number (SHA-384)</span>
                       <button
@@ -934,7 +959,7 @@ export default function App() {
                       ))}
                     </div>
                     <button
-                      className={isSafetyVerified ? 'btn btn-success' : 'btn'}
+                      className={isSafetyVerified ? 'btn btn-mint' : 'btn'}
                       style={{ width: '100%' }}
                       onClick={toggleSafetyVerified}
                     >
@@ -967,7 +992,7 @@ export default function App() {
             </div>
 
             <button
-              className="btn"
+              className={inspectorOpen ? 'btn chip on' : 'btn'}
               onClick={() => setInspectorOpen((v) => !v)}
               aria-pressed={inspectorOpen}
             >
@@ -980,7 +1005,12 @@ export default function App() {
             <div className="chat-column">
               <div className="message-stream">
                 {messages.length === 0 ? (
-                  <div className="empty-state">
+                  <div className="empty-state reticle-host">
+                    <Reticle />
+                    <div className="empty-eyebrow">
+                      <span className="dot-atlas" aria-hidden="true" />
+                      FIPS 203 · FIPS 204 · HKDF-SHA-384
+                    </div>
                     <h3>Zero-Knowledge Post-Quantum Channel</h3>
                     <p>
                       Private keys live exclusively in volatile memory (zero secrets written to
@@ -1033,10 +1063,11 @@ export default function App() {
                   }
                 />
                 <button
-                  className="btn btn-primary"
+                  className="btn chip on reticle-host"
                   onClick={handleSendMessage}
                   disabled={!ratchetSnapshot || connState !== 'connected' || !draftMessage.trim()}
                 >
+                  <Reticle />
                   <SendIcon size={14} /> Send
                 </button>
               </div>
@@ -1085,18 +1116,7 @@ export default function App() {
                             </span>
                           </div>
                           <div className="wire-summary">{ev.summary}</div>
-                          {boundAad && (
-                            <div
-                              style={{
-                                fontSize: 10,
-                                color: 'var(--accent-blue)',
-                                marginBottom: 4,
-                                wordBreak: 'break-all',
-                              }}
-                            >
-                              AAD: {boundAad}
-                            </div>
-                          )}
+                          {boundAad && <div className="wire-aad">AAD: {boundAad}</div>}
                           <pre className="wire-pre">{compactWirePayload(ev.payload)}</pre>
                         </div>
                       );
@@ -1112,7 +1132,8 @@ export default function App() {
       {/* Identity QR & Signed Bundle Modal */}
       {modal === 'identity-qr' && (
         <div className="modal-backdrop" onClick={() => setModal(null)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-card reticle-host" onClick={(e) => e.stopPropagation()}>
+            <Reticle />
             <div className="modal-head">
               <h3>Signed Identity Bundle — {identity.userId}</h3>
               <button className="btn btn-icon" onClick={() => setModal(null)}>
@@ -1121,7 +1142,13 @@ export default function App() {
             </div>
             <div className="qr-frame">
               {qrDataUrl && <img src={qrDataUrl} alt="Identity verification QR code" />}
-              <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5 }}>{myFingerprint}</div>
+              <div
+                className="fingerprint-lines"
+                style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5, textAlign: 'center', color: 'var(--azure-hi)' }}
+              >
+                <span>{splitFingerprintLines(myFingerprint)[0]}</span>
+                <span>{splitFingerprintLines(myFingerprint)[1]}</span>
+              </div>
             </div>
             <div className="field">
               <label>ML-DSA-87 Signed Bundle JSON (ML-KEM-1024 + X25519 + Signature)</label>
@@ -1134,7 +1161,7 @@ export default function App() {
             </div>
             <div className="btn-row">
               <button
-                className="btn btn-primary"
+                className="btn chip on"
                 onClick={() => void copyText('bundle', JSON.stringify(myBundle))}
               >
                 {copiedFlag === 'bundle' ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
@@ -1148,7 +1175,8 @@ export default function App() {
       {/* Safety Number Compare QR Modal */}
       {modal === 'safety-qr' && safetyNumber && peerBundle && (
         <div className="modal-backdrop" onClick={() => setModal(null)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-card reticle-host" onClick={(e) => e.stopPropagation()}>
+            <Reticle />
             <div className="modal-head">
               <h3>Compare Safety Number with {peerBundle.userId}</h3>
               <button className="btn btn-icon" onClick={() => setModal(null)}>
@@ -1170,7 +1198,7 @@ export default function App() {
               </div>
             </div>
             <button
-              className={isSafetyVerified ? 'btn btn-success' : 'btn btn-primary'}
+              className={isSafetyVerified ? 'btn btn-mint' : 'btn chip on'}
               onClick={() => {
                 toggleSafetyVerified();
                 setModal(null);
@@ -1186,7 +1214,8 @@ export default function App() {
       {/* Export Encrypted Vault Modal */}
       {modal === 'vault-export' && (
         <div className="modal-backdrop" onClick={() => setModal(null)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-card reticle-host" onClick={(e) => e.stopPropagation()}>
+            <Reticle />
             <div className="modal-head">
               <h3>Export Encrypted Identity Vault</h3>
               <button className="btn btn-icon" onClick={() => setModal(null)}>
@@ -1211,7 +1240,7 @@ export default function App() {
               <div className={`notice ${vaultStatus.kind}`}>{vaultStatus.msg}</div>
             )}
             <button
-              className="btn btn-primary"
+              className="btn chip on"
               disabled={vaultBusy || vaultPassphrase.length < 8}
               onClick={() => void handleExportVault()}
             >
@@ -1225,7 +1254,8 @@ export default function App() {
       {/* Import Encrypted Vault Modal */}
       {modal === 'vault-import' && (
         <div className="modal-backdrop" onClick={() => setModal(null)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-card reticle-host" onClick={(e) => e.stopPropagation()}>
+            <Reticle />
             <div className="modal-head">
               <h3>Import Encrypted Identity Vault</h3>
               <button className="btn btn-icon" onClick={() => setModal(null)}>
@@ -1261,7 +1291,7 @@ export default function App() {
               <div className={`notice ${vaultStatus.kind}`}>{vaultStatus.msg}</div>
             )}
             <button
-              className="btn btn-primary"
+              className="btn chip on"
               disabled={vaultBusy || !vaultImportText.trim() || !vaultPassphrase}
               onClick={() => void handleImportVault()}
             >
