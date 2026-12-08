@@ -1,67 +1,115 @@
-# COCOON  E2E Secure Messenger (MVP)
+# COCOON v2 — Post-Quantum Hybrid E2E Messenger
 
-![](https://i.imgur.com/zsLK6Fh.png)
+Auditable, zero-knowledge end-to-end encrypted messenger aligned with **2027 CNSA 2.0** post-quantum guidelines: **X25519 + ML-KEM-1024** (NIST FIPS 203) hybrid key encapsulation, **ML-DSA-87** (NIST FIPS 204) identity bundles and relay challenge-response authentication, **HKDF-SHA-384** forward-secret symmetric ratcheting, **XChaCha20-Poly1305** AEAD with bound canonical AAD, strict replay-window enforcement, out-of-band Safety Numbers with QR verification, and **zero secret keys in `localStorage`**.
 
-Minimal endtoend encrypted chat for educational use. Two browser clients exchange public keys (manual/QR), derive a shared key via X25519, and encrypt messages with XChaCha20Poly1305. A dumb WebSocket relay forwards opaque ciphertextno plaintext or keys touch the server.
+## Architecture
 
-TL;DR: This is a simple TypeScript project for a basic chat app that uses end‑to‑end encryption, meaning only the people sending and receiving a message can read it. Your device turns the message into coded text using a key before sending, and the server just passes along that unreadable text; the other person’s device uses its key to turn it back into the original message. It’s meant for learning, not for serious secure communication.
+```
++----------------------------------------------+          +----------------------------------------------+
+|  Browser Client A (RAM-only CNSA 2.0 Keys)   |          |  Browser Client B (RAM-only CNSA 2.0 Keys)   |
+|  - ML-DSA-87 Identity & Signed Bundle        |          |  - ML-DSA-87 Identity & Signed Bundle        |
+|  - X25519 + ML-KEM-1024 Hybrid KEM           |          |  - X25519 + ML-KEM-1024 Hybrid KEM           |
+|  - HKDF-SHA-384 Ratchet + Replay Window (64) |          |  - HKDF-SHA-384 Ratchet + Replay Window (64) |
+|  - XChaCha20-Poly1305 + Bound Canonical AAD  |          |  - XChaCha20-Poly1305 + Bound Canonical AAD  |
++----------------------+-----------------------+          +-----------------------+----------------------+
+                       |                                                          |
+                       |   WSS/WS (ML-DSA-87 challenge-response auth +            |
+                       |   opaque 64 KiB max frames, zero plaintext)              |
+                       +----------------------------+-----------------------------+
+                                                    |
+                                  +-----------------v------------------+
+                                  |  Authenticated Zero-Knowledge Relay |
+                                  |  server/src/relay.ts                |
+                                  |  - 32B random challenge per socket  |
+                                  |  - ML-DSA-87 verify + key pinning   |
+                                  |  - Signed bundle discovery          |
+                                  |  - Rate limiter + 64 KiB frame cap  |
+                                  +------------------------------------+
+```
 
-> **NOT FOR PRODUCTION.** This is a learning artifact to show correct primitives and a documented threat model.
+## 2027 CNSA 2.0 / PQC Security Model
 
-## TL;DR
-- Client: React + libsodiumwrappers
-- Crypto: X25519 (ECDH)  BLAKE2b KDF  XChaCha20Poly1305 AEAD
-- Server: Node `ws` relay (no storage)
+| Layer | Primitive | Standard / Parameters | Role |
+|---|---|---|---|
+| **Hybrid KEM** | `X25519` + `ML-KEM-1024` | RFC 7748 + NIST FIPS 203 (32B + 1568B CT) | Protects against Harvest-Now-Decrypt-Later and classical or PQ breaks |
+| **KEM Combiner** | X-Wing-style `SHA3-256` | `SHA3-256("cocoon/v2/hybrid-kem/x25519-mlkem1024" \|\| ss_pq \|\| ss_cl \|\| ct_cl \|\| pk_cl)` | Domain-separated IND-CCA2 hybrid root secret (32B) |
+| **Identity & Auth** | `ML-DSA-87` | NIST FIPS 204 / CNSA 2.0 (2592B PK, 4627B Sig) | Signs identity bundles, handshakes, and relay challenges |
+| **Symmetric Ratchet** | `HKDF-SHA-384` | Separate canonical send/recv chains, zeroized per message | Per-message forward secrecy + bounded out-of-order window (`MAX_SKIP = 64`) |
+| **Post-Compromise Security** | Ephemeral Hybrid Rekey (`epoch + 1`) | Fresh `X25519 + ML-KEM-1024` encapsulation signed by `ML-DSA-87` | One-click epoch rotation invalidates stale epochs |
+| **Message AEAD** | `XChaCha20-Poly1305` | 24-byte random nonce + bound canonical AAD | Encrypts plaintext and authenticates `from\|to\|epoch\|seq\|senderIdHash` |
+| **Out-of-Band Verification** | Safety Number + QR | `SHA-384` over sorted `(dsaPubA, dsaPubB)` -> 12x5-digit blocks | Detects MITM identity key substitution |
+| **Key Custody** | Volatile RAM + Optional Vault | PBKDF2-SHA-384 (200,000 iters) + AES-256-GCM (WebCrypto) | Zero raw private keys in `localStorage` |
+
+## Threat Model
+
+**Defended against:**
+- **Harvest-Now-Decrypt-Later (HNDL):** Session root keys require breaking both `X25519` and `ML-KEM-1024`.
+- **Relay Identity Spoofing / Takeover:** Every WebSocket connection must sign a fresh 32-byte server challenge with `ML-DSA-87`. The relay pins `userId -> ML-DSA-87 public key`, rejecting takeover attempts with a different key.
+- **Relay Plaintext Inspection:** Relay only forwards opaque signed handshakes and `XChaCha20-Poly1305` ciphertexts. Use the built-in **Wire Inspector** to inspect raw frames, 24-byte nonces, 1568-byte ML-KEM ciphertexts, and bound AADs live.
+- **Replay, Reordering & Header Tampering:** Strict epoch/sequence tracking rejects duplicate frames, stale epochs, and out-of-window skips (`> 64`). Mutating any header field (`from`, `to`, `epoch`, `seq`, `senderIdHash`) breaks Poly1305 authentication without corrupting ratchet state.
+- **XSS Key Extraction via `localStorage`:** Private keys are never persisted to `localStorage`; they live in RAM and are zeroized on rotate/unmount, with opt-in passphrase-encrypted vault export/import.
+
+**Out of scope / residual risks:**
+- **Traffic Metadata:** The relay observes connection timing, IP addresses, frame sizes, and `userId` routing headers.
+- **Compromised Endpoint / Browser Runtime:** Malware or malicious extensions with live DOM/JS heap access can read RAM-resident state.
+- **Unverified First Contact:** Compare the 12x5-digit **Safety Number** (or QR code) out-of-band to prevent an active MITM during initial bundle exchange.
 
 ## Quickstart
-1. **Server**
+
+Requirements: Node.js 20+ (verified on Node 24).
+
+1. **Install dependencies:**
    ```bash
-   cd server
-   npm i
-   npm run dev
-   # listens on ws://localhost:8787
+   npm --prefix server install
+   npm --prefix app install
    ```
-2. **App**
+
+2. **Start the authenticated zero-knowledge relay:**
    ```bash
-   cd ../app
-   npm i
-   npm run dev
-   # open the printed local URL (e.g. http://localhost:5173)
+   npm run dev:relay
+   # listens on ws://0.0.0.0:8787
    ```
-3. Open **two** browser windows/tabs. Copy each tabs **User ID** and **Public Key** to the other. Set the other party as the recipient, type, send.
 
-## How it works
-- On first load, the client generates an X25519 keypair and stores it in `localStorage`.
-- You paste your peers public key to establish a shared key (ECDH  BLAKE2b KDF, contexttagged).
-- Messages are sealed with `XChaCha20Poly1305` (nonce + ciphertext), base64wrapped, and relayed via WebSocket to the recipient ID.
-- The relay performs no crypto and cannot decrypt (but sees metadata like sender/recipient IDs and timing).
+3. **Start the web client (in a second terminal):**
+   ```bash
+   npm run dev:app
+   # opens http://localhost:5173
+   ```
 
-## Threat model (v0)
-**Assumptions**
-- Keys are generated with a trusted libsodium RNG in a noncompromised browser.
-- Public keys are verified outofband (paste/QR). No automatic trust on first use.
+4. **Test an encrypted session:**
+   - Open two browser tabs at `http://localhost:5173`.
+   - Set distinct User IDs (e.g. `alice` and `bob`) and click **Connect** in each tab.
+   - In `alice`, lookup `bob` (or paste `bob`'s signed bundle JSON), click **Initiate Hybrid Handshake**, verify the matching 12x5-digit Safety Number, and exchange messages.
+   - Click **Rekey Epoch** to rotate to a fresh `X25519 + ML-KEM-1024` epoch, and toggle **Wire Inspector** to inspect the raw ciphertext and AAD crossing the relay.
 
-**What this defends**
-- Passive network observers (plaintext is never transmitted).
-- Relay compromise w.r.t. message contents (ciphertext only).
+## Verification & Tests
 
-**What it does NOT defend**
-- **Metadata privacy** (relay sees IDs, timing, sizes).
-- **Endpoint compromise** (malware/extension can read keys/messages).
-- **Active MITM** during key exchange if you dont verify the peer key outofband.
-- **Forward secrecy across sessions** (v0 uses static longlived keys; rotate manually per session for PFS).
+Run all unit, cryptographic tamper/replay, and live WebSocket E2E tests plus production builds:
 
-## Legal & ethical use
-- Educational/lab use on systems you control.
-- You are responsible for **complying with local laws on cryptography and export controls**.
-- Do not use to conceal illegal activity or violate organizational policies.
-- No warranty; security is not guaranteed.
+```bash
+npm --prefix app run test      # Hybrid KEM, ML-DSA-87 bundle/handshake, ratchet, AAD tamper, vault tests
+npm --prefix server run test   # Live WebSocket E2E: ML-DSA-87 auth, spoof rejection, hybrid handshake, rekey
+npm --prefix server run build  # TypeScript compile -> server/dist/relay.js
+npm --prefix app run build     # TypeScript strict check + Vite production bundle -> app/dist/
+```
 
-## Roadmap
-- Ephemeral session keys (X25519 ephemeral + rekey per conversation) for PFS.
-- Minimal deniability & doubleratchet.
-- Message authentication with sender identity keys.
-- Envelope versioning, attachments, and offline queueing.
+Or run everything from the repository root:
+
+```bash
+npm test
+npm run build
+```
+
+## Project Layout
+
+- `app/src/crypto/pqc.ts` — `ML-DSA-87`, `ML-KEM-1024`, `X25519`, X-Wing-style SHA3-256 combiner, signed bundles/handshakes, Safety Numbers.
+- `app/src/crypto/ratchet.ts` — `HKDF-SHA-384` symmetric chain ratchet, atomic tamper-safe receive, `MAX_SKIP = 64` replay window, epoch rekeying.
+- `app/src/crypto/envelope.ts` — `XChaCha20-Poly1305` AEAD with 24-byte nonces and bound canonical AAD.
+- `app/src/crypto/vault.ts` — WebCrypto `PBKDF2-SHA-384` (200k iterations) + `AES-256-GCM` encrypted backup vault.
+- `app/src/transport/ws.ts` — Managed WebSocket lifecycle with automatic `ML-DSA-87` challenge-response and wire-tap telemetry.
+- `app/src/App.tsx` — Dark cipher console UI with PQC telemetry strip, QR identity/safety modals, vault export/import, and live Wire Inspector.
+- `server/src/relay.ts` — Authenticated zero-knowledge WebSocket relay (`createRelayServer`), public-key pinning, rate limiting, and 64 KiB frame cap.
 
 ## License
-MIT (see `LICENSE`).
+
+MIT — see [LICENSE](LICENSE).

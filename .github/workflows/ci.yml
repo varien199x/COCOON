@@ -1,13 +1,22 @@
 name: ci
 on: [push, pull_request]
 jobs:
-  build:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
-          cache: 'npm'
-      - run: npm ci
-      - run: npm run build -ws
+          node-version: '22'
+      - name: Install server dependencies
+        run: npm --prefix server ci
+      - name: Install app dependencies
+        run: npm --prefix app ci
+      - name: Test crypto core (app)
+        run: npm --prefix app run test
+      - name: Test authenticated relay E2E (server)
+        run: npm --prefix server run test
+      - name: Build server
+        run: npm --prefix server run build
+      - name: Typecheck & build app
+        run: npm --prefix app run build

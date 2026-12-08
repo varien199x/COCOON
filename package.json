@@ -1,16 +1,12 @@
 {
-  "name": "echo",
+  "name": "cocoon-pqc-messenger",
+  "version": "2.0.0",
   "private": true,
-  "workspaces": ["app", "server"],
-  "engines": { "node": ">=20.10 <21" },
+  "description": "COCOON v2 — Post-Quantum Hybrid E2E Messenger (X25519 + ML-KEM-1024, ML-DSA-87, XChaCha20-Poly1305)",
   "scripts": {
-    "dev": "concurrently -n app,server -c auto \"npm --workspace app run dev\" \"npm --workspace server run dev\"",
-    "build": "npm -ws run build",
-    "typecheck": "npm -ws run typecheck || true",
-    "lint": "npm -ws run lint || true",
-    "format": "npm -ws run format || true"
-  },
-  "devDependencies": {
-    "concurrently": "^9.0.1"
+    "dev:relay": "npm --prefix server run dev",
+    "dev:app": "npm --prefix app run dev",
+    "build": "npm --prefix server run build && npm --prefix app run build",
+    "test": "npm --prefix app run test && npm --prefix server run test"
   }
 }

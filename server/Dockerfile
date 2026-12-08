@@ -1,8 +1,8 @@
-﻿FROM node:20-alpine
+﻿FROM node:22-alpine
 WORKDIR /app
 COPY package.json package-lock.json* ./
-RUN npm ci || npm i
+RUN npm ci
 COPY . .
 RUN npm run build
 EXPOSE 8787
-CMD ["npm","start"]
+CMD ["npm", "start"]

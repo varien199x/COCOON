@@ -1,20 +1,24 @@
 {
-  "name": "sentinel-relay",
-  "version": "0.1.0",
+  "name": "cocoon-relay",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "tsx src/relay.ts",
     "build": "tsc -p .",
-    "start": "node dist/relay.js"
+    "start": "node dist/relay.js",
+    "test": "vitest run"
   },
   "dependencies": {
-    "nanoid": "^5.0.7",
+    "@noble/hashes": "^1.8.0",
+    "@noble/post-quantum": "^0.4.1",
     "ws": "^8.18.0"
   },
   "devDependencies": {
-    "@types/ws": "^8.5.10",
-    "tsx": "^4.19.0",
-    "typescript": "^5.4.5"
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.13",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
   }
 }
