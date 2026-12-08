@@ -1,58 +1,52 @@
-# COCOON v2 — Post-Quantum Hybrid E2E Messenger
+# COCOON v3 — Meshtastic + TEE + Post-Quantum E2EE Messenger (No VPN)
 
-Auditable, zero-knowledge end-to-end encrypted messenger aligned with **2027 CNSA 2.0** post-quantum guidelines: **X25519 + ML-KEM-1024** (NIST FIPS 203) hybrid key encapsulation, **ML-DSA-87** (NIST FIPS 204) identity bundles and relay challenge-response authentication, **HKDF-SHA-384** forward-secret symmetric ratcheting, **XChaCha20-Poly1305** AEAD with bound canonical AAD, strict replay-window enforcement, out-of-band Safety Numbers with QR verification, and **zero secret keys in `localStorage`**.
+A daily-usable, zero-VPN, post-quantum end-to-end encrypted mesh messenger aligned with **2027 CNSA 2.0** standards (**X25519 + ML-KEM-1024** hybrid KEM, **ML-DSA-87** signatures, **HKDF-SHA-384** symmetric ratcheting, **XChaCha20-Poly1305** bound AAD), combined with **ML-DSA-87 TEE Remote Attestation**, **Direct P2P WebRTC DataChannels**, **Multi-Hop Sealed-Sender Gossip**, **230-Byte LoRa / Meshtastic MTU Framing**, **Zero-Knowledge Offline Store-and-Forward Mailbox**, and **Hardware-Bound Key Custody** — styled in the **Chiral Library v2** architectural design system.
 
 ## Architecture
 
 ```
-+----------------------------------------------+          +----------------------------------------------+
-|  Browser Client A (RAM-only CNSA 2.0 Keys)   |          |  Browser Client B (RAM-only CNSA 2.0 Keys)   |
-|  - ML-DSA-87 Identity & Signed Bundle        |          |  - ML-DSA-87 Identity & Signed Bundle        |
-|  - X25519 + ML-KEM-1024 Hybrid KEM           |          |  - X25519 + ML-KEM-1024 Hybrid KEM           |
-|  - HKDF-SHA-384 Ratchet + Replay Window (64) |          |  - HKDF-SHA-384 Ratchet + Replay Window (64) |
-|  - XChaCha20-Poly1305 + Bound Canonical AAD  |          |  - XChaCha20-Poly1305 + Bound Canonical AAD  |
-+----------------------+-----------------------+          +-----------------------+----------------------+
-                       |                                                          |
-                       |   WSS/WS (ML-DSA-87 challenge-response auth +            |
-                       |   opaque 64 KiB max frames, zero plaintext)              |
-                       +----------------------------+-----------------------------+
-                                                    |
-                                  +-----------------v------------------+
-                                  |  Authenticated Zero-Knowledge Relay |
-                                  |  server/src/relay.ts                |
-                                  |  - 32B random challenge per socket  |
-                                  |  - ML-DSA-87 verify + key pinning   |
-                                  |  - Signed bundle discovery          |
-                                  |  - Rate limiter + 64 KiB frame cap  |
-                                  +------------------------------------+
++---------------------------------------------------+       Direct P2P WebRTC DataChannel (ICE/STUN, 0-Hop, No VPN)       +---------------------------------------------------+
+|  Browser Peer A (RAM-Only / IndexedDB PRF Vault)  | <=================================================================> |  Browser Peer B (RAM-Only / IndexedDB PRF Vault)  |
+|  - ML-DSA-87 Identity, Bundles & #public-mesh     |                                                                     |  - ML-DSA-87 Identity, Bundles & #public-mesh     |
+|  - X25519 + ML-KEM-1024 Hybrid KEM + Epoch Rekey  |       Optional Multi-Hop Sealed-Sender Gossip / LoRa 230B MTU       |  - X25519 + ML-KEM-1024 Hybrid KEM + Epoch Rekey  |
+|  - HKDF-SHA-384 Ratchet + Replay Window (64)      | < - - - - - - - - - - - - [Intermediate Peer] - - - - - - - - - - > |  - HKDF-SHA-384 Ratchet + Replay Window (64)      |
+|  - XChaCha20-Poly1305 Messages + File Attachments |                                                                     |  - XChaCha20-Poly1305 Messages + File Attachments |
++-------------------------+-------------------------+                                                                     +-------------------------+-------------------------+
+                          |                                                                                                                         |
+                          |   WSS/WS: TEE Remote Attestation Quote (ML-DSA-87 + PCR0/MRTD) -> ML-DSA-87 Challenge-Response                          |
+                          +--------------------------------------------------------+----------------------------------------------------------------+
+                                                                                   |
+                                                                +------------------v------------------+
+                                                                |  TEE-Attested Zero-Knowledge Relay  |
+                                                                |  server/src/{relay,attestation}.ts  |
+                                                                |  - ML-DSA-87 signed enclave quote   |
+                                                                |    (HARDWARE_TEE / DEV_ATTESTATION) |
+                                                                |  - ML-DSA-87 key pinning per userId |
+                                                                |  - Offline Store-and-Forward (50/u) |
+                                                                |  - WebRTC signaling & mesh gossip   |
+                                                                |  - #public-mesh beacon verifier     |
+                                                                +-------------------------------------+
 ```
 
-## 2027 CNSA 2.0 / PQC Security Model
+## 2027 CNSA 2.0 & Transport Security Model
 
-| Layer | Primitive | Standard / Parameters | Role |
+| Layer | Primitive / Protocol | Standard / Parameters | Role |
 |---|---|---|---|
-| **Hybrid KEM** | `X25519` + `ML-KEM-1024` | RFC 7748 + NIST FIPS 203 (32B + 1568B CT) | Protects against Harvest-Now-Decrypt-Later and classical or PQ breaks |
-| **KEM Combiner** | X-Wing-style `SHA3-256` | `SHA3-256("cocoon/v2/hybrid-kem/x25519-mlkem1024" \|\| ss_pq \|\| ss_cl \|\| ct_cl \|\| pk_cl)` | Domain-separated IND-CCA2 hybrid root secret (32B) |
-| **Identity & Auth** | `ML-DSA-87` | NIST FIPS 204 / CNSA 2.0 (2592B PK, 4627B Sig) | Signs identity bundles, handshakes, and relay challenges |
-| **Symmetric Ratchet** | `HKDF-SHA-384` | Separate canonical send/recv chains, zeroized per message | Per-message forward secrecy + bounded out-of-order window (`MAX_SKIP = 64`) |
-| **Post-Compromise Security** | Ephemeral Hybrid Rekey (`epoch + 1`) | Fresh `X25519 + ML-KEM-1024` encapsulation signed by `ML-DSA-87` | One-click epoch rotation invalidates stale epochs |
-| **Message AEAD** | `XChaCha20-Poly1305` | 24-byte random nonce + bound canonical AAD | Encrypts plaintext and authenticates `from\|to\|epoch\|seq\|senderIdHash` |
-| **Out-of-Band Verification** | Safety Number + QR | `SHA-384` over sorted `(dsaPubA, dsaPubB)` -> 12x5-digit blocks | Detects MITM identity key substitution |
-| **Key Custody** | Volatile RAM + Optional Vault | PBKDF2-SHA-384 (200,000 iters) + AES-256-GCM (WebCrypto) | Zero raw private keys in `localStorage` |
+| **Hybrid KEM** | `X25519` + `ML-KEM-1024` | RFC 7748 + NIST FIPS 203 (32B + 1568B CT) | Protects against Harvest-Now-Decrypt-Later and classical or PQ compromise |
+| **KEM Combiner** | X-Wing-style `SHA3-256` | `SHA3-256("cocoon/v2/hybrid-kem/x25519-mlkem1024" \|\| ss_pq \|\| ss_cl \|\| ct_cl \|\| pk_cl)` | Domain-separated IND-CCA2 32B hybrid root secret |
+| **Identity & Auth** | `ML-DSA-87` | NIST FIPS 204 / CNSA 2.0 (2592B PK, 4627B Sig) | Signs identity bundles, handshakes, relay challenges, TEE quotes & `#public-mesh` beacons |
+| **TEE Remote Attestation** | `RelayAttestationQuote` v3 | `ML-DSA-87` + `ML-KEM-1024` + `SHA-384` code/PCR0/MRTD | Honest `HARDWARE_TEE` (Linux TSM SEV-SNP/TDX via `COCOON_TEE_QUOTE_PATH`) or `DEV_ATTESTATION` (software-measured); pinned per relay URL |
+| **Symmetric Ratchet** | `HKDF-SHA-384` | Separate send/recv chains, zeroized per message | Per-message forward secrecy + bounded out-of-order replay window (`MAX_SKIP = 64`) |
+| **Message & File AEAD** | `XChaCha20-Poly1305` | 24B random nonce + bound canonical AAD | Encrypts text & file/image attachments (`<= 256 KiB`) while authenticating `from\|to\|epoch\|seq\|senderIdHash` |
+| **Direct P2P & Mesh** | WebRTC DataChannel + Gossip + LoRa | ICE/STUN NAT traversal, 8B `SHA-384` `destHint`, LRU loop guard, `<= 230B` CRC-16 LoRa MTU + Web Serial SLIP | Zero-VPN peer-to-peer delivery, multi-hop sealed-sender forwarding, USB LoRa TNC & offline `.cocoon` drops |
+| **Offline Mailbox** | Zero-Knowledge Store-and-Forward | Up to 50 opaque frames / 2 MiB / 24h TTL per `userId` | Queues encrypted handshakes & messages while recipient is offline; flushes FIFO upon `ML-DSA-87` auth |
+| **Key Custody** | RAM-Only Default / Encrypted IndexedDB | WebAuthn Passkey PRF (`HKDF-SHA-384` + `AES-256-GCM`) or `PBKDF2-SHA-384` (200k) | Zero raw private keys in `localStorage` |
 
-## Threat Model
+## Honest Attestation & Threat Model
 
-**Defended against:**
-- **Harvest-Now-Decrypt-Later (HNDL):** Session root keys require breaking both `X25519` and `ML-KEM-1024`.
-- **Relay Identity Spoofing / Takeover:** Every WebSocket connection must sign a fresh 32-byte server challenge with `ML-DSA-87`. The relay pins `userId -> ML-DSA-87 public key`, rejecting takeover attempts with a different key.
-- **Relay Plaintext Inspection:** Relay only forwards opaque signed handshakes and `XChaCha20-Poly1305` ciphertexts. Use the built-in **Wire Inspector** to inspect raw frames, 24-byte nonces, 1568-byte ML-KEM ciphertexts, and bound AADs live.
-- **Replay, Reordering & Header Tampering:** Strict epoch/sequence tracking rejects duplicate frames, stale epochs, and out-of-window skips (`> 64`). Mutating any header field (`from`, `to`, `epoch`, `seq`, `senderIdHash`) breaks Poly1305 authentication without corrupting ratchet state.
-- **XSS Key Extraction via `localStorage`:** Private keys are never persisted to `localStorage`; they live in RAM and are zeroized on rotate/unmount, with opt-in passphrase-encrypted vault export/import.
-
-**Out of scope / residual risks:**
-- **Traffic Metadata:** The relay observes connection timing, IP addresses, frame sizes, and `userId` routing headers.
-- **Compromised Endpoint / Browser Runtime:** Malware or malicious extensions with live DOM/JS heap access can read RAM-resident state.
-- **Unverified First Contact:** Compare the 12x5-digit **Safety Number** (or QR code) out-of-band to prevent an active MITM during initial bundle exchange.
+- **Hardware TEE vs Local Dev Quote:** When deployed inside a Linux confidential VM with `/sys/kernel/config/tsm/report` or `COCOON_TEE_QUOTE_PATH` pointing to a hardware SEV-SNP / TDX quote, the relay emits `attestation_mode: "HARDWARE_TEE"` (green `TEE ATTESTED` badge). On local developer workstations without hardware enclave quotes, it honestly emits `attestation_mode: "DEV_ATTESTATION"` (`LOCAL DEV QUOTE` azure badge) with a real SHA-384 measurement of `relay.ts`/`relay.js` signed by the relay's `ML-DSA-87` key. Clients pin the relay's attestation key and PCR0 measurement and alert immediately on mismatch.
+- **Zero-Knowledge Relay & Intermediate Mesh Peers:** Neither the relay nor intermediate gossip nodes can decrypt message payloads, attachments, or handshakes. Sealed-sender mesh packets expose only a truncated 8-byte `SHA-384` `destHint`, `ttl`, and `hopCount`.
+- **Residual Risks:** Connection metadata (IP addresses, timing, packet sizes) is visible to the relay unless using direct P2P / LoRa / Sneakernet. Compare the 12x5-digit **Safety Number** (or QR code) out-of-band to verify initial contact identity keys.
 
 ## Quickstart
 
@@ -64,51 +58,44 @@ Requirements: Node.js 20+ (verified on Node 24).
    npm --prefix app install
    ```
 
-2. **Start the authenticated zero-knowledge relay:**
+2. **Start the TEE-attested zero-knowledge relay:**
    ```bash
    npm run dev:relay
    # listens on ws://0.0.0.0:8787
    ```
 
-3. **Start the web client (in a second terminal):**
+3. **Start the web messenger (in a second terminal):**
    ```bash
    npm run dev:app
    # opens http://localhost:5173
    ```
 
-4. **Test an encrypted session:**
-   - Open two browser tabs at `http://localhost:5173`.
-   - Set distinct User IDs (e.g. `alice` and `bob`) and click **Connect** in each tab.
-   - In `alice`, lookup `bob` (or paste `bob`'s signed bundle JSON), click **Initiate Hybrid Handshake**, verify the matching 12x5-digit Safety Number, and exchange messages.
-   - Click **Rekey Epoch** to rotate to a fresh `X25519 + ML-KEM-1024` epoch, and toggle **Wire Inspector** to inspect the raw ciphertext and AAD crossing the relay.
+4. **One-click invite & encrypted chat:**
+   - Tab 1: Enter handle `alice` -> click **Enter Messenger** -> click **Share Invite** -> copy the `#invite=...` URL.
+   - Tab 2: Open that `#invite=...` URL -> enter handle `bob` -> click **Enter & Connect to @alice**.
+   - COCOON automatically verifies Alice's `ML-DSA-87` bundle, completes the `X25519 + ML-KEM-1024` hybrid handshake, upgrades to a direct P2P WebRTC DataChannel, and opens the encrypted thread.
+   - Drag-and-drop images/files into the chat to encrypt client-side, or click **Inspector** in the topbar to inspect the live Mesh Route Visualizer, simulate a **230-byte LoRa MTU hop**, compare Safety Numbers, rekey epochs, or view raw wire frames.
 
 ## Verification & Tests
 
-Run all unit, cryptographic tamper/replay, and live WebSocket E2E tests plus production builds:
-
 ```bash
-npm --prefix app run test      # Hybrid KEM, ML-DSA-87 bundle/handshake, ratchet, AAD tamper, vault tests
-npm --prefix server run test   # Live WebSocket E2E: ML-DSA-87 auth, spoof rejection, hybrid handshake, rekey
+npm --prefix app run test      # Hybrid KEM, ML-DSA-87, ratchet, AAD, vault/PRF, TEE attestation, invite links, 3-node mesh router & 230B LoRa MTU
+npm --prefix server run test   # Live WS E2E: ML-DSA-87 auth, DEV & HARDWARE TEE quotes, offline mailbox flush, WebRTC signaling, mesh gossip, signed beacons
 npm --prefix server run build  # TypeScript compile -> server/dist/relay.js
 npm --prefix app run build     # TypeScript strict check + Vite production bundle -> app/dist/
 ```
 
-Or run everything from the repository root:
-
-```bash
-npm test
-npm run build
-```
-
 ## Project Layout
 
-- `app/src/crypto/pqc.ts` — `ML-DSA-87`, `ML-KEM-1024`, `X25519`, X-Wing-style SHA3-256 combiner, signed bundles/handshakes, Safety Numbers.
-- `app/src/crypto/ratchet.ts` — `HKDF-SHA-384` symmetric chain ratchet, atomic tamper-safe receive, `MAX_SKIP = 64` replay window, epoch rekeying.
-- `app/src/crypto/envelope.ts` — `XChaCha20-Poly1305` AEAD with 24-byte nonces and bound canonical AAD.
-- `app/src/crypto/vault.ts` — WebCrypto `PBKDF2-SHA-384` (200k iterations) + `AES-256-GCM` encrypted backup vault.
-- `app/src/transport/ws.ts` — Managed WebSocket lifecycle with automatic `ML-DSA-87` challenge-response and wire-tap telemetry.
-- `app/src/App.tsx` — Dark cipher console UI with PQC telemetry strip, QR identity/safety modals, vault export/import, and live Wire Inspector.
-- `server/src/relay.ts` — Authenticated zero-knowledge WebSocket relay (`createRelayServer`), public-key pinning, rate limiting, and 64 KiB frame cap.
+- `server/src/attestation.ts` — Relay enclave `ML-DSA-87` quote signer (`HARDWARE_TEE` / `DEV_ATTESTATION`), `ML-KEM-1024` ephemeral session key, `SHA-384` code measurement & PCR0/MRTD.
+- `server/src/relay.ts` — Authenticated zero-knowledge WebSocket relay with TEE challenge quotes, offline store-and-forward mailbox, WebRTC signaling, sealed-sender mesh forwarding, and `#public-mesh` beacon verification.
+- `app/src/crypto/pqc.ts` — `ML-DSA-87`, `ML-KEM-1024`, `X25519`, X-Wing-style `SHA3-256` combiner, signed bundles/handshakes, Safety Numbers.
+- `app/src/crypto/tee.ts` — Client-side TEE attestation quote verification, PCR0/MRTD validation, and relay key/measurement pinning.
+- `app/src/crypto/ratchet.ts` & `envelope.ts` — `HKDF-SHA-384` symmetric chain ratchet, `MAX_SKIP = 64` replay guard, `XChaCha20-Poly1305` bound AAD.
+- `app/src/crypto/invite.ts` & `beacon.ts` — Compact `#invite=...` / `cocoon://invite/...` URLs, `.cocoon` sneakernet drops, E2EE attachment codec, `#public-mesh` signed beacons.
+- `app/src/crypto/vault.ts` — IndexedDB encrypted store with WebAuthn Passkey PRF + `PBKDF2-SHA-384` / `AES-256-GCM` (zero raw secret keys in `localStorage`).
+- `app/src/mesh/{webrtc,router,lora}.ts` — Direct P2P WebRTC DataChannels, multi-hop sealed-sender gossip router, 230B LoRa MTU chunker/reassembler with CRC-16 + Web Serial SLIP bridge.
+- `app/src/{App.tsx,components/*}` — Chiral Library v2 3-column messenger UI, 1-click onboarding, collapsible Inspector drawer, and Attestation/Vault/Invite/Sneakernet modals.
 
 ## License
 

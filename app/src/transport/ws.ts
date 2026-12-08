@@ -1,10 +1,19 @@
-﻿import type { WireEnvelope } from '../crypto/envelope';
+﻿import type { SignedMeshBeacon } from '../crypto/beacon';
+import type { WireEnvelope } from '../crypto/envelope';
 import {
   signRelayAuth,
   type IdentityKeys,
   type SignedHandshake,
   type SignedIdentityBundle,
 } from '../crypto/pqc';
+import {
+  verifyRelayAttestation,
+  type AttestationVerificationResult,
+  type PinnedRelayRecord,
+  type RelayAttestationQuote,
+} from '../crypto/tee';
+import type { MeshPacket } from '../mesh/router';
+import type { WebRtcSignalPayload } from '../mesh/webrtc';
 
 export type RelayConnectionState =
   | 'disconnected'
@@ -14,18 +23,24 @@ export type RelayConnectionState =
   | 'error';
 
 export type ServerFrame =
-  | { t: 'challenge'; nonce: string }
-  | { t: 'ack'; userId: string; onlineCount: number }
+  | { t: 'challenge'; nonce: string; attestation?: RelayAttestationQuote }
+  | { t: 'ack'; userId: string; onlineCount: number; queuedDelivered?: number }
   | { t: 'bundle'; userId: string; online: boolean; bundle: SignedIdentityBundle }
   | { t: 'peers'; peers: string[] }
-  | { t: 'handshake'; from: string; handshake: SignedHandshake }
-  | { t: 'msg'; from: string; envelope: WireEnvelope }
+  | { t: 'handshake'; from: string; handshake: SignedHandshake; queued?: boolean }
+  | { t: 'msg'; from: string; envelope: WireEnvelope; queued?: boolean }
+  | { t: 'queued'; to: string; frameType: 'handshake' | 'msg'; queuedCount: number }
+  | { t: 'signal'; from: string; signal: WebRtcSignalPayload }
+  | { t: 'mesh'; fromRelay: true; packet: MeshPacket }
+  | { t: 'beacon'; beacon: SignedMeshBeacon }
+  | { t: 'beacons'; beacons: SignedMeshBeacon[] }
   | { t: 'err'; code: string; error: string };
 
 export interface WireTapEvent {
   id: string;
   ts: number;
   direction: 'tx' | 'rx';
+  transport?: 'relay' | 'p2p' | 'mesh' | 'lora';
   type: string;
   bytes: number;
   summary: string;
@@ -33,30 +48,41 @@ export interface WireTapEvent {
 }
 
 export interface RelayHandlers {
+  pinnedRelay?: PinnedRelayRecord | null;
   onStateChange?: (state: RelayConnectionState, detail?: string) => void;
-  onAuthenticated?: (userId: string, onlineCount: number) => void;
+  onAttestation?: (result: AttestationVerificationResult) => void;
+  onAuthenticated?: (userId: string, onlineCount: number, queuedDelivered: number) => void;
   onBundle?: (userId: string, online: boolean, bundle: SignedIdentityBundle) => void;
   onPeers?: (peers: string[]) => void;
-  onHandshake?: (from: string, handshake: SignedHandshake) => void;
-  onEnvelope?: (from: string, envelope: WireEnvelope) => void;
+  onHandshake?: (from: string, handshake: SignedHandshake, queued: boolean) => void;
+  onEnvelope?: (from: string, envelope: WireEnvelope, queued: boolean) => void;
+  onQueued?: (to: string, frameType: 'handshake' | 'msg', queuedCount: number) => void;
+  onSignal?: (from: string, signal: WebRtcSignalPayload) => void;
+  onMeshPacket?: (packet: MeshPacket) => void;
+  onBeacon?: (beacon: SignedMeshBeacon) => void;
+  onBeacons?: (beacons: SignedMeshBeacon[]) => void;
   onError?: (code: string, error: string) => void;
   onWireFrame?: (event: WireTapEvent) => void;
 }
 
 let frameCounter = 0;
-function nextFrameId(): string {
+export function nextWireFrameId(): string {
   frameCounter += 1;
   return `wf-${Date.now()}-${frameCounter}`;
 }
 
 function summarizeFrame(frame: Record<string, unknown>): string {
   switch (frame.t) {
-    case 'challenge':
-      return `32B relay nonce challenge`;
+    case 'challenge': {
+      const att = frame.attestation as Partial<RelayAttestationQuote> | undefined;
+      return att?.attestation_mode
+        ? `32B challenge + ${att.attestation_mode} ML-DSA-87 quote`
+        : '32B relay nonce challenge';
+    }
     case 'auth':
       return `ML-DSA-87 signed auth + identity bundle (${String(frame.userId)})`;
     case 'ack':
-      return `Authenticated as ${String(frame.userId)} (${String(frame.onlineCount)} online)`;
+      return `Authenticated as ${String(frame.userId)} (${String(frame.onlineCount)} online, ${String(frame.queuedDelivered ?? 0)} queued)`;
     case 'lookup':
       return `Lookup signed bundle for ${String(frame.userId)}`;
     case 'bundle':
@@ -65,12 +91,28 @@ function summarizeFrame(frame: Record<string, unknown>): string {
       return Array.isArray(frame.peers) ? `Online peers (${frame.peers.length})` : 'Request online peers';
     case 'handshake': {
       const hs = frame.handshake as Partial<SignedHandshake> | undefined;
-      return `Hybrid X25519+ML-KEM-1024 handshake (epoch ${hs?.epoch ?? '?'})`;
+      return `Hybrid X25519+ML-KEM-1024 handshake (epoch ${hs?.epoch ?? '?'})${frame.queued ? ' [MAILBOX]' : ''}`;
     }
     case 'msg': {
       const env = frame.envelope as Partial<WireEnvelope> | undefined;
-      return `XChaCha20-Poly1305 ciphertext (epoch ${env?.epoch ?? '?'}, seq ${env?.seq ?? '?'})`;
+      return `XChaCha20-Poly1305 ciphertext (E${env?.epoch ?? '?'} #${env?.seq ?? '?'})${frame.queued ? ' [MAILBOX]' : ''}`;
     }
+    case 'queued':
+      return `Stored opaque ${String(frame.frameType)} in offline mailbox for ${String(frame.to)} (${String(frame.queuedCount)} queued)`;
+    case 'signal': {
+      const sig = frame.signal as { kind?: string } | undefined;
+      return `WebRTC P2P ${String(sig?.kind ?? 'signal')} (${String(frame.to ?? frame.from ?? '')})`;
+    }
+    case 'mesh': {
+      const pkt = frame.packet as Partial<MeshPacket> | undefined;
+      return `Sealed-sender mesh gossip (hint ${String(pkt?.destHint ?? '?')}, hop ${pkt?.hopCount ?? 0}, ttl ${pkt?.ttl ?? 0})`;
+    }
+    case 'beacon': {
+      const b = frame.beacon as Partial<SignedMeshBeacon> | undefined;
+      return `#public-mesh ML-DSA-87 beacon from ${String(b?.from ?? '?')}`;
+    }
+    case 'beacons':
+      return Array.isArray(frame.beacons) ? `#public-mesh history (${frame.beacons.length} beacons)` : 'Request #public-mesh history';
     case 'err':
       return `Relay error [${String(frame.code)}]: ${String(frame.error)}`;
     default:
@@ -95,9 +137,10 @@ export class RelayClient {
 
   private emitWire(direction: 'tx' | 'rx', raw: string, parsed: Record<string, unknown>): void {
     this.handlers.onWireFrame?.({
-      id: nextFrameId(),
+      id: nextWireFrameId(),
       ts: Date.now(),
       direction,
+      transport: 'relay',
       type: String(parsed.t ?? 'unknown'),
       bytes: new TextEncoder().encode(raw).byteLength,
       summary: summarizeFrame(parsed),
@@ -126,12 +169,18 @@ export class RelayClient {
     this.handlers = handlers;
     this.setState('connecting', `Dialing ${url}`);
 
-    const ws = new WebSocket(url);
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(url);
+    } catch {
+      this.setState('error', `Invalid WebSocket URL: ${url}`);
+      return;
+    }
     this.ws = ws;
 
     ws.addEventListener('open', () => {
       if (this.generation !== myGen) return;
-      this.setState('authenticating', 'Awaiting ML-DSA-87 challenge');
+      this.setState('authenticating', 'Awaiting TEE attestation & ML-DSA-87 challenge');
     });
 
     ws.addEventListener('message', (ev) => {
@@ -149,6 +198,19 @@ export class RelayClient {
 
       switch (frame.t) {
         case 'challenge': {
+          const attResult = verifyRelayAttestation(
+            frame.attestation,
+            frame.nonce,
+            this.handlers.pinnedRelay,
+          );
+          this.handlers.onAttestation?.(attResult);
+
+          if (!attResult.valid) {
+            this.setState('error', attResult.reason ?? 'Relay TEE attestation failed');
+            ws.close(4010, attResult.pinMismatch ? 'tee_pin_mismatch' : 'invalid_tee_quote');
+            return;
+          }
+
           this.setState('authenticating', 'Signing 32B challenge with ML-DSA-87');
           const sigB64 = signRelayAuth(identity, frame.nonce);
           this.sendRaw({
@@ -162,8 +224,13 @@ export class RelayClient {
         }
         case 'ack': {
           this.setState('connected', `Connected as ${frame.userId}`);
-          this.handlers.onAuthenticated?.(frame.userId, frame.onlineCount);
+          this.handlers.onAuthenticated?.(
+            frame.userId,
+            frame.onlineCount,
+            frame.queuedDelivered ?? 0,
+          );
           this.listPeers();
+          this.requestBeacons();
           break;
         }
         case 'bundle': {
@@ -175,11 +242,31 @@ export class RelayClient {
           break;
         }
         case 'handshake': {
-          this.handlers.onHandshake?.(frame.from, frame.handshake);
+          this.handlers.onHandshake?.(frame.from, frame.handshake, Boolean(frame.queued));
           break;
         }
         case 'msg': {
-          this.handlers.onEnvelope?.(frame.from, frame.envelope);
+          this.handlers.onEnvelope?.(frame.from, frame.envelope, Boolean(frame.queued));
+          break;
+        }
+        case 'queued': {
+          this.handlers.onQueued?.(frame.to, frame.frameType, frame.queuedCount);
+          break;
+        }
+        case 'signal': {
+          this.handlers.onSignal?.(frame.from, frame.signal);
+          break;
+        }
+        case 'mesh': {
+          this.handlers.onMeshPacket?.(frame.packet);
+          break;
+        }
+        case 'beacon': {
+          this.handlers.onBeacon?.(frame.beacon);
+          break;
+        }
+        case 'beacons': {
+          this.handlers.onBeacons?.(frame.beacons);
           break;
         }
         case 'err': {
@@ -197,8 +284,10 @@ export class RelayClient {
     ws.addEventListener('close', (ev) => {
       if (this.generation !== myGen) return;
       this.ws = null;
-      const reason = ev.reason ? ` (${ev.reason})` : '';
-      this.setState('disconnected', `Socket closed${reason}`);
+      if (this.state !== 'error') {
+        const reason = ev.reason ? ` (${ev.reason})` : '';
+        this.setState('disconnected', `Socket closed${reason}`);
+      }
     });
   }
 
@@ -232,6 +321,22 @@ export class RelayClient {
 
   public sendEnvelope(to: string, envelope: WireEnvelope): boolean {
     return this.sendRaw({ t: 'msg', to, envelope });
+  }
+
+  public sendSignal(to: string, signal: WebRtcSignalPayload): boolean {
+    return this.sendRaw({ t: 'signal', to, signal });
+  }
+
+  public sendMeshPacket(packet: MeshPacket): boolean {
+    return this.sendRaw({ t: 'mesh', packet });
+  }
+
+  public sendBeacon(beacon: SignedMeshBeacon): boolean {
+    return this.sendRaw({ t: 'beacon', beacon });
+  }
+
+  public requestBeacons(): boolean {
+    return this.sendRaw({ t: 'beacons' });
   }
 }
 

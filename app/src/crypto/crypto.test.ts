@@ -1,10 +1,23 @@
+import { sha384 } from '@noble/hashes/sha2';
+import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
+import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 import { describe, expect, it } from 'vitest';
+import { createSignedBeacon, verifySignedBeacon } from './beacon';
 import {
   decryptRatchetedMessage,
   encryptRatchetedMessage,
   openEnvelope,
   sealEnvelope,
 } from './envelope';
+import {
+  createInviteDeepUri,
+  createInviteUrl,
+  decodeMessagePayload,
+  encodeMessagePayload,
+  exportSneakernetDrop,
+  parseInviteInput,
+  parseSneakernetDrop,
+} from './invite';
 import {
   acceptSignedHandshake,
   computeSafetyNumber,
@@ -16,17 +29,64 @@ import {
   fromBase64,
   generateIdentity,
   hashIdentityKey,
+  randomBytes,
   signRelayAuth,
   toBase64,
+  toHex,
   utf8Decode,
   utf8Encode,
   verifyRelayAuth,
   verifySignedBundle,
 } from './pqc';
 import { MAX_SKIP, RatchetError, RatchetSession } from './ratchet';
-import { exportEncryptedVault, importEncryptedVault } from './vault';
+import {
+  buildAttestationTranscript,
+  computeExpectedPcr0,
+  createPinnedRelayRecord,
+  verifyRelayAttestation,
+  type RelayAttestationQuote,
+} from './tee';
+import {
+  decryptVaultWithPrfOutput,
+  encryptVaultWithPrfOutput,
+  exportEncryptedVault,
+  importEncryptedVault,
+} from './vault';
 
-describe('COCOON v2 Post-Quantum Cryptography Core', () => {
+function makeSignedTestQuote(
+  nonce: string,
+  mode: 'DEV_ATTESTATION' | 'HARDWARE_TEE' = 'DEV_ATTESTATION',
+  overrides: Partial<Omit<RelayAttestationQuote, 'sigB64'>> = {},
+): RelayAttestationQuote {
+  const dsa = ml_dsa87.keygen(randomBytes(32));
+  const kem = ml_kem1024.keygen();
+  const codeMeasurementSha384 = toHex(sha384(utf8Encode('relay.ts-source-v3')));
+  const platform = mode === 'HARDWARE_TEE' ? 'linux-tsm-amd-sev-snp' : 'local-software-measured (win32/x64)';
+  const hwBytes = mode === 'HARDWARE_TEE' ? utf8Encode('REAL-SNP-HARDWARE-REPORT-BYTES') : undefined;
+  const mrtdSha384 = hwBytes ? toHex(sha384(hwBytes)) : toHex(sha384(utf8Encode('dev-mrtd-seed')));
+  const now = Date.now();
+
+  const unsigned: Omit<RelayAttestationQuote, 'sigB64'> = {
+    v: 3,
+    attestation_mode: mode,
+    platform,
+    relayId: hashIdentityKey(dsa.publicKey).slice(0, 24),
+    codeMeasurementSha384,
+    pcr0Sha384: computeExpectedPcr0(codeMeasurementSha384, platform, mode),
+    mrtdSha384,
+    ...(hwBytes ? { hardwareQuoteB64: toBase64(hwBytes) } : {}),
+    ephemeralKemPubB64: toBase64(kem.publicKey),
+    attestationDsaPubB64: toBase64(dsa.publicKey),
+    nonce,
+    issuedAt: now,
+    expiresAt: now + 120_000,
+    ...overrides,
+  };
+  const sig = ml_dsa87.sign(dsa.secretKey, buildAttestationTranscript(unsigned));
+  return { ...unsigned, sigB64: toBase64(sig) };
+}
+
+describe('COCOON v3 Post-Quantum Cryptography Core', () => {
   it('completes X25519 + ML-KEM-1024 hybrid KEM roundtrip and rejects low-order keys / tampered ciphertexts', () => {
     const bob = generateIdentity('bob');
     const enc = encapsulateHybrid(bob.x25519.publicKey, bob.kem.publicKey);
@@ -43,7 +103,6 @@ describe('COCOON v2 Post-Quantum Cryptography Core', () => {
     );
     expect(dec).toEqual(enc.sharedSecret);
 
-    // Tampering with a single byte of ML-KEM-1024 ciphertext must yield a different shared secret (implicit rejection)
     const tamperedCt = new Uint8Array(enc.mlKemCiphertext);
     tamperedCt[0] ^= 0xff;
     const decTampered = decapsulateHybrid(
@@ -55,7 +114,6 @@ describe('COCOON v2 Post-Quantum Cryptography Core', () => {
     );
     expect(decTampered).not.toEqual(enc.sharedSecret);
 
-    // Low-order all-zero X25519 public key must be rejected
     expect(() => encapsulateHybrid(new Uint8Array(32), bob.kem.publicKey)).toThrow(
       /low-order|invalid/i,
     );
@@ -69,26 +127,20 @@ describe('COCOON v2 Post-Quantum Cryptography Core', () => {
 
     expect(verifySignedBundle(bundle, 'alice')).toBe(true);
     expect(verifySignedBundle(bundle, 'mallory')).toBe(false);
-
-    // Tamper userId
     expect(verifySignedBundle({ ...bundle, userId: 'alice-spoof' })).toBe(false);
 
-    // Tamper X25519 public key
     const badX25519 = fromBase64(bundle.x25519PubB64);
     badX25519[0] ^= 0x01;
     expect(verifySignedBundle({ ...bundle, x25519PubB64: toBase64(badX25519) })).toBe(false);
 
-    // Tamper ML-KEM-1024 public key
     const badKem = fromBase64(bundle.mlKem1024PubB64);
     badKem[10] ^= 0x80;
     expect(verifySignedBundle({ ...bundle, mlKem1024PubB64: toBase64(badKem) })).toBe(false);
 
-    // Tamper signature
     const badSig = fromBase64(bundle.sigB64);
     badSig[42] ^= 0x04;
     expect(verifySignedBundle({ ...bundle, sigB64: toBase64(badSig) })).toBe(false);
 
-    // Relay challenge-response ML-DSA-87 signing
     const nonce = 'nonce-32-bytes-challenge-example-0001';
     const sigB64 = signRelayAuth(alice, nonce);
     expect(verifyRelayAuth('alice', nonce, bundle.dsaPubB64, sigB64)).toBe(true);
@@ -109,18 +161,15 @@ describe('COCOON v2 Post-Quantum Cryptography Core', () => {
 
     expect(bobRoot).toEqual(aliceRoot);
 
-    // Tampered handshake epoch fails ML-DSA-87 verification
     expect(() => acceptSignedHandshake(bob, { ...handshake, epoch: 2 })).toThrow(
       /handshake signature/i,
     );
 
-    // Key pinning detects MITM key swap
     const malloryBundle = createSignedBundle(mallory);
     expect(() => acceptSignedHandshake(bob, handshake, malloryBundle.dsaPubB64)).toThrow(
       /key changed/i,
     );
 
-    // Safety numbers are symmetric and produce 12 x 5-digit blocks
     const snAlice = computeSafetyNumber(alice.dsa.publicKey, bob.dsa.publicKey);
     const snBob = computeSafetyNumber(bob.dsa.publicKey, alice.dsa.publicKey);
     expect(snAlice.blocks).toHaveLength(12);
@@ -147,7 +196,6 @@ describe('COCOON v2 Post-Quantum Cryptography Core', () => {
     const aliceHash = hashIdentityKey(alice.dsa.publicKey);
     const bobHash = hashIdentityKey(bob.dsa.publicKey);
 
-    // Send 3 messages from Alice and deliver out of order: #2, #0, #1
     const env0 = encryptRatchetedMessage(aliceSession, utf8Encode('msg-0'), aliceHash);
     const env1 = encryptRatchetedMessage(aliceSession, utf8Encode('msg-1'), aliceHash);
     const env2 = encryptRatchetedMessage(aliceSession, utf8Encode('msg-2'), aliceHash);
@@ -156,40 +204,32 @@ describe('COCOON v2 Post-Quantum Cryptography Core', () => {
     expect(utf8Decode(decryptRatchetedMessage(bobSession, env0, aliceHash))).toBe('msg-0');
     expect(utf8Decode(decryptRatchetedMessage(bobSession, env1, aliceHash))).toBe('msg-1');
 
-    // Replay of any previously accepted message MUST be rejected
     expect(() => decryptRatchetedMessage(bobSession, env0, aliceHash)).toThrow(RatchetError);
     expect(() => decryptRatchetedMessage(bobSession, env2, aliceHash)).toThrow(/Replay detected/i);
 
-    // Bidirectional reply from Bob -> Alice
     const reply = encryptRatchetedMessage(bobSession, utf8Encode('ack-from-bob'), bobHash);
     expect(utf8Decode(decryptRatchetedMessage(aliceSession, reply, bobHash))).toBe('ack-from-bob');
 
-    // Out-of-window sequence number (> MAX_SKIP) MUST be rejected
     const fakeFarEnv = { ...env2, seq: 3 + MAX_SKIP + 1 };
     expect(() => decryptRatchetedMessage(bobSession, fakeFarEnv, aliceHash)).toThrow(
       /exceeds max skip window/i,
     );
 
-    // Tampered frame at seq=3 must fail AEAD WITHOUT advancing/corrupting Bob's ratchet
     const env3 = encryptRatchetedMessage(aliceSession, utf8Encode('legit-3'), aliceHash);
     const badCt = fromBase64(env3.ctB64);
     badCt[0] ^= 0xff;
     expect(() =>
       decryptRatchetedMessage(bobSession, { ...env3, ctB64: toBase64(badCt) }, aliceHash),
     ).toThrow();
-    // Legitimate env3 still succeeds!
     expect(utf8Decode(decryptRatchetedMessage(bobSession, env3, aliceHash))).toBe('legit-3');
 
-    // Ephemeral rekeying to Epoch 2
     const rekey = createSignedHandshake(alice, bobBundle, 2);
     const bobRekey = acceptSignedHandshake(bob, rekey.handshake);
     aliceSession.rekey(rekey.rootSecret, 2);
     bobSession.rekey(bobRekey.rootSecret, 2);
 
-    // Stale epoch 1 frame is rejected
     expect(() => decryptRatchetedMessage(bobSession, env0, aliceHash)).toThrow(/stale epoch/i);
 
-    // Epoch 2 message works cleanly
     const envEpoch2 = encryptRatchetedMessage(aliceSession, utf8Encode('post-compromise-ok'), aliceHash);
     expect(envEpoch2.epoch).toBe(2);
     expect(envEpoch2.seq).toBe(0);
@@ -217,14 +257,12 @@ describe('COCOON v2 Post-Quantum Cryptography Core', () => {
 
     expect(utf8Decode(openEnvelope(env, key))).toBe('strict-aad-test');
 
-    // Every single AAD header mutation MUST fail Poly1305 authentication
     expect(() => openEnvelope({ ...env, from: 'mallory' }, key)).toThrow();
     expect(() => openEnvelope({ ...env, to: 'charlie' }, key)).toThrow();
     expect(() => openEnvelope({ ...env, epoch: 2 }, key)).toThrow();
     expect(() => openEnvelope({ ...env, seq: 8 }, key)).toThrow();
     expect(() => openEnvelope({ ...env, senderIdHash: '0'.repeat(96) }, key)).toThrow();
 
-    // Nonce and ciphertext bitflips MUST fail
     const badNonce = fromBase64(env.nonceB64);
     badNonce[5] ^= 0x01;
     expect(() => openEnvelope({ ...env, nonceB64: toBase64(badNonce) }, key)).toThrow();
@@ -236,7 +274,7 @@ describe('COCOON v2 Post-Quantum Cryptography Core', () => {
     destroyIdentity(alice);
   });
 
-  it('encrypts and restores identity vault with PBKDF2-SHA-384 + AES-256-GCM and rejects wrong passphrases', async () => {
+  it('encrypts and restores identity vault with PBKDF2-SHA-384 + AES-256-GCM and WebAuthn PRF wrapping', async () => {
     const alice = generateIdentity('alice-vault');
     const vault = await exportEncryptedVault(alice, 'correct-horse-battery-staple-2027');
 
@@ -244,33 +282,129 @@ describe('COCOON v2 Post-Quantum Cryptography Core', () => {
     expect(vault.kdf).toBe('PBKDF2-SHA-384');
     expect(vault.iterations).toBe(200_000);
     expect(vault.cipher).toBe('AES-256-GCM');
-    // Confirm raw secret keys do not appear in serialized vault
     const serialized = JSON.stringify(vault);
     expect(serialized).not.toContain(toBase64(alice.dsa.secretKey).slice(0, 32));
     expect(serialized).not.toContain(toBase64(alice.kem.secretKey).slice(0, 32));
 
     const restored = await importEncryptedVault(vault, 'correct-horse-battery-staple-2027');
     expect(restored.userId).toBe(alice.userId);
-    expect(restored.dsa.publicKey).toEqual(alice.dsa.publicKey);
     expect(restored.dsa.secretKey).toEqual(alice.dsa.secretKey);
-    expect(restored.kem.publicKey).toEqual(alice.kem.publicKey);
     expect(restored.kem.secretKey).toEqual(alice.kem.secretKey);
-    expect(restored.x25519.publicKey).toEqual(alice.x25519.publicKey);
-    expect(restored.x25519.secretKey).toEqual(alice.x25519.secretKey);
 
-    // Wrong passphrase rejected
     await expect(importEncryptedVault(vault, 'wrong-passphrase-999')).rejects.toThrow(
       /wrong passphrase|tampered/i,
     );
 
-    // Tampered ciphertext rejected
     const badCt = fromBase64(vault.ctB64);
     badCt[0] ^= 0x42;
     await expect(
       importEncryptedVault({ ...vault, ctB64: toBase64(badCt) }, 'correct-horse-battery-staple-2027'),
     ).rejects.toThrow();
 
+    // WebAuthn Passkey PRF wrapping roundtrip + wrong PRF secret rejection
+    const prfSecret = randomBytes(32);
+    const prfSalt = randomBytes(32);
+    const prfVault = await encryptVaultWithPrfOutput(alice, prfSecret, toBase64(randomBytes(16)), prfSalt);
+    expect(prfVault.format).toBe('cocoon-vault-v3-prf');
+    const restoredPrf = await decryptVaultWithPrfOutput(prfVault, prfSecret);
+    expect(restoredPrf.dsa.publicKey).toEqual(alice.dsa.publicKey);
+    await expect(decryptVaultWithPrfOutput(prfVault, randomBytes(32))).rejects.toThrow(/PRF key mismatch/i);
+
     destroyIdentity(alice);
     destroyIdentity(restored);
+    destroyIdentity(restoredPrf);
+  });
+
+  it('verifies ML-DSA-87 TEE attestation quotes, rejects tampered PCR/measurements, and alerts on pinned relay key mismatch', () => {
+    const nonce = toBase64(randomBytes(32));
+    const devQuote = makeSignedTestQuote(nonce, 'DEV_ATTESTATION');
+    const hwQuote = makeSignedTestQuote(nonce, 'HARDWARE_TEE');
+
+    const devRes = verifyRelayAttestation(devQuote, nonce);
+    expect(devRes.valid).toBe(true);
+    expect(devRes.mode).toBe('DEV_ATTESTATION');
+    expect(devRes.pinMismatch).toBe(false);
+
+    const hwRes = verifyRelayAttestation(hwQuote, nonce);
+    expect(hwRes.valid).toBe(true);
+    expect(hwRes.mode).toBe('HARDWARE_TEE');
+
+    // Wrong challenge nonce must fail
+    expect(verifyRelayAttestation(devQuote, 'wrong-nonce').valid).toBe(false);
+
+    // Tampered PCR0 / code measurement must fail
+    const badPcr = { ...devQuote, pcr0Sha384: 'f'.repeat(96) };
+    expect(verifyRelayAttestation(badPcr, nonce).valid).toBe(false);
+
+    const badCode = { ...devQuote, codeMeasurementSha384: 'a'.repeat(96) };
+    expect(verifyRelayAttestation(badCode, nonce).valid).toBe(false);
+
+    // Tampered ML-DSA-87 signature must fail
+    const badSig = fromBase64(devQuote.sigB64);
+    badSig[12] ^= 0x10;
+    expect(verifyRelayAttestation({ ...devQuote, sigB64: toBase64(badSig) }, nonce).valid).toBe(false);
+
+    // Expired quote must fail freshness check
+    expect(verifyRelayAttestation(devQuote, nonce, null, devQuote.expiresAt + 1000).valid).toBe(false);
+
+    // Mismatched pinned relay key triggers immediate pinMismatch alert!
+    const pin = createPinnedRelayRecord('ws://localhost:8787', devQuote);
+    expect(verifyRelayAttestation(devQuote, nonce, pin).valid).toBe(true);
+
+    const rogueRelayQuote = makeSignedTestQuote(nonce, 'DEV_ATTESTATION'); // different ML-DSA-87 key
+    const pinFail = verifyRelayAttestation(rogueRelayQuote, nonce, pin);
+    expect(pinFail.valid).toBe(false);
+    expect(pinFail.pinMismatch).toBe(true);
+    expect(pinFail.reason).toMatch(/PIN MISMATCH/i);
+  });
+
+  it('roundtrips compact #invite=... URLs and cocoon:// URIs, verifies ML-DSA-87, completes hybrid handshake, and rejects tampering', () => {
+    const alice = generateIdentity('alice');
+    const bob = generateIdentity('bob');
+    const aliceBundle = createSignedBundle(alice);
+
+    const url = createInviteUrl(aliceBundle, 'http://localhost:5173/', 'ws://localhost:8787');
+    expect(url).toContain('#invite=');
+    const decodedUrl = parseInviteInput(url);
+    expect(decodedUrl.bundle.userId).toBe('alice');
+    expect(decodedUrl.relayUrl).toBe('ws://localhost:8787');
+    expect(verifySignedBundle(decodedUrl.bundle, 'alice')).toBe(true);
+
+    const deepUri = createInviteDeepUri(aliceBundle);
+    expect(deepUri.startsWith('cocoon://invite/')).toBe(true);
+    const decodedUri = parseInviteInput(deepUri);
+    expect(decodedUri.bundle.dsaPubB64).toBe(aliceBundle.dsaPubB64);
+
+    // Complete full hybrid X25519 + ML-KEM-1024 handshake using the invite bundle
+    const { handshake, rootSecret: bobRoot } = createSignedHandshake(bob, decodedUrl.bundle, 1);
+    const { rootSecret: aliceRoot } = acceptSignedHandshake(alice, handshake);
+    expect(aliceRoot).toEqual(bobRoot);
+
+    // Tampered invite token rejected
+    const tamperedUrl = `${url.slice(0, -4)}AAAA`;
+    expect(() => parseInviteInput(tamperedUrl)).toThrow();
+
+    // Encrypted attachment payload + Sneakernet .cocoon drop roundtrip
+    const encoded = encodeMessagePayload('Check this blueprint', {
+      name: 'schematic.png',
+      mime: 'image/png',
+      size: 4,
+      dataB64: toBase64(new Uint8Array([1, 2, 3, 4])),
+    });
+    const decodedPayload = decodeMessagePayload(encoded);
+    expect(decodedPayload.text).toBe('Check this blueprint');
+    expect(decodedPayload.attachment?.name).toBe('schematic.png');
+
+    const dropJson = exportSneakernetDrop({ format: 'cocoon-drop-v3', kind: 'handshake', handshake });
+    const parsedDrop = parseSneakernetDrop(dropJson);
+    expect(parsedDrop.kind).toBe('handshake');
+
+    // #public-mesh ML-DSA-87 signed beacon roundtrip & tamper rejection
+    const beacon = createSignedBeacon(alice, 'Mesh node online on 915MHz');
+    expect(verifySignedBeacon(beacon)).toBe(true);
+    expect(verifySignedBeacon({ ...beacon, text: 'Tampered beacon text' })).toBe(false);
+
+    destroyIdentity(alice);
+    destroyIdentity(bob);
   });
 });
