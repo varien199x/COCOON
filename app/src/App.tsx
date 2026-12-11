@@ -99,6 +99,7 @@ import { MeshRouter, type MeshPacket, type TransportKind } from './mesh/router';
 import { WebRtcPeerManager, type WebRtcPeerState } from './mesh/webrtc';
 import {
   DEFAULT_WS_URL,
+  LOCAL_MESH_URL,
   nextWireFrameId,
   RelayClient,
   type RelayConnectionState,
@@ -186,6 +187,7 @@ export default function App() {
   const [onboarded, setOnboarded] = useState<boolean>(false);
   const [handleInput, setHandleInput] = useState<string>(() => randomHandle());
   const [wsUrl, setWsUrl] = useState<string>(() => initialInvite?.relayUrl ?? DEFAULT_WS_URL);
+  const [showRelayConfig, setShowRelayConfig] = useState<boolean>(false);
   const [onboardingError, setOnboardingError] = useState<string | null>(null);
   const [storedLocalVault, setStoredLocalVault] = useState<StoredLocalVault | null>(null);
   const [unlockPassphrase, setUnlockPassphrase] = useState<string>('');
@@ -939,22 +941,45 @@ export default function App() {
   }, [connState]);
 
   // 1-Click Onboarding: Create Identity & Enter Messenger
+  const enterWithUrl = useCallback(
+    (targetUrl: string) => {
+      const clean = handleInput.trim();
+      if (!isValidUserId(clean)) {
+        setOnboardingError('Handle must be 1-48 chars using letters, numbers, ".", "_", or "-"');
+        return;
+      }
+      setOnboardingError(null);
+      const old = identityRef.current;
+      const fresh = generateIdentity(clean);
+      destroyIdentity(old);
+      identityRef.current = fresh;
+      setIdentity(fresh);
+      setWsUrl(targetUrl);
+      setCustodyMode('ram-only');
+      setOnboarded(true);
+      connectToRelay(fresh, targetUrl);
+    },
+    [handleInput, connectToRelay],
+  );
+
   const handleEnterMessenger = useCallback(() => {
-    const clean = handleInput.trim();
-    if (!isValidUserId(clean)) {
-      setOnboardingError('Handle must be 1-48 chars using letters, numbers, ".", "_", or "-"');
-      return;
-    }
-    setOnboardingError(null);
-    const old = identityRef.current;
-    const fresh = generateIdentity(clean);
-    destroyIdentity(old);
-    identityRef.current = fresh;
-    setIdentity(fresh);
-    setCustodyMode('ram-only');
-    setOnboarded(true);
-    connectToRelay(fresh, wsUrl.trim());
-  }, [handleInput, wsUrl, connectToRelay]);
+    enterWithUrl(wsUrl.trim());
+  }, [enterWithUrl, wsUrl]);
+
+  const handleEnterLocalMeshDemo = useCallback(() => {
+    enterWithUrl(LOCAL_MESH_URL);
+  }, [enterWithUrl]);
+
+  const handleSwitchToLocalMesh = useCallback(() => {
+    setWsUrl(LOCAL_MESH_URL);
+    connectToRelay(identityRef.current, LOCAL_MESH_URL);
+  }, [connectToRelay]);
+
+  const handleOpenPairedTab = useCallback(() => {
+    const base = typeof window !== 'undefined' ? window.location.href : 'http://localhost:8787';
+    const url = createInviteUrl(createSignedBundle(identityRef.current), base, wsUrl.trim());
+    window.open(url, '_blank', 'noopener');
+  }, [wsUrl]);
 
   const handleUnlockLocalVaultOnStart = useCallback(async () => {
     if (!storedLocalVault) return;
@@ -1473,18 +1498,7 @@ export default function App() {
             />
           </div>
 
-          <div className="field">
-            <label htmlFor="onboard-relay">Relay Endpoint (P2P WebRTC Upgrades Automatically)</label>
-            <input
-              id="onboard-relay"
-              type="text"
-              className="mono"
-              value={wsUrl}
-              onChange={(e) => setWsUrl(e.target.value)}
-            />
-          </div>
-
-          <div className="cta-pad">
+          <div className="cta-pad" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <button
               className="btn chip on reticle-host"
               style={{ width: '100%', padding: '11px 16px', fontSize: 13.5 }}
@@ -1494,9 +1508,50 @@ export default function App() {
               <LockIcon size={14} />
               {initialInvite
                 ? `Enter & Connect to @${initialInvite.bundle.userId}`
-                : 'Enter Messenger (RAM-Only Identity)'}
+                : wsUrl.trim() === LOCAL_MESH_URL
+                  ? 'Enter Instant Browser Mesh (Zero Server)'
+                  : 'Enter COCOON (RAM-Only Identity)'}
+            </button>
+
+            {wsUrl.trim() !== LOCAL_MESH_URL && !initialInvite && (
+              <button
+                className="btn"
+                style={{ width: '100%', padding: '9px 14px', fontSize: 12.5 }}
+                onClick={handleEnterLocalMeshDemo}
+                title="Run 100% real ML-KEM-1024 + ML-DSA-87 chat across browser tabs with zero relay server"
+              >
+                <RadioIcon size={13} />
+                Try Instant Demo Without Running a Server
+              </button>
+            )}
+          </div>
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11.5 }}>
+            <span className="muted mono-sm">
+              Transport: {wsUrl.trim() === LOCAL_MESH_URL ? 'Zero-Server Browser Mesh' : wsUrl.trim()}
+            </span>
+            <button
+              type="button"
+              className="btn"
+              style={{ padding: '3px 8px', fontSize: 11 }}
+              onClick={() => setShowRelayConfig((v) => !v)}
+            >
+              {showRelayConfig ? 'Hide Relay' : 'Change Relay'}
             </button>
           </div>
+
+          {showRelayConfig && (
+            <div className="field">
+              <label htmlFor="onboard-relay">Relay Endpoint (or local://browser-mesh for zero-server)</label>
+              <input
+                id="onboard-relay"
+                type="text"
+                className="mono"
+                value={wsUrl}
+                onChange={(e) => setWsUrl(e.target.value)}
+              />
+            </div>
+          )}
 
           {storedLocalVault && (
             <div className="onboard-unlock">
@@ -1551,21 +1606,27 @@ export default function App() {
   const meshStats = meshRouterRef.current.getStats();
   void meshStatsTick;
 
-  const teeBadgeClass = attestation?.pinMismatch
-    ? 'tee-btn mismatch'
-    : attestation?.valid && attestation.mode === 'HARDWARE_TEE'
-      ? 'tee-btn hw'
-      : attestation?.valid
-        ? 'tee-btn dev'
-        : 'tee-btn';
+  const isLocalMesh = wsUrl.trim() === LOCAL_MESH_URL;
 
-  const teeBadgeLabel = attestation?.pinMismatch
-    ? 'TEE KEY MISMATCH'
-    : attestation?.valid && attestation.mode === 'HARDWARE_TEE'
-      ? 'TEE ATTESTED'
-      : attestation?.valid
-        ? 'LOCAL DEV QUOTE'
-        : 'TEE PENDING';
+  const teeBadgeClass = isLocalMesh
+    ? 'tee-btn dev'
+    : attestation?.pinMismatch
+      ? 'tee-btn mismatch'
+      : attestation?.valid && attestation.mode === 'HARDWARE_TEE'
+        ? 'tee-btn hw'
+        : attestation?.valid
+          ? 'tee-btn dev'
+          : 'tee-btn';
+
+  const teeBadgeLabel = isLocalMesh
+    ? 'ZERO-SERVER MESH'
+    : attestation?.pinMismatch
+      ? 'TEE KEY MISMATCH'
+      : attestation?.valid && attestation.mode === 'HARDWARE_TEE'
+        ? 'TEE ATTESTED'
+        : attestation?.valid
+          ? 'LOCAL DEV QUOTE'
+          : 'TEE PENDING';
 
   return (
     <div className="app-shell">
@@ -1596,6 +1657,18 @@ export default function App() {
             <span className={`dot-live ${connState}`} aria-hidden="true" />
             <strong>{connState.toUpperCase()}</strong>
           </div>
+
+          {connState === 'error' && !isLocalMesh && (
+            <button
+              className="btn chip on"
+              style={{ padding: '5px 10px', fontSize: 11.5 }}
+              onClick={handleSwitchToLocalMesh}
+              title="No local relay detected — switch to zero-server Browser Mesh across tabs"
+            >
+              <RadioIcon size={12} />
+              Use Browser Mesh
+            </button>
+          )}
 
           <button
             className="btn chip on"
@@ -1676,8 +1749,16 @@ export default function App() {
 
             {filteredContacts.length === 0 ? (
               <div className="rail-empty">
-                <p>No direct contacts yet.</p>
-                <div className="btn-row">
+                <p>No direct contacts yet. Open a paired tab to test live E2EE in one click:</p>
+                <div className="btn-row" style={{ flexWrap: 'wrap' }}>
+                  <button
+                    className="btn chip on"
+                    style={{ fontSize: 11.5, width: '100%' }}
+                    onClick={handleOpenPairedTab}
+                    title="Opens a second tab pre-loaded with your signed ML-DSA-87 invite link"
+                  >
+                    <PlusIcon size={12} /> Open Paired 2nd Tab
+                  </button>
                   <button
                     className="btn"
                     style={{ fontSize: 11.5 }}
@@ -2074,6 +2155,7 @@ export default function App() {
         qrDataUrl={qrDataUrl}
         copiedFlag={copiedFlag}
         onCopy={(l, v) => void handleCopy(l, v)}
+        onOpenPairedTab={handleOpenPairedTab}
         addPeerIdInput={addPeerIdInput}
         onChangeAddPeerId={setAddPeerIdInput}
         addInviteText={addInviteText}

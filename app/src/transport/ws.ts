@@ -120,8 +120,25 @@ function summarizeFrame(frame: Record<string, unknown>): string {
   }
 }
 
+export const LOCAL_MESH_URL = 'local://browser-mesh';
+const LOCAL_MESH_CHANNEL = 'cocoon-v3-local-mesh';
+
+type LocalMeshWireMsg =
+  | { kind: 'hello'; bundle: SignedIdentityBundle }
+  | { kind: 'hello-ack'; bundle: SignedIdentityBundle }
+  | { kind: 'bye'; userId: string }
+  | { kind: 'handshake'; from: string; to: string; handshake: SignedHandshake }
+  | { kind: 'msg'; from: string; to: string; envelope: WireEnvelope }
+  | { kind: 'signal'; from: string; to: string; signal: WebRtcSignalPayload }
+  | { kind: 'mesh'; from: string; packet: MeshPacket }
+  | { kind: 'beacon'; beacon: SignedMeshBeacon };
+
 export class RelayClient {
   private ws: WebSocket | null = null;
+  private localChannel: BroadcastChannel | null = null;
+  private localSelfId: string | null = null;
+  private localSelfBundle: SignedIdentityBundle | null = null;
+  private localPeers = new Map<string, SignedIdentityBundle>();
   private state: RelayConnectionState = 'disconnected';
   private handlers: RelayHandlers = {};
   private generation = 0;
@@ -148,7 +165,24 @@ export class RelayClient {
     });
   }
 
+  private emitLocalWire(direction: 'tx' | 'rx', type: string, payload: Record<string, unknown>): void {
+    const raw = JSON.stringify(payload);
+    this.handlers.onWireFrame?.({
+      id: nextWireFrameId(),
+      ts: Date.now(),
+      direction,
+      transport: 'mesh',
+      type,
+      bytes: new TextEncoder().encode(raw).byteLength,
+      summary: `[LOCAL MESH] ${summarizeFrame(payload)}`,
+      payload,
+    });
+  }
+
   private sendRaw(frame: Record<string, unknown>): boolean {
+    if (this.localChannel && this.localSelfId) {
+      return this.sendLocalMesh(frame);
+    }
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return false;
     }
@@ -156,6 +190,159 @@ export class RelayClient {
     this.ws.send(raw);
     this.emitWire('tx', raw, frame);
     return true;
+  }
+
+  private sendLocalMesh(frame: Record<string, unknown>): boolean {
+    if (!this.localChannel || !this.localSelfId) return false;
+    const t = String(frame.t ?? '');
+    if (t === 'peers') {
+      this.handlers.onPeers?.(Array.from(this.localPeers.keys()));
+      return true;
+    }
+    if (t === 'beacons') {
+      return true;
+    }
+    if (t === 'lookup') {
+      const uid = String(frame.userId ?? '');
+      const b = this.localPeers.get(uid);
+      if (b) {
+        this.handlers.onBundle?.(uid, true, b);
+      } else {
+        this.handlers.onError?.('not_found', `Peer "@${uid}" not active in another browser tab yet.`);
+      }
+      return true;
+    }
+    if (t === 'handshake') {
+      const msg: LocalMeshWireMsg = {
+        kind: 'handshake',
+        from: this.localSelfId,
+        to: String(frame.to),
+        handshake: frame.handshake as SignedHandshake,
+      };
+      this.localChannel.postMessage(msg);
+      this.emitLocalWire('tx', 'handshake', frame);
+      return true;
+    }
+    if (t === 'msg') {
+      const msg: LocalMeshWireMsg = {
+        kind: 'msg',
+        from: this.localSelfId,
+        to: String(frame.to),
+        envelope: frame.envelope as WireEnvelope,
+      };
+      this.localChannel.postMessage(msg);
+      this.emitLocalWire('tx', 'msg', frame);
+      return true;
+    }
+    if (t === 'signal') {
+      const msg: LocalMeshWireMsg = {
+        kind: 'signal',
+        from: this.localSelfId,
+        to: String(frame.to),
+        signal: frame.signal as WebRtcSignalPayload,
+      };
+      this.localChannel.postMessage(msg);
+      this.emitLocalWire('tx', 'signal', frame);
+      return true;
+    }
+    if (t === 'mesh') {
+      const msg: LocalMeshWireMsg = {
+        kind: 'mesh',
+        from: this.localSelfId,
+        packet: frame.packet as MeshPacket,
+      };
+      this.localChannel.postMessage(msg);
+      this.emitLocalWire('tx', 'mesh', frame);
+      return true;
+    }
+    if (t === 'beacon') {
+      const beacon = frame.beacon as SignedMeshBeacon;
+      const msg: LocalMeshWireMsg = { kind: 'beacon', beacon };
+      this.localChannel.postMessage(msg);
+      this.emitLocalWire('tx', 'beacon', frame);
+      // Echo back to self just like the relay does
+      this.handlers.onBeacon?.(beacon);
+      return true;
+    }
+    return false;
+  }
+
+  private connectLocalMesh(
+    myGen: number,
+    identity: IdentityKeys,
+    bundle: SignedIdentityBundle,
+  ): void {
+    if (typeof BroadcastChannel === 'undefined') {
+      this.setState('error', 'BroadcastChannel not supported in this browser; configure a ws:// relay.');
+      return;
+    }
+    const ch = new BroadcastChannel(LOCAL_MESH_CHANNEL);
+    this.localChannel = ch;
+    this.localSelfId = identity.userId;
+    this.localSelfBundle = bundle;
+    this.localPeers.clear();
+
+    ch.onmessage = (ev: MessageEvent<LocalMeshWireMsg>) => {
+      if (this.generation !== myGen) return;
+      const msg = ev.data;
+      if (!msg || typeof msg !== 'object') return;
+
+      switch (msg.kind) {
+        case 'hello': {
+          if (msg.bundle.userId === identity.userId) return;
+          this.localPeers.set(msg.bundle.userId, msg.bundle);
+          this.handlers.onPeers?.(Array.from(this.localPeers.keys()));
+          if (this.localSelfBundle) {
+            ch.postMessage({ kind: 'hello-ack', bundle: this.localSelfBundle } satisfies LocalMeshWireMsg);
+          }
+          break;
+        }
+        case 'hello-ack': {
+          if (msg.bundle.userId === identity.userId) return;
+          this.localPeers.set(msg.bundle.userId, msg.bundle);
+          this.handlers.onPeers?.(Array.from(this.localPeers.keys()));
+          break;
+        }
+        case 'bye': {
+          if (this.localPeers.delete(msg.userId)) {
+            this.handlers.onPeers?.(Array.from(this.localPeers.keys()));
+          }
+          break;
+        }
+        case 'handshake': {
+          if (msg.to !== identity.userId) return;
+          this.emitLocalWire('rx', 'handshake', { t: 'handshake', from: msg.from, handshake: msg.handshake });
+          this.handlers.onHandshake?.(msg.from, msg.handshake, false);
+          break;
+        }
+        case 'msg': {
+          if (msg.to !== identity.userId) return;
+          this.emitLocalWire('rx', 'msg', { t: 'msg', from: msg.from, envelope: msg.envelope });
+          this.handlers.onEnvelope?.(msg.from, msg.envelope, false);
+          break;
+        }
+        case 'signal': {
+          if (msg.to !== identity.userId) return;
+          this.handlers.onSignal?.(msg.from, msg.signal);
+          break;
+        }
+        case 'mesh': {
+          if (msg.from === identity.userId) return;
+          this.emitLocalWire('rx', 'mesh', { t: 'mesh', packet: msg.packet });
+          this.handlers.onMeshPacket?.(msg.packet);
+          break;
+        }
+        case 'beacon': {
+          this.emitLocalWire('rx', 'beacon', { t: 'beacon', beacon: msg.beacon });
+          this.handlers.onBeacon?.(msg.beacon);
+          break;
+        }
+      }
+    };
+
+    this.setState('connected', `Zero-Server Browser Mesh (${identity.userId})`);
+    this.handlers.onAuthenticated?.(identity.userId, 1, 0);
+    ch.postMessage({ kind: 'hello', bundle } satisfies LocalMeshWireMsg);
   }
 
   public connect(
@@ -167,6 +354,12 @@ export class RelayClient {
     this.disconnect();
     const myGen = ++this.generation;
     this.handlers = handlers;
+
+    if (url.trim() === LOCAL_MESH_URL) {
+      this.connectLocalMesh(myGen, identity, bundle);
+      return;
+    }
+
     this.setState('connecting', `Dialing ${url}`);
 
     let ws: WebSocket;
@@ -293,6 +486,20 @@ export class RelayClient {
 
   public disconnect(): void {
     this.generation += 1;
+    if (this.localChannel) {
+      try {
+        if (this.localSelfId) {
+          this.localChannel.postMessage({ kind: 'bye', userId: this.localSelfId } satisfies LocalMeshWireMsg);
+        }
+        this.localChannel.close();
+      } catch {
+        // ignore close errors
+      }
+      this.localChannel = null;
+      this.localSelfId = null;
+      this.localSelfBundle = null;
+      this.localPeers.clear();
+    }
     if (this.ws) {
       const sock = this.ws;
       this.ws = null;
@@ -340,6 +547,23 @@ export class RelayClient {
   }
 }
 
-export const DEFAULT_WS_URL: string =
-  (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_WS_URL ??
-  'ws://localhost:8787';
+function resolveDefaultWsUrl(): string {
+  const envUrl = (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_WS_URL;
+  if (envUrl) return envUrl;
+  if (typeof window === 'undefined') return 'ws://localhost:8787';
+
+  const { protocol, hostname, host, port } = window.location;
+  // Static hosts like GitHub Pages or file:// default cleanly to zero-server Browser Mesh
+  if (protocol === 'file:' || hostname.endsWith('.github.io')) {
+    return LOCAL_MESH_URL;
+  }
+  // Vite dev server on :5173 points at local blind relay on :8787
+  if ((hostname === 'localhost' || hostname === '127.0.0.1') && port === '5173') {
+    return 'ws://localhost:8787';
+  }
+  // Single-port deployment (npm start / Docker / reverse proxy): upgrade same host to ws(s)://
+  const wsProto = protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${wsProto}//${host}`;
+}
+
+export const DEFAULT_WS_URL: string = resolveDefaultWsUrl();

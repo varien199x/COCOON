@@ -43,6 +43,7 @@ interface ModalsProps {
   qrDataUrl: string;
   copiedFlag: string | null;
   onCopy: (label: string, value: string) => void;
+  onOpenPairedTab: () => void;
   // Add Contact
   addPeerIdInput: string;
   onChangeAddPeerId: (val: string) => void;
@@ -213,6 +214,14 @@ export function Modals(props: ModalsProps) {
                 Copy cocoon:// URI
               </button>
             </div>
+            <button
+              className="btn"
+              onClick={props.onOpenPairedTab}
+              title="Opens a second browser tab pre-loaded with your signed invite link"
+            >
+              <ShareLinkIcon size={14} />
+              Open Paired 2nd Tab (1-Click Local Test)
+            </button>
             <button
               className="btn"
               onClick={() => props.onCopy('bundle-json', JSON.stringify(props.myBundle))}

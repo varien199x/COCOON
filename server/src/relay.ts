@@ -1,5 +1,7 @@
 ﻿import { randomBytes } from 'node:crypto';
-import { resolve } from 'node:path';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
@@ -71,6 +73,7 @@ export interface RelayOptions {
   mailboxMaxFrames?: number;
   mailboxTtlMs?: number;
   teeQuotePath?: string;
+  staticDir?: string;
   quiet?: boolean;
 }
 
@@ -89,13 +92,29 @@ export interface RelayStats {
 }
 
 export interface RelayHandle {
+  server: Server;
   wss: WebSocketServer;
   port: number;
   url: string;
+  httpUrl: string;
   enclave: RelayEnclave;
   getStats: () => RelayStats;
   close: () => Promise<void>;
 }
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.woff2': 'font/woff2',
+  '.ico': 'image/x-icon',
+};
 
 interface QueuedFrame {
   frame: ServerFrame;
@@ -384,9 +403,57 @@ export async function createRelayServer(
     return true;
   }
 
+  const resolvedStaticDir = options.staticDir ? resolve(options.staticDir) : null;
+  const serveStatic = resolvedStaticDir !== null && existsSync(join(resolvedStaticDir, 'index.html'));
+
+  const httpServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const reqUrl = new URL(req.url ?? '/', 'http://localhost');
+    if (reqUrl.pathname === '/health') {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          relayId: enclave.relayId,
+          attestationMode: enclave.mode,
+          onlineUsers: clients.size,
+          servingApp: serveStatic,
+        }),
+      );
+      return;
+    }
+
+    if (!serveStatic || !resolvedStaticDir || (req.method !== 'GET' && req.method !== 'HEAD')) {
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('COCOON v3 blind relay — connect via WebSocket (ws:// or wss://)\n');
+      return;
+    }
+
+    const cleanPath = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, '');
+    let targetPath = resolve(resolvedStaticDir, cleanPath || 'index.html');
+    if (!targetPath.startsWith(resolvedStaticDir)) {
+      res.writeHead(403);
+      res.end('Forbidden');
+      return;
+    }
+    if (!existsSync(targetPath) || statSync(targetPath).isDirectory()) {
+      targetPath = join(resolvedStaticDir, 'index.html');
+    }
+    try {
+      const body = readFileSync(targetPath);
+      const mime = MIME_TYPES[extname(targetPath).toLowerCase()] ?? 'application/octet-stream';
+      res.writeHead(200, {
+        'content-type': mime,
+        'cache-control': targetPath.endsWith('index.html') ? 'no-cache' : 'public, max-age=31536000, immutable',
+      });
+      res.end(req.method === 'HEAD' ? undefined : body);
+    } catch {
+      res.writeHead(404);
+      res.end('Not found');
+    }
+  });
+
   const wss = new WebSocketServer({
-    host,
-    port,
+    server: httpServer,
     maxPayload: MAX_FRAME_BYTES,
   });
 
@@ -715,28 +782,35 @@ export async function createRelayServer(
   });
 
   const actualPort = await new Promise<number>((resolvePort, rejectPort) => {
-    wss.once('listening', () => {
-      const addr = wss.address();
+    httpServer.once('listening', () => {
+      const addr = httpServer.address();
       if (addr && typeof addr === 'object') {
         resolvePort(addr.port);
       } else {
         resolvePort(port);
       }
     });
-    wss.once('error', rejectPort);
+    httpServer.once('error', rejectPort);
+    httpServer.listen(port, host);
   });
 
   const url = `ws://${host}:${actualPort}`;
+  const httpUrl = `http://${host === '0.0.0.0' ? 'localhost' : host}:${actualPort}`;
   if (!options.quiet) {
     console.log(
       `[cocoon-relay] listening on ${url} (ML-DSA-87 auth, TEE=${enclave.mode}, 512 KiB cap, offline mailbox=${mailboxMaxFrames})`,
     );
+    if (serveStatic) {
+      console.log(`[cocoon-app]   serving web UI at ${httpUrl}`);
+    }
   }
 
   return {
+    server: httpServer,
     wss,
     port: actualPort,
     url,
+    httpUrl,
     enclave,
     getStats: () => ({
       onlineUsers: clients.size,
@@ -759,6 +833,7 @@ export async function createRelayServer(
       mailbox.clear();
       enclave.destroy();
       await new Promise<void>((resolveClose) => wss.close(() => resolveClose()));
+      await new Promise<void>((resolveHttp) => httpServer.close(() => resolveHttp()));
     },
   };
 }
@@ -770,5 +845,8 @@ const isMain =
 if (isMain) {
   const port = process.env.PORT ? Number(process.env.PORT) : 8787;
   const host = process.env.HOST ?? '0.0.0.0';
-  void createRelayServer(port, { host });
+  const currentDir = dirname(fileURLToPath(import.meta.url));
+  const defaultStatic = resolve(currentDir, '../../app/dist');
+  const staticDir = process.env.STATIC_DIR ?? (existsSync(join(defaultStatic, 'index.html')) ? defaultStatic : undefined);
+  void createRelayServer(port, { host, staticDir });
 }
