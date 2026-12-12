@@ -12,8 +12,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use cocoon_core::signing::{
-    sign_release_manifest, validate_manifest_path, verify_release_manifest, ManifestFileEntry,
-    ReleaseManifest, SignedReleaseManifest, RELEASE_MANIFEST_FORMAT,
+    sign_release_manifest, validate_manifest_path, verify_release_manifest_with_floor,
+    ManifestFileEntry, ReleaseManifest, SignedReleaseManifest, RELEASE_MANIFEST_FORMAT,
 };
 use cocoon_core::PROTOCOL_VERSION;
 use sha2::{Digest, Sha256};
@@ -130,22 +130,49 @@ pub fn sign_portable_directory(
     Ok(signed)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ReleaseVerifyPolicy<'a> {
+    pub expected_version: Option<&'a str>,
+    pub expected_target: Option<&'a str>,
+    pub min_built_at_ms: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct VerificationReport {
     pub signed_authentic: bool,
     pub verified_files: usize,
     pub signing_key_id: Option<String>,
+    pub version: Option<String>,
+    pub target: Option<String>,
+    pub built_at_ms: Option<u64>,
+    pub manifest_present: bool,
 }
 
 /// Verifies a signed portable release directory strictly against an independently provided
-/// ML-DSA-87 public key (`trusted_pub_b64`):
-/// 1. Parses and verifies the ML-DSA-87 signature on `RELEASE-MANIFEST.sig.json`.
-/// 2. Rejects any symlink or path escaping `base_dir`.
-/// 3. Verifies exact size and SHA-256 of every file in the manifest.
-/// 4. Scans the directory tree and fails closed if any unexpected executable/active file is present.
+/// ML-DSA-87 public key (`trusted_pub_b64`) with default policy.
 pub fn verify_signed_portable_release(
     base_dir: &Path,
     trusted_pub_b64: &str,
+) -> Result<VerificationReport, String> {
+    verify_signed_portable_release_with_policy(
+        base_dir,
+        trusted_pub_b64,
+        &ReleaseVerifyPolicy::default(),
+    )
+}
+
+/// Verifies a signed portable release directory strictly against an independently provided
+/// ML-DSA-87 public key (`trusted_pub_b64`) and explicit version/target/anti-rollback policy:
+/// 1. Parses and verifies the ML-DSA-87 signature on `RELEASE-MANIFEST.sig.json` + anti-rollback floor.
+/// 2. Verifies expected release `version` and `target` when configured.
+/// 3. Ensures required core runtime assets (relay binary + `client/index.html`) are covered.
+/// 4. Rejects any symlink, non-regular file, or path escaping `base_dir`.
+/// 5. Verifies exact size and SHA-256 of every file in the manifest.
+/// 6. Scans the directory tree and fails closed if any unexpected executable/active file is present.
+pub fn verify_signed_portable_release_with_policy(
+    base_dir: &Path,
+    trusted_pub_b64: &str,
+    policy: &ReleaseVerifyPolicy<'_>,
 ) -> Result<VerificationReport, String> {
     let canon_base = std::fs::canonicalize(base_dir)
         .map_err(|e| format!("cannot canonicalize bundle dir: {e}"))?;
@@ -161,7 +188,25 @@ pub fn verify_signed_portable_release(
     let signed: SignedReleaseManifest = serde_json::from_str(&raw)
         .map_err(|e| format!("malformed {SIGNED_MANIFEST_FILE}: {e}"))?;
 
-    verify_release_manifest(&signed, trusted_pub_b64).map_err(|e| e.to_string())?;
+    verify_release_manifest_with_floor(&signed, trusted_pub_b64, policy.min_built_at_ms)
+        .map_err(|e| e.to_string())?;
+
+    if let Some(expected_ver) = policy.expected_version {
+        if signed.manifest.version != expected_ver {
+            return Err(format!(
+                "release version mismatch: expected {}, got {}",
+                expected_ver, signed.manifest.version
+            ));
+        }
+    }
+    if let Some(expected_target) = policy.expected_target {
+        if signed.manifest.target != expected_target {
+            return Err(format!(
+                "release target mismatch: expected {}, got {}",
+                expected_target, signed.manifest.target
+            ));
+        }
+    }
 
     // Walk actual disk contents (rejecting any symlink anywhere in the bundle)
     let mut disk_files = Vec::new();
@@ -169,11 +214,24 @@ pub fn verify_signed_portable_release(
     let disk_map: HashMap<String, PathBuf> = disk_files.into_iter().collect();
 
     let mut manifest_paths = HashSet::with_capacity(signed.manifest.files.len());
+    let mut has_relay_bin = false;
+    let mut has_index_html = false;
     for entry in &signed.manifest.files {
         validate_manifest_path(&entry.path).map_err(|e| e.to_string())?;
+        if entry.path == "cocoon-relay.exe" || entry.path == "cocoon-relay" {
+            has_relay_bin = true;
+        }
+        if entry.path == "client/index.html" {
+            has_index_html = true;
+        }
         let candidate = canon_base.join(&entry.path);
-        let canon_target = std::fs::canonicalize(&candidate)
+        let meta = std::fs::symlink_metadata(&candidate)
             .map_err(|e| format!("missing packaged file {}: {e}", entry.path))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!("non-regular or symlink file rejected: {}", entry.path));
+        }
+        let canon_target = std::fs::canonicalize(&candidate)
+            .map_err(|e| format!("cannot resolve packaged file {}: {e}", entry.path))?;
         if !canon_target.starts_with(&canon_base) {
             return Err(format!(
                 "path containment violation for {}",
@@ -200,6 +258,13 @@ pub fn verify_signed_portable_release(
         manifest_paths.insert(entry.path.clone());
     }
 
+    if !has_relay_bin || !has_index_html {
+        return Err(
+            "signed manifest is incomplete: must cover relay executable and client/index.html"
+                .into(),
+        );
+    }
+
     // Detect unexpected executable or active script/web files not present in the signed manifest
     for (rel, full_path) in &disk_map {
         if rel == SIGNED_MANIFEST_FILE || rel == CHECKSUMS_FILE {
@@ -216,6 +281,10 @@ pub fn verify_signed_portable_release(
         signed_authentic: true,
         verified_files: signed.manifest.files.len(),
         signing_key_id: Some(signed.manifest.signing_key_id),
+        version: Some(signed.manifest.version),
+        target: Some(signed.manifest.target),
+        built_at_ms: Some(signed.manifest.built_at_ms),
+        manifest_present: true,
     })
 }
 
@@ -284,5 +353,9 @@ pub fn verify_checksums_only(base_dir: &Path) -> Result<VerificationReport, Stri
         signed_authentic: false,
         verified_files: verified,
         signing_key_id: None,
+        version: None,
+        target: None,
+        built_at_ms: None,
+        manifest_present: canon_base.join(SIGNED_MANIFEST_FILE).exists(),
     })
 }

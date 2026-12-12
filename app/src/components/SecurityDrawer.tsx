@@ -1,21 +1,20 @@
 import React, { useState } from 'react';
 import type { SessionState } from '../engine/session';
 import type { PrivacyMode } from '../engine/transport';
-import type { AttestationVerification, SafetyNumber } from '../engine/wasm';
+import type { AttestationVerification } from '../engine/wasm';
 import {
   AlertIcon,
   CloseIcon,
   CpuIcon,
-  DownloadIcon,
   PackageIcon,
   RefreshIcon,
+  ShieldCheckIcon,
   TerminalIcon,
   UploadIcon,
 } from './Icons';
 
 interface SecurityDrawerProps {
   state: SessionState;
-  selectedPeerSafety: { name: string; safety: SafetyNumber } | null;
   onClose: () => void;
   onRekeyRoom: () => void;
   onResetRelayPin: () => void;
@@ -36,14 +35,16 @@ function formatClock(ts: number): string {
 }
 
 function trustBadge(att: AttestationVerification | null): { cls: string; label: string } {
-  if (!att) return { cls: 'badge muted', label: 'LOCAL / OFFLINE' };
-  if (att.pin_mismatch) return { cls: 'badge err', label: 'IDENTITY CHANGED' };
-  if (!att.signature_valid) return { cls: 'badge err', label: 'INVALID QUOTE' };
-  if (att.trust_level === 'HARDWARE_TEE_VERIFIED') return { cls: 'badge ok', label: 'HARDWARE TEE VERIFIED' };
-  if (att.trust_level === 'HARDWARE_REPORT_UNVERIFIED_CHAIN') {
-    return { cls: 'badge warn', label: 'HW REPORT (UNVERIFIED)' };
+  if (!att) return { cls: 'chip', label: 'LOCAL / OFFLINE' };
+  if (att.pin_mismatch) return { cls: 'chip chip--err', label: 'IDENTITY CHANGED' };
+  if (!att.signature_valid) return { cls: 'chip chip--err', label: 'INVALID QUOTE' };
+  if (att.trust_level === 'HARDWARE_TEE_VERIFIED') {
+    return { cls: 'chip chip--ok', label: 'HARDWARE TEE VERIFIED' };
   }
-  return { cls: 'badge info', label: 'SOFTWARE RELAY (TOFU)' };
+  if (att.trust_level === 'HARDWARE_REPORT_UNVERIFIED_CHAIN') {
+    return { cls: 'chip chip--warn', label: 'HW REPORT (UNVERIFIED)' };
+  }
+  return { cls: 'chip', label: 'SOFTWARE RELAY (TOFU)' };
 }
 
 export function SecurityDrawer(props: SecurityDrawerProps) {
@@ -54,7 +55,9 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
 
   const downloadSneakernet = () => {
     if (!state.sneakernetExport) return;
-    const url = URL.createObjectURL(new Blob([state.sneakernetExport], { type: 'application/json' }));
+    const url = URL.createObjectURL(
+      new Blob([state.sneakernetExport], { type: 'application/json' }),
+    );
     const a = document.createElement('a');
     a.href = url;
     a.download = `cocoon-v4-${Date.now()}.cocoon`;
@@ -63,22 +66,27 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
   };
 
   return (
-    <aside className="drawer" aria-label="Advanced Security and Network Inspector">
-      <div className="drawer-head">
-        <span className="drawer-title">
-          <TerminalIcon size={14} /> Advanced Inspector
-        </span>
-        <button type="button" className="icon-btn" onClick={props.onClose} aria-label="Close inspector">
-          <CloseIcon size={15} />
+    <aside className="side" aria-label="Advanced inspector">
+      <div className="side-head">
+        <h2 className="h3">
+          <TerminalIcon /> Advanced inspector
+        </h2>
+        <button
+          type="button"
+          className="btn btn--icon btn--quiet"
+          onClick={props.onClose}
+          aria-label="Close advanced inspector"
+        >
+          <CloseIcon />
         </button>
       </div>
 
-      <div className="drawer-tabs" role="tablist">
+      <div className="tabs" role="tablist">
         <button
           type="button"
           role="tab"
           aria-selected={tab === 'security'}
-          className={`drawer-tab ${tab === 'security' ? 'active' : ''}`}
+          className="tab"
           onClick={() => setTab('security')}
         >
           Security
@@ -87,7 +95,7 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
           type="button"
           role="tab"
           aria-selected={tab === 'network'}
-          className={`drawer-tab ${tab === 'network' ? 'active' : ''}`}
+          className="tab"
           onClick={() => setTab('network')}
         >
           Transport
@@ -96,104 +104,107 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
           type="button"
           role="tab"
           aria-selected={tab === 'wire'}
-          className={`drawer-tab ${tab === 'wire' ? 'active' : ''}`}
+          className="tab"
           onClick={() => setTab('wire')}
         >
           Wire ({state.wireTap.length})
         </button>
       </div>
 
-      <div className="drawer-body">
+      <div className="side-body" role="tabpanel">
         {tab === 'security' && (
           <>
-            <section className="panel-block">
-              <div className="panel-row">
-                <span className="eyebrow">Production Room Crypto</span>
-                <span className="badge ok">RUST / WASM</span>
+            <section className="stack">
+              <div className="row between">
+                <h3 className="h3">Room crypto</h3>
+                <span className="chip chip--ok">
+                  <CpuIcon /> RUST / WASM
+                </span>
               </div>
+
               {state.protocolInfo && (
-                <div className="kv-list">
+                <dl className="dl">
                   <div>
-                    <span>Suite</span>
-                    <code>{state.protocolInfo.suite_id}</code>
+                    <dt>Suite</dt>
+                    <dd>{state.protocolInfo.suite_id}</dd>
                   </div>
                   <div>
-                    <span>Room Protocol</span>
-                    <code>Epoch Hybrid KEM + Sealed-Sender ML-DSA-87 + Per-Sender HKDF Chains</code>
+                    <dt>Room protocol</dt>
+                    <dd>
+                      SealedRoomCommit + Hybrid KEM + Sealed-Sender ML-DSA-87 + Per-Sender HKDF
+                      Chains
+                    </dd>
                   </div>
                   <div>
-                    <span>Epoch</span>
-                    <code>{state.room ? `Epoch ${state.room.epoch}` : '—'}</code>
+                    <dt>Epoch</dt>
+                    <dd>
+                      {state.room
+                        ? `Epoch ${state.room.epoch} (${state.room.confirmed_member_ids.length}/${state.room.members.length} confirmed)`
+                        : '—'}
+                    </dd>
                   </div>
                   <div>
-                    <span>Your Fingerprint</span>
-                    <code>{state.localFingerprint || '—'}</code>
+                    <dt>Your fingerprint</dt>
+                    <dd>{state.localFingerprint || '—'}</dd>
                   </div>
                   <div>
-                    <span>Room Fingerprint</span>
-                    <code>{state.roomSafetyFingerprint || '—'}</code>
+                    <dt>Room fingerprint</dt>
+                    <dd>{state.roomSafetyFingerprint || '—'}</dd>
                   </div>
-                </div>
+                </dl>
               )}
 
               {state.room && !state.room.terminated && (
-                <div className="btn-group">
-                  <button type="button" className="btn btn-primary" onClick={props.onRekeyRoom}>
-                    <RefreshIcon size={13} /> {state.room.is_host ? 'Rotate Room Keys' : 'Rotate My Prekey'}
+                <div>
+                  <button type="button" className="btn" onClick={props.onRekeyRoom}>
+                    <RefreshIcon /> {state.room.is_host ? 'Rotate room keys' : 'Rotate my prekey'}
                   </button>
                 </div>
               )}
             </section>
 
-            {props.selectedPeerSafety && (
-              <section className="panel-block">
-                <span className="eyebrow">Safety Number · {props.selectedPeerSafety.name}</span>
-                <div className="safety-grid">
-                  {props.selectedPeerSafety.safety.blocks.map((b, i) => (
-                    <span key={i} className="safety-cell">
-                      {b}
-                    </span>
-                  ))}
-                </div>
-                <p className="caption">Compare out-of-band to verify no key substitution occurred.</p>
-              </section>
-            )}
+            <hr className="rule" />
 
-            <section className="panel-block">
-              <div className="panel-row">
-                <span className="eyebrow">Relay Identity &amp; Pinning</span>
+            <section className="stack">
+              <div className="row between">
+                <h3 className="h3">Relay identity and pinning</h3>
                 <span className={badge.cls}>{badge.label}</span>
               </div>
+
               {state.attestation ? (
                 <>
-                  <div className={`callout ${state.attestation.pin_mismatch ? 'err' : 'info'}`}>
-                    {state.attestation.pin_mismatch ? <AlertIcon size={14} /> : <CpuIcon size={14} />}
+                  <p className={`callout${state.attestation.pin_mismatch ? ' callout--err' : ''}`}>
+                    <AlertIcon />
                     <span>{state.attestation.reason}</span>
-                  </div>
+                  </p>
                   {state.attestationQuote && (
-                    <div className="kv-list">
+                    <dl className="dl">
                       <div>
-                        <span>Relay ID</span>
-                        <code>{state.attestationQuote.relay_id}</code>
+                        <dt>Relay ID</dt>
+                        <dd>{state.attestationQuote.relay_id}</dd>
                       </div>
                       <div>
-                        <span>Platform</span>
-                        <code>{state.attestationQuote.platform}</code>
+                        <dt>Platform</dt>
+                        <dd>{state.attestationQuote.platform}</dd>
                       </div>
                       <div>
-                        <span>Binary SHA-384 (self-reported)</span>
-                        <code>{state.attestationQuote.code_measurement_sha384.slice(0, 24)}…</code>
+                        <dt>Binary SHA-384 (self-reported)</dt>
+                        <dd>{state.attestationQuote.code_measurement_sha384.slice(0, 24)}…</dd>
                       </div>
-                    </div>
+                    </dl>
                   )}
                   {state.pinnedRelay && (
-                    <button type="button" className="btn btn-danger" onClick={props.onResetRelayPin}>
-                      Clear Relay Key Pin
+                    <button
+                      type="button"
+                      className="btn btn--danger btn--block"
+                      onClick={props.onResetRelayPin}
+                    >
+                      Clear relay key pin
                     </button>
                   )}
                 </>
               ) : (
-                <p className="caption">No remote relay quote (same-device demo or offline).</p>
+                <p className="hint">No remote relay quote (same-device demo or offline).</p>
               )}
             </section>
           </>
@@ -201,107 +212,114 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
 
         {tab === 'network' && (
           <>
-            <section className="panel-block">
-              <div className="panel-row">
-                <span className="eyebrow">Transport Policy</span>
-                <span className="badge info">{state.transportKind.toUpperCase()}</span>
+            <section className="stack">
+              <div className="row between">
+                <h3 className="h3">Transport</h3>
+                <span className="chip">{state.transportKind.toUpperCase()}</span>
               </div>
-              <fieldset className="radio-fieldset">
-                <legend>Preference (applies to next connection)</legend>
-                <label className="radio-row">
+
+              <fieldset className="group">
+                <legend className="label">
+                  Connection privacy (applies to the next connection)
+                </legend>
+                <label className="choice">
                   <input
                     type="radio"
                     name="drawerPrivacy"
                     checked={state.privacyMode === 'auto'}
                     onChange={() => props.onChangePrivacyMode('auto')}
                   />
-                  <span>
-                    <strong>Automatic connection</strong>
-                    <small>Direct P2P when possible (peers see each other&apos;s IP), relay fallback.</small>
+                  <b>Automatic connection</b>
+                  <span className="hint">
+                    Direct P2P when possible (peers see each other&apos;s IP), relay fallback.
                   </span>
                 </label>
-                <label className="radio-row">
+                <label className="choice">
                   <input
                     type="radio"
                     name="drawerPrivacy"
                     checked={state.privacyMode === 'hide-ip'}
                     onChange={() => props.onChangePrivacyMode('hide-ip')}
                   />
-                  <span>
-                    <strong>Hide my IP from other participants</strong>
-                    <small>Relay-only; relay infrastructure can still observe IP, timing, and volume.</small>
+                  <b>Hide my IP from other participants</b>
+                  <span className="hint">
+                    Relay-only. Relay infrastructure can still observe IP, timing and volume.
                   </span>
                 </label>
               </fieldset>
             </section>
 
-            <section className="panel-block">
-              <div className="panel-row">
-                <span className="eyebrow">Offline Packet Exchange</span>
-                <PackageIcon size={14} />
-              </div>
+            <hr className="rule" />
+
+            <section className="stack">
+              <h3 className="h3">Offline packet exchange</h3>
               {state.sneakernetExport && (
-                <button type="button" className="btn" onClick={downloadSneakernet}>
-                  <DownloadIcon size={13} /> Download Latest Packet (.cocoon)
+                <button type="button" className="btn btn--block" onClick={downloadSneakernet}>
+                  <PackageIcon /> Download latest packet (.cocoon)
                 </button>
               )}
-              <textarea
-                rows={3}
-                className="mono-input"
-                value={importText}
-                onChange={(e) => setImportText(e.target.value)}
-                placeholder="Paste .cocoon JSON packet…"
-              />
+              <div className="field">
+                <label className="label" htmlFor="offline-packet">
+                  Packet from another device
+                </label>
+                <textarea
+                  id="offline-packet"
+                  className="input input--data"
+                  value={importText}
+                  onChange={(e) => setImportText(e.target.value)}
+                  placeholder="Paste .cocoon JSON packet…"
+                />
+              </div>
               <button
                 type="button"
-                className="btn"
+                className="btn btn--block"
                 disabled={!importText.trim()}
                 onClick={() => {
                   props.onImportSneakernet(importText);
                   setImportText('');
                 }}
               >
-                <UploadIcon size={13} /> Import Offline Packet
+                <UploadIcon /> Import offline packet
               </button>
               {state.sneakernetNotice && (
-                <div className={`callout ${state.sneakernetNotice.kind}`}>
+                <p className={`callout callout--${state.sneakernetNotice.kind}`}>
+                  {state.sneakernetNotice.kind === 'ok' ? <ShieldCheckIcon /> : <AlertIcon />}
                   <span>{state.sneakernetNotice.text}</span>
-                </div>
+                </p>
               )}
             </section>
           </>
         )}
 
         {tab === 'wire' && (
-          <section className="panel-block">
-            <div className="panel-row">
-              <span className="eyebrow">Opaque Wire Frames</span>
+          <>
+            <div className="row between">
+              <h3 className="h3">Opaque wire frames</h3>
               {state.wireTap.length > 0 && (
-                <button type="button" className="btn btn-sm" onClick={props.onClearWireTap}>
+                <button type="button" className="btn btn--sm" onClick={props.onClearWireTap}>
                   Clear
                 </button>
               )}
             </div>
             {state.wireTap.length === 0 ? (
-              <p className="caption">No frames observed yet.</p>
+              <p className="hint">No frames observed yet.</p>
             ) : (
-              <div className="wire-list">
+              <div className="stack">
                 {state.wireTap.map((entry) => (
-                  <div key={entry.id} className="wire-card">
-                    <div className="wire-meta">
-                      <span className={`wire-dir ${entry.direction}`}>{entry.direction.toUpperCase()}</span>
-                      <span>{entry.frameType}</span>
-                      <span className="muted-text">
-                        {entry.bytes}B · {formatClock(entry.ts)}
-                      </span>
-                    </div>
-                    <div className="wire-summary">{entry.summary}</div>
-                    <pre className="wire-pre">{entry.preview}</pre>
-                  </div>
+                  <details key={entry.id} className="frame">
+                    <summary>
+                      <span className={entry.direction}>{entry.direction.toUpperCase()}</span>
+                      <b>{entry.frameType}</b>
+                      <span>{entry.bytes} B</span>
+                      <time>{formatClock(entry.ts)}</time>
+                    </summary>
+                    <p>{entry.summary}</p>
+                    <pre>{entry.preview}</pre>
+                  </details>
                 ))}
               </div>
             )}
-          </section>
+          </>
         )}
       </div>
     </aside>

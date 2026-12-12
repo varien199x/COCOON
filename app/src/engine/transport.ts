@@ -156,7 +156,7 @@ function summarizeFrame(obj: Record<string, unknown>): string {
     case 'join_request':
       return 'Encrypted join request blob';
     case 'room_commit':
-      return 'Signed Epoch Commit + per-member hybrid KEM wraps';
+      return 'Encrypted SealedRoomCommit + anonymous hybrid KEM wraps';
     case 'room_msg':
       return 'Sealed-sender ML-DSA-87 + XChaCha20-Poly1305 message';
     case 'room_chunk':
@@ -599,7 +599,7 @@ export class RoomTransport {
       }
     }
 
-    // 3. Zero-Knowledge WebSocket Relay (authoritative fanout & offline delivery)
+    // 3. Content-Blind WebSocket Relay (authoritative fanout & offline delivery)
     if (this.ws && this.ws.readyState === WebSocket.OPEN && this.status === 'connected') {
       this.ws.send(raw);
       if (frame.t !== 'room_chunk') this.tap('tx', 'relay-ws', frame, raw.length);

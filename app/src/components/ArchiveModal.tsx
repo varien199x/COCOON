@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { ChatMessage } from '../engine/session';
 import {
   exportArchivePassphraseWasm,
@@ -16,6 +16,7 @@ import {
   DownloadIcon,
   FileIcon,
   LockIcon,
+  ShieldCheckIcon,
   UploadIcon,
 } from './Icons';
 
@@ -68,6 +69,14 @@ export function ArchiveModal({
   const [unlockSecret, setUnlockSecret] = useState('');
   const [opened, setOpened] = useState<ArchivePayload | null>(null);
   const [selectedContinueIndices, setSelectedContinueIndices] = useState<Set<number>>(new Set());
+
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
 
   const ensureRecovery = () => {
     if (!recoverySecret) {
@@ -152,49 +161,61 @@ export function ArchiveModal({
     }
   };
 
+  const title =
+    mode === 'export'
+      ? 'Save encrypted copy (.cocoon)'
+      : opened
+        ? opened.room_name || 'Saved conversation'
+        : 'Open encrypted archive (.cocoon)';
+
   return (
-    <div
-      className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={mode === 'export' ? 'Save encrypted copy' : 'Open encrypted archive'}
-      onClick={onClose}
-    >
-      <div className="modal-card modal-wide" onClick={(e) => e.stopPropagation()}>
-        <div className="panel-row">
-          <h3>
-            {mode === 'export' ? 'Save encrypted copy (.cocoon)' : 'Open encrypted archive (.cocoon)'}
-          </h3>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close dialog">
-            <CloseIcon size={15} />
+    <div className="scrim" onClick={onClose}>
+      <section
+        className={opened ? 'dialog dialog--wide' : 'dialog'}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="archive-dlg-title"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <header>
+          <h2 className="h2" id="archive-dlg-title">
+            {title}
+          </h2>
+          <button
+            type="button"
+            className="btn btn--icon btn--quiet"
+            onClick={onClose}
+            aria-label="Close"
+          >
+            <CloseIcon />
           </button>
-        </div>
+        </header>
 
         {mode === 'export' ? (
           <>
-            <div className="callout warn">
-              <AlertIcon size={15} />
+            <p className="callout callout--warn">
+              <AlertIcon />
               <span>
-                There is no password recovery. If you lose your password or recovery secret, this
-                archive cannot be opened. Room expiration will not delete exported files.
+                There is no password recovery. If you lose your passphrase or recovery secret, this
+                copy cannot be opened. Saved copies are not deleted when the room expires.
               </span>
-            </div>
+            </p>
 
-            <fieldset className="radio-fieldset">
-              <legend>Protection method</legend>
-              <label className="radio-row">
+            <fieldset className="group">
+              <legend className="label">Protection</legend>
+              <label className="choice">
                 <input
                   type="radio"
                   name="archiveProtect"
                   checked={protectWith === 'passphrase'}
                   onChange={() => setProtectWith('passphrase')}
                 />
-                <span>
-                  <strong>Passphrase (Argon2id + XChaCha20-Poly1305)</strong>
-                  <small>Choose a passphrase of at least 8 characters.</small>
+                <b>Passphrase</b>
+                <span className="hint">
+                  You choose it. At least 8 characters. Argon2id + XChaCha20-Poly1305.
                 </span>
               </label>
-              <label className="radio-row">
+              <label className="choice">
                 <input
                   type="radio"
                   name="archiveProtect"
@@ -204,59 +225,64 @@ export function ArchiveModal({
                     ensureRecovery();
                   }}
                 />
-                <span>
-                  <strong>Generated 256-bit recovery secret</strong>
-                  <small>High-entropy key generated locally inside WASM memory.</small>
+                <b>Generated 256-bit recovery secret</b>
+                <span className="hint">
+                  Made on this computer inside WASM memory. Keep it somewhere safe.
                 </span>
               </label>
             </fieldset>
 
             {protectWith === 'passphrase' ? (
               <div className="field">
-                <label htmlFor="archive-pass">Archive passphrase</label>
+                <label className="label" htmlFor="archive-pass">
+                  Archive passphrase
+                </label>
                 <input
                   id="archive-pass"
                   type="password"
+                  className="input"
                   value={passphrase}
                   onChange={(e) => setPassphrase(e.target.value)}
-                  placeholder="At least 8 characters…"
+                  placeholder="At least 8 characters"
                   autoFocus
                 />
               </div>
             ) : (
               <div className="field">
-                <label htmlFor="archive-rec">Save this recovery secret before exporting</label>
+                <label className="label" htmlFor="archive-rec">
+                  Save this recovery secret before exporting
+                </label>
                 <textarea
                   id="archive-rec"
-                  rows={2}
                   readOnly
-                  className="mono-input"
+                  className="input input--data"
                   value={recoverySecret}
                 />
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => {
-                    void navigator.clipboard.writeText(recoverySecret);
-                    setCopiedRecovery(true);
-                    window.setTimeout(() => setCopiedRecovery(false), 1800);
-                  }}
-                >
-                  {copiedRecovery ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
-                  {copiedRecovery ? 'Recovery secret copied' : 'Copy recovery secret'}
-                </button>
+                <div>
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(recoverySecret);
+                      setCopiedRecovery(true);
+                      window.setTimeout(() => setCopiedRecovery(false), 1800);
+                    }}
+                  >
+                    {copiedRecovery ? <CheckIcon /> : <CopyIcon />}
+                    {copiedRecovery ? 'Recovery secret copied' : 'Copy recovery secret'}
+                  </button>
+                </div>
               </div>
             )}
 
             {exportablePool.length > 0 && (
-              <div className="field">
-                <label>
-                  Select messages &amp; attachments to include ({selectedExportIds.size} of{' '}
-                  {exportablePool.length})
-                </label>
+              <fieldset className="group">
+                <legend className="label">
+                  Messages and files to include ({selectedExportIds.size} of {exportablePool.length})
+                </legend>
                 <div className="archive-select-list">
                   {exportablePool.map((m) => (
-                    <label key={m.id} className="checkbox-row archive-select-row">
+                    <label key={m.id} className="choice">
                       <input
                         type="checkbox"
                         checked={selectedExportIds.has(m.id)}
@@ -268,145 +294,108 @@ export function ArchiveModal({
                         }}
                       />
                       <span>
-                        <strong>{m.senderName ?? 'Participant'}:</strong>{' '}
-                        {m.text ? m.text.slice(0, 64) : m.attachment ? `[File: ${m.attachment.name}]` : ''}
+                        <b>{m.senderName ?? 'Participant'}:</b>{' '}
+                        {m.text
+                          ? m.text.slice(0, 72)
+                          : m.attachment
+                            ? `[File: ${m.attachment.name}]`
+                            : ''}
                       </span>
                     </label>
                   ))}
                 </div>
-              </div>
+              </fieldset>
             )}
 
-            <button
-              type="button"
-              className="btn btn-primary btn-lg"
-              disabled={
-                protectWith === 'passphrase' ? passphrase.length < 8 : recoverySecret.length < 64
-              }
-              onClick={handleExport}
-            >
-              <DownloadIcon size={14} /> Download encrypted .cocoon archive
-            </button>
+            <footer>
+              <button
+                type="button"
+                className="btn btn--primary btn--lg btn--block"
+                disabled={
+                  protectWith === 'passphrase' ? passphrase.length < 8 : recoverySecret.length < 64
+                }
+                onClick={handleExport}
+              >
+                <DownloadIcon /> Download encrypted .cocoon archive
+              </button>
+            </footer>
           </>
         ) : !opened ? (
           <>
-            <p className="caption">
-              Opens entirely offline inside Rust/WASM. Read-only; no external links or images are
-              fetched.
+            <p className="sm muted">
+              Opens entirely offline on this computer. Read-only; no external links or images are
+              loaded.
             </p>
             <div className="field">
-              <label htmlFor="archive-file">Select .cocoon archive file</label>
+              <label className="label" htmlFor="archive-file">
+                Archive file (.cocoon)
+              </label>
               <input
                 id="archive-file"
                 type="file"
+                className="input"
                 accept=".cocoon,.json,application/json"
                 onChange={handleFileSelect}
               />
             </div>
             <div className="field">
-              <label htmlFor="archive-secret">Passphrase or recovery secret</label>
+              <label className="label" htmlFor="archive-secret">
+                Passphrase or recovery secret
+              </label>
               <input
                 id="archive-secret"
                 type="password"
+                className="input"
                 value={unlockSecret}
                 onChange={(e) => setUnlockSecret(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') handleUnlock();
+                  if (e.key === 'Enter' && rawArchiveText.trim() && unlockSecret.trim()) {
+                    handleUnlock();
+                  }
                 }}
-                placeholder="Enter passphrase or 256-bit recovery secret…"
+                placeholder="Enter passphrase or 256-bit recovery secret"
               />
             </div>
-            {exportablePool.length > 0 && (
-              <div className="field">
-                <label>
-                  Select messages &amp; attachments to include ({selectedExportIds.size} of{' '}
-                  {exportablePool.length})
-                </label>
-                <div className="archive-select-list">
-                  {exportablePool.map((m) => (
-                    <label key={m.id} className="checkbox-row archive-select-row">
-                      <input
-                        type="checkbox"
-                        checked={selectedExportIds.has(m.id)}
-                        onChange={(e) => {
-                          const next = new Set(selectedExportIds);
-                          if (e.target.checked) next.add(m.id);
-                          else next.delete(m.id);
-                          setSelectedExportIds(next);
-                        }}
-                      />
-                      <span>
-                        <strong>{m.senderName ?? 'Participant'}:</strong>{' '}
-                        {m.text ? m.text.slice(0, 64) : m.attachment ? `[File: ${m.attachment.name}]` : ''}
-                      </span>
-                    </label>
-                  ))}
-                </div>
-              </div>
-            )}
 
-            <button
-              type="button"
-              className="btn btn-primary btn-lg"
-              disabled={!rawArchiveText.trim() || !unlockSecret.trim()}
-              onClick={handleUnlock}
-            >
-              <LockIcon size={14} /> Decrypt &amp; view offline
-            </button>
+            <footer>
+              <button
+                type="button"
+                className="btn btn--primary btn--lg btn--block"
+                disabled={!rawArchiveText.trim() || !unlockSecret.trim()}
+                onClick={handleUnlock}
+              >
+                <LockIcon /> Decrypt and view offline
+              </button>
+            </footer>
           </>
         ) : (
-          <div className="archive-viewer">
-            <div className="panel-row">
-              <div>
-                <strong>{opened.room_name}</strong>
-                <div className="caption">
-                  Read-only offline copy · Exported {new Date(opened.exported_at_ms).toLocaleString()} ·{' '}
-                  {opened.messages.length} message(s)
-                </div>
-              </div>
-              <div className="btn-group">
-                {onStartNewRoomFromArchive && (
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => {
-                      const chosen = Array.from(selectedContinueIndices).sort((a, b) => a - b);
-                      onStartNewRoomFromArchive(opened, chosen);
-                      onClose();
-                    }}
-                  >
-                    Start a new room from this conversation
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => {
-                    setOpened(null);
-                    setRawArchiveText('');
-                  }}
-                >
-                  <UploadIcon size={12} /> Open another
-                </button>
-              </div>
-            </div>
+          <>
+            <p className="status">
+              <span className="state state--ok">Decrypted on this computer</span>
+              <span>Read-only</span>
+              <span>Offline</span>
+              <span className="data">
+                Exported {new Date(opened.exported_at_ms).toLocaleString()} ·{' '}
+                {opened.messages.length} message(s)
+              </span>
+            </p>
 
             {onStartNewRoomFromArchive && (
-              <p className="caption">
+              <p className="hint">
                 Starting a new room creates fresh encryption keys and invitations. Selected messages
                 appear locally for context only and are never sent to the new room.
               </p>
             )}
 
-            <div className="archive-list">
+            <div className="transcript">
               {opened.messages.length === 0 ? (
-                <p className="caption">This archive contains no messages.</p>
+                <p className="notice">This archive contains no messages.</p>
               ) : (
                 opened.messages.map((m, idx) => (
-                  <article key={idx} className="archive-msg">
-                    <div className="msg-head">
-                      <label className="checkbox-row">
-                        {onStartNewRoomFromArchive && (
+                  <article key={idx} className="msg msg--in">
+                    <div className="msg-meta">
+                      {onStartNewRoomFromArchive ? (
+                        <label className="row">
                           <input
                             type="checkbox"
                             checked={selectedContinueIndices.has(idx)}
@@ -417,23 +406,25 @@ export function ArchiveModal({
                               setSelectedContinueIndices(next);
                             }}
                           />
-                        )}
-                        <span className="msg-author">{m.sender_name}</span>
-                      </label>
-                      <span className="msg-time">{new Date(m.sent_at_ms).toLocaleString()}</span>
+                          <span>{m.sender_name}</span>
+                        </label>
+                      ) : (
+                        <span>{m.sender_name}</span>
+                      )}
+                      <time>{new Date(m.sent_at_ms).toLocaleString()}</time>
                     </div>
                     {m.text && <p className="msg-text">{m.text}</p>}
                     {m.attachment && (
-                      <div className="attachment-meta">
-                        <span className="attachment-name">
-                          <FileIcon size={13} /> {m.attachment.name}
+                      <div className="msg-link">
+                        <span className="drop-name sm">
+                          <FileIcon /> {m.attachment.name}
                         </span>
                         <button
                           type="button"
-                          className="btn btn-sm"
+                          className="btn btn--sm"
                           onClick={() => downloadAttachment(m.attachment!)}
                         >
-                          <DownloadIcon size={12} /> Extract
+                          <DownloadIcon /> Extract
                         </button>
                       </div>
                     )}
@@ -441,15 +432,45 @@ export function ArchiveModal({
                 ))
               )}
             </div>
-          </div>
+
+            <footer>
+              <button
+                type="button"
+                className="btn btn--lg"
+                onClick={() => {
+                  setOpened(null);
+                  setRawArchiveText('');
+                }}
+              >
+                <UploadIcon /> Open another
+              </button>
+              <button type="button" className="btn btn--lg" onClick={onClose}>
+                Close
+              </button>
+              {onStartNewRoomFromArchive && (
+                <button
+                  type="button"
+                  className="btn btn--primary btn--lg"
+                  onClick={() => {
+                    const chosen = Array.from(selectedContinueIndices).sort((a, b) => a - b);
+                    onStartNewRoomFromArchive(opened, chosen);
+                    onClose();
+                  }}
+                >
+                  Start a new room from this conversation
+                </button>
+              )}
+            </footer>
+          </>
         )}
 
         {status && (
-          <div className={`callout ${status.kind}`} role="status">
+          <p className={`callout callout--${status.kind}`} role="status">
+            {status.kind === 'ok' ? <ShieldCheckIcon /> : <AlertIcon />}
             <span>{status.text}</span>
-          </div>
+          </p>
         )}
-      </div>
+      </section>
     </div>
   );
 }

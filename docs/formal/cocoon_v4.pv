@@ -1,37 +1,64 @@
 (*
- * COCOON v4 — Adversarial ProVerif Applied Pi-Calculus Model
+ * COCOON v4 — Adversarial ProVerif 2.05 Applied Pi-Calculus Model
  * Target: crates/cocoon-core/src/room.rs & crates/cocoon-core/src/transfer.rs
  *
- * Models the ACTUAL implemented production room protocol under a full Dolev-Yao
- * network/relay adversary (`c_relay`) PLUS a malicious authorized 3rd participant (`Eve`)
- * AND mid-epoch RAM compromise after `epoch_secret` zeroization (`phase 1`):
+ * Models the ACTUAL production room protocol under a full Dolev-Yao network/relay
+ * adversary (`c_relay`) PLUS a malicious authorized 3rd participant (`Eve`) PLUS
+ * full retained-state endpoint compromises:
  *
- *   1. Compact InviteCapability (room_id, invite_id, invite_secret) shared via URL fragment.
- *   2. JoinRequest: Joiner generates ephemeral (ML-DSA-87 id, Hybrid KEM prekey), signs
- *      SignedKeyPackage, and AEAD-seals it under HKDF(invite_secret, room_id || invite_id).
- *   3. Welcome RoomCommit: Host verifies SignedKeyPackage, derives fresh epoch_secret,
- *      wraps epoch_secret via Hybrid KEM (X25519 + ML-KEM-1024), signs canonical transcript
- *      with Host ML-DSA-87, and binds welcome_auth = HMAC(invite_aead_key, th).
- *   4. Malicious Authorized Insider (Eve) in a 3-party room (Host, Bob, Eve):
- *      - Eve legitimately knows epoch_secret_insider, meta_k_insider, and next_chain_insider.
- *      - Proves Eve STILL CANNOT forge an authenticated message from Host to Bob
- *        (individual ML-DSA-87 signature authentication).
- *      - Proves Eve STILL CANNOT decrypt a COCOON Drop file chunk whose FileKeyGrant was
- *        wrapped via Hybrid KEM only to Bob.
- *      - Proves after Host removes Eve in Epoch 3 (mixing fresh_e3), Eve STILL CANNOT
- *        decrypt `msg_after_removal`.
- *   5. Mid-epoch RAM compromise (`phase 1`) in a 2-party room (Host, Bob):
- *      - Raw `epoch_secret2` is immediately zeroized in `install_epoch`; attacker only
- *        learns retained `next_chain2` and `meta_k2` in `phase 1`.
- *      - Proves previously sent `msg_epoch2` remains secret (within-epoch forward secrecy).
+ *   Scenario A (2-Party Room: SealedRoomCommit + Full Retained-State Forward Secrecy):
+ *     - Compact InviteCapability (room_id, invite_id, invite_secret) via URL fragment.
+ *     - Joiner sends AEAD-sealed SignedKeyPackage under HKDF(invite_secret, room_id || invite_id).
+ *     - Host admits Bob in Epoch 2 via `SealedRoomCommit`:
+ *       outer envelope has ONLY anonymous per-epoch `recipient_tag`, Hybrid KEM wrap, and
+ *       `sealed_commit_ct` encrypted under `HKDF(epoch_secret2, room_id || epoch)`.
+ *     - Host encrypts `msg_epoch2_fs` at seq=0, advances sender chain to seq=1 -> seq=2,
+ *       retains a distinct skipped key (seq=1), `meta_k2`, and `next_chain2` (raw `epoch_secret2`
+ *       and spent `msg_k2_0` are immediately zeroized).
+ *     - Bob sends ML-DSA-87 signed `PrekeyUpdate(bob_kem_pk2)`. Host issues Epoch 3 rekey
+ *       wrapping `epoch_secret3` to `bob_kem_pk2`. Bob promotes `bob_kem_sk2` and zeroizes
+ *       spent `bob_kem_sk1`.
+ *     - `phase 1`: FULL RETAINED-STATE COMPROMISE of BOTH Host and Bob!
+ *       Attacker learns ALL currently retained secrets of BOTH endpoints:
+ *       Host (`host_sk`, `host_kem_sk`, `host_chain2_2`, `bob_chain2_0`, `skipped_k2_1`,
+ *             `meta_k2`, `next_chain2`, `meta_k3`, `next_chain3`, `host_chain3_1`, `drop_key_a`)
+ *       AND Bob (`bob_sk`, `bob_kem_sk2`, `meta_k3`, `next_chain3`, `host_chain3_1`, `bob_chain3_0`),
+ *       while ALSO possessing recorded Phase 0 ciphertexts & epoch wraps (`ct2`, `wrapped_e2`).
+ *     - Proves `msg_epoch2_fs` STILL remains confidential (within-epoch + post-rotation cross-epoch FS).
+ *
+ *   Scenario B (2-Party Room: Post-Compromise Security Recovery + SealedRoomCommit Secrecy):
+ *     - Models temporary compromise of ALL Epoch 2 secrets + Bob's spent `bob_kem_sk1_pcs`
+ *       (leaked directly to attacker on `c_relay`).
+ *     - After attacker loses endpoint access, Bob generates fresh `bob_kem_sk2_pcs` and sends
+ *       ML-DSA-87 signed `PrekeyUpdate`. Host verifies it under pinned `bob_pk`, mixes fresh
+ *       entropy `fresh_e3_pcs`, wraps `epoch_secret3_pcs` to `bob_kem_pk2_pcs`, seals
+ *       `room_name_secret` inside Epoch 3 `SealedRoomCommit`, and sends `msg_pcs_recovered`.
+ *     - Proves BOTH `msg_pcs_recovered` AND `room_name_secret` remain confidential!
+ *
+ *   Scenario C (3-Party Room: Malicious Authorized Insider Eve + Drop + Post-Removal Exclusion):
+ *     - Malicious authorized member Eve holds `epoch_secret2`, `meta_k2`, `next_chain2`, `room_id`.
+ *     - Proves Eve STILL CANNOT forge an authenticated message from Host to Bob.
+ *     - Proves Eve STILL CANNOT decrypt Bob's COCOON Drop file chunk (`drop_file_for_bob`).
+ *     - Host removes Eve in Epoch 3 (`SealedRoomCommit` with `fresh_e3`, NO wrap for Eve;
+ *       only signed `MemberRemoved` notice under `meta_k2`).
+ *     - Proves Eve CANNOT decrypt `msg_after_eve_removal` OR Epoch 3's encrypted `SealedRoomCommit`
+ *       roster/metadata (`epoch3_roster_secret`).
+ *
+ *   Reachability Sanity Checks:
+ *     - Five explicit reachability queries (`SanityReached*`) verify every protocol branch executes
+ *       and NO authentication query is vacuously satisfied.
+ *
+ * EXPLICIT MODEL ASSUMPTIONS & NON-GOALS:
+ *   - Idealized symbolic cryptography (Dolev-Yao; perfect AEAD, EUF-CMA ML-DSA-87, IND-CCA2
+ *     Hybrid KEM, collision-resistant SHA-384 / HKDF-SHA-384 / HMAC-SHA-384).
+ *   - Pre-rotation window: If Bob's endpoint is compromised BEFORE `PrekeyUpdate` + Host rekey
+ *     replaces and zeroizes `bob_kem_sk1`, an adversary with recorded `wrapped_e2` CAN recover
+ *     `epoch_secret2`. Cross-epoch FS for recipients takes effect upon `pending_prekey` promotion.
+ *   - Signing-key compromise: Compromise of long-lived room-scoped ML-DSA-87 keys (`host_sk` or
+ *     `bob_sk`) allows impersonation within that room; recovery requires a new room/identity.
+ *   - Does NOT verify Rust/WASM memory safety, side channels, endpoint malware, or OS swap.
  *
  * Run with: proverif docs/formal/cocoon_v4.pv
- *
- * MODEL ASSUMPTIONS & BOUNDARIES:
- *   - Idealized symbolic cryptography (perfect AEAD, EUF-CMA ML-DSA-87, IND-CCA2 Hybrid KEM,
- *     collision-resistant SHA-384 / HKDF-SHA-384 / HMAC-SHA-384).
- *   - Does NOT verify Rust/WASM memory safety, side channels, endpoint malware, browser
- *     extensions, or OS memory retention.
  *)
 
 free c_relay : channel.
@@ -64,157 +91,413 @@ fun hmac(key, bitstring): bitstring.
 fun hash(bitstring): bitstring.
 
 (* Domain separation constants matching crates/cocoon-core/src/room.rs *)
+const DOM_ROUTING_TOKEN: bitstring.
+const DOM_WRAP_TAG: bitstring.
 const DOM_INVITE_KEY: bitstring.
 const DOM_EPOCH: bitstring.
+const DOM_COMMIT_SEAL: bitstring.
+const DOM_COMMIT_NOTICE: bitstring.
 const DOM_NEXT_CHAIN: bitstring.
 const DOM_META_KEY: bitstring.
 const DOM_SENDER_CHAIN: bitstring.
+const DOM_SENDER_NEXT: bitstring.
 const DOM_MSG_KEY: bitstring.
 const DOM_WELCOME_AUTH: bitstring.
 const DOM_DROP_KEY: bitstring.
+const DOM_PREKEY_UPDATE: bitstring.
 
-(* Secrets *)
-free msg_epoch2_fs : bitstring [private].        (* 2-party room msg, even after phase 1 RAM leak of retained state *)
-free msg_insider_auth : bitstring [private].     (* Host msg in 3-party room with malicious insider Eve *)
-free msg_after_eve_removal : bitstring [private]. (* Post-removal msg after Eve is evicted *)
-free drop_file_for_bob : bitstring [private].    (* COCOON Drop chunk granted ONLY to Bob while Eve is in room *)
+(* Secrets under test *)
+free msg_epoch2_fs : bitstring [private].         (* Scenario A: Epoch 2 msg under FULL phase-1 retained-state compromise *)
+free msg_pcs_recovered : bitstring [private].     (* Scenario B: Epoch 3 msg after temporary compromise of all Epoch 2 + bob_kem_sk1 *)
+free room_name_secret : bitstring [private].      (* Scenario B: Room metadata inside SealedRoomCommit (hidden from relay) *)
+free msg_insider_auth : bitstring [private].      (* Scenario C: Host msg in 3-party room with malicious insider Eve *)
+free msg_after_eve_removal : bitstring [private]. (* Scenario C: Post-removal msg after Eve is evicted *)
+free epoch3_roster_secret : bitstring [private].  (* Scenario C: Epoch 3 SealedRoomCommit roster hidden from evicted Eve *)
+free drop_file_for_bob : bitstring [private].     (* Scenario C: COCOON Drop chunk granted ONLY to Bob while Eve is in room *)
 
-(* Security events *)
+(* Security & reachability events *)
 event HostAdmitted(pkey, bitstring, bitstring).         (* joiner_pk, room_id, transcript_hash *)
 event JoinerAccepted(pkey, pkey, bitstring, bitstring). (* host_pk, joiner_pk, room_id, transcript_hash *)
 event SenderSentMsg(pkey, bitstring, bitstring).        (* sender_pk, transcript_hash, plaintext *)
 event RecvAuthMsg(pkey, bitstring, bitstring).          (* sender_pk, transcript_hash, plaintext *)
 event HostRemovedEve(bitstring).                        (* new_transcript_hash *)
 
-(* 1. Secrecy against malicious relay + mid-epoch RAM compromise (retained next_chain2 & meta_k2 leaked in phase 1) *)
+event SanityReachedWelcome().
+event SanityReachedAuthMsg().
+event SanityReachedPcsRecovered().
+event SanityReachedDropChunk().
+event SanityReachedPostRemoval().
+
+(* ============================================================================
+ * SECURITY QUERIES (ALL MUST BE PROVED TRUE)
+ * ============================================================================ *)
+
+(* Q1. Full Retained-State Forward Secrecy (Host + Bob retained state leaked in phase 1) *)
 query attacker(msg_epoch2_fs).
 
-(* 2. Secrecy against malicious authorized insider Eve after Eve is removed in Epoch 3 *)
+(* Q2. Post-Compromise Recovery after temporary compromise of Epoch 2 keys + spent bob_kem_sk1 *)
+query attacker(msg_pcs_recovered).
+
+(* Q3. SealedRoomCommit Metadata Confidentiality against malicious relay *)
+query attacker(room_name_secret).
+
+(* Q4. Post-Removal Message Secrecy against evicted malicious authorized insider Eve *)
 query attacker(msg_after_eve_removal).
 
-(* 3. Secrecy of COCOON Drop file chunk wrapped ONLY to Bob even while malicious insider Eve is in the room *)
+(* Q5. Post-Removal SealedRoomCommit Confidentiality against evicted Eve (who held meta_k2 & next_chain2) *)
+query attacker(epoch3_roster_secret).
+
+(* Q6. COCOON Drop File Confidentiality against malicious authorized insider Eve *)
 query attacker(drop_file_for_bob).
 
-(* 4. Injective inviter-authenticated Welcome agreement (prevents relay Welcome spoofing & replay) *)
+(* Q7. Injective Inviter-Authenticated Welcome Agreement (prevents relay Welcome spoofing & replay) *)
 query hpk: pkey, jpk: pkey, rid: bitstring, th: bitstring;
   inj-event(JoinerAccepted(hpk, jpk, rid, th)) ==> inj-event(HostAdmitted(jpk, rid, th)).
 
-(* 5. Individual sender authentication EVEN WHEN malicious insider Eve holds epoch_secret & meta_k *)
+(* Q8. Individual Sender Authentication EVEN WHEN malicious insider Eve holds epoch_secret2 & meta_k2 *)
 query spk: pkey, th: bitstring, m: bitstring;
   event(RecvAuthMsg(spk, th, m)) ==> event(SenderSentMsg(spk, th, m)).
 
-(* Out-of-band URL fragment invite channel between Host and legitimate Joiner Bob *)
-free c_invite_2p : channel [private].
-free c_invite_3p : channel [private].
+(* ============================================================================
+ * REACHABILITY SANITY CHECKS (ALL MUST BE FALSE = REACHABLE, NON-VACUOUS)
+ * ============================================================================ *)
+query event(SanityReachedWelcome()).
+query event(SanityReachedAuthMsg()).
+query event(SanityReachedPcsRecovered()).
+query event(SanityReachedDropChunk()).
+query event(SanityReachedPostRemoval()).
 
-(* Scenario A: 2-party room testing Welcome auth + within-epoch FS under phase 1 RAM leak *)
-let Host2P(host_sk: skey, room_id: bitstring, invite_id: bitstring, invite_secret: bitstring) =
+(* Out-of-band URL fragment invite channels *)
+free c_invite_a : channel [private].
+free c_invite_b : channel [private].
+free c_invite_c : channel [private].
+
+(* ============================================================================
+ * SCENARIO A: SealedRoomCommit + Full Retained-State Forward Secrecy
+ * ============================================================================ *)
+let HostA(host_sk: skey, host_kem_sk: kem_sk, room_id: bitstring, invite_id: bitstring, invite_secret: bitstring) =
   let host_pk = pk(host_sk) in
+  let rt = hash((DOM_ROUTING_TOKEN, room_id)) in
   let inv_key = hkdf(invite_secret, (DOM_INVITE_KEY, room_id, invite_id)) in
   new init_chain: bitstring;
   let th1 = hash((room_id, host_pk)) in
 
   in(c_relay, sealed_join: bitstring);
-  let (bob_pk: pkey, bob_kem_pk: kem_pk, pkg_sig: bitstring) =
+  let (bob_pk: pkey, bob_kem_pk1: kem_pk, pkg_sig: bitstring) =
     aead_dec(sealed_join, (room_id, invite_id), inv_key) in
-  if verify(pkg_sig, (room_id, bob_pk, bob_kem_pk), bob_pk) = true then
+  if verify(pkg_sig, (room_id, bob_pk, bob_kem_pk1), bob_pk) = true then
 
+  (* Epoch 2: SealedRoomCommit with anonymous recipient_tag and encrypted inner commit *)
   new fresh_e2: bitstring;
   let epoch_secret2 = hkdf((init_chain, fresh_e2), (DOM_EPOCH, th1)) in
   new kem_r2: bitstring;
-  let ct2 = kem_encap(bob_kem_pk, kem_r2) in
-  let wrap_k2 = kem_ss(bob_kem_pk, kem_r2) in
+  let ct2 = kem_encap(bob_kem_pk1, kem_r2) in
+  let wrap_k2 = kem_ss(bob_kem_pk1, kem_r2) in
   let wrapped_e2 = aead_enc((epoch_secret2, room_id), (room_id, bob_pk), wrap_k2) in
-  let commit2_body = (room_id, th1, host_pk, bob_pk, bob_kem_pk, ct2, wrapped_e2) in
+  let tag_b2 = hash((DOM_WRAP_TAG, room_id, bob_pk, bob_kem_pk1)) in
+  let commit2_body = (room_id, th1, host_pk, bob_pk, bob_kem_pk1, tag_b2, hash((ct2, wrapped_e2))) in
   let th2 = hash(commit2_body) in
   let welcome_auth = hmac(inv_key, (DOM_WELCOME_AUTH, room_id, invite_id, th2)) in
   let commit2_sig = sign(commit2_body, host_sk) in
+  let seal_k2 = hkdf((epoch_secret2, room_id), (DOM_COMMIT_SEAL, rt)) in
+  let sealed_commit2 = aead_enc((commit2_body, welcome_auth, commit2_sig), (rt, tag_b2, ct2, wrapped_e2), seal_k2) in
 
   event HostAdmitted(bob_pk, room_id, th2);
-  out(c_relay, (commit2_body, welcome_auth, commit2_sig));
+  out(c_relay, (rt, tag_b2, ct2, wrapped_e2, sealed_commit2));
 
-  (* install_epoch: derive retained keys & sender chain; IMMEDIATELY zeroize raw epoch_secret2 *)
+  (* install_epoch: derive retained keys & chains; IMMEDIATELY zeroize raw epoch_secret2 *)
   let meta_k2 = hkdf((epoch_secret2, th2), DOM_META_KEY) in
   let next_chain2 = hkdf((epoch_secret2, th2), DOM_NEXT_CHAIN) in
-  let host_chain2 = hkdf((epoch_secret2, th2), (DOM_SENDER_CHAIN, host_pk)) in
-  let msg_k2 = hkdf((host_chain2, th2), DOM_MSG_KEY) in
+  let host_chain2_0 = hkdf((epoch_secret2, th2), (DOM_SENDER_CHAIN, host_pk)) in
+  let bob_chain2_0 = hkdf((epoch_secret2, th2), (DOM_SENDER_CHAIN, bob_pk)) in
 
-  let body_ct = aead_enc(msg_epoch2_fs, (room_id, th2, host_pk), msg_k2) in
+  (* Encrypt seq=0 msg_epoch2_fs, advance sender chain -> seq=1 (skipped) -> seq=2 *)
+  let msg_k2_0 = hkdf((host_chain2_0, th2), DOM_MSG_KEY) in
+  let host_chain2_1 = hkdf((host_chain2_0, th2), DOM_SENDER_NEXT) in
+  let skipped_k2_1 = hkdf((host_chain2_1, th2), DOM_MSG_KEY) in
+  let host_chain2_2 = hkdf((host_chain2_1, th2), DOM_SENDER_NEXT) in
+
+  let body_ct = aead_enc(msg_epoch2_fs, (room_id, th2, host_pk), msg_k2_0) in
   let msg_sig = sign((room_id, th2, host_pk, body_ct), host_sk) in
   let sealed_hdr = aead_enc((host_pk, msg_sig), (room_id, th2, body_ct), meta_k2) in
   event SenderSentMsg(host_pk, th2, msg_epoch2_fs);
   out(c_relay, (sealed_hdr, body_ct));
 
-  (* Phase 1: Simulate mid-epoch RAM compromise of retained state (next_chain2 + meta_k2, NOT zeroized epoch_secret2 or spent msg_k2) *)
-  phase 1;
-  out(c_relay, (next_chain2, meta_k2)).
+  (* Receive Bob's ML-DSA-87 signed PrekeyUpdate(bob_kem_pk2) and sequence Epoch 3 PCS rekey *)
+  in(c_relay, (upd_hdr: bitstring, upd_ct: bitstring));
+  let (upd_sender: pkey, upd_sig: bitstring) = aead_dec(upd_hdr, (room_id, th2, upd_ct), meta_k2) in
+  if upd_sender = bob_pk then
+  if verify(upd_sig, (room_id, th2, bob_pk, upd_ct), bob_pk) = true then
+  let bob_msg_k2_0 = hkdf((bob_chain2_0, th2), DOM_MSG_KEY) in
+  let (=DOM_PREKEY_UPDATE, bob_kem_pk2: kem_pk) = aead_dec(upd_ct, (room_id, th2, bob_pk), bob_msg_k2_0) in
 
-let Bob2P() =
-  in(c_invite_2p, (room_id: bitstring, invite_id: bitstring, invite_secret: bitstring));
+  new fresh_e3: bitstring;
+  let epoch_secret3 = hkdf((next_chain2, fresh_e3), (DOM_EPOCH, th2)) in
+  new kem_r3: bitstring;
+  let ct3 = kem_encap(bob_kem_pk2, kem_r3) in
+  let wrap_k3 = kem_ss(bob_kem_pk2, kem_r3) in
+  let wrapped_e3 = aead_enc((epoch_secret3, room_id), (room_id, bob_pk), wrap_k3) in
+  let tag_b3 = hash((DOM_WRAP_TAG, room_id, bob_pk, bob_kem_pk2)) in
+  let commit3_body = (room_id, th2, host_pk, bob_pk, bob_kem_pk2, tag_b3, hash((ct3, wrapped_e3))) in
+  let th3 = hash(commit3_body) in
+  let commit3_sig = sign(commit3_body, host_sk) in
+  let seal_k3 = hkdf((epoch_secret3, room_id), (DOM_COMMIT_SEAL, rt)) in
+  let sealed_commit3 = aead_enc((commit3_body, commit3_sig), (rt, tag_b3, ct3, wrapped_e3), seal_k3) in
+  out(c_relay, (rt, tag_b3, ct3, wrapped_e3, sealed_commit3));
+
+  let meta_k3 = hkdf((epoch_secret3, th3), DOM_META_KEY) in
+  let next_chain3 = hkdf((epoch_secret3, th3), DOM_NEXT_CHAIN) in
+  let host_chain3_0 = hkdf((epoch_secret3, th3), (DOM_SENDER_CHAIN, host_pk)) in
+  new drop_key_a: key;
+
+  (* PHASE 1: FULL RETAINED-STATE COMPROMISE of Host (every single retained key!) *)
+  phase 1;
+  out(c_relay, (host_sk, host_kem_sk, host_chain2_2, bob_chain2_0, skipped_k2_1, meta_k2, next_chain2, meta_k3, next_chain3, host_chain3_0, drop_key_a)).
+
+let BobA() =
+  in(c_invite_a, (room_id: bitstring, invite_id: bitstring, invite_secret: bitstring));
+  let rt = hash((DOM_ROUTING_TOKEN, room_id)) in
   let inv_key = hkdf(invite_secret, (DOM_INVITE_KEY, room_id, invite_id)) in
   new bob_sk: skey;
-  new bob_kem_sk: kem_sk;
+  new bob_kem_sk1: kem_sk;
   let bob_pk = pk(bob_sk) in
-  let bob_kem_pk = kem_pub(bob_kem_sk) in
+  let bob_kem_pk1 = kem_pub(bob_kem_sk1) in
 
-  let pkg_sig = sign((room_id, bob_pk, bob_kem_pk), bob_sk) in
-  let sealed_join = aead_enc((bob_pk, bob_kem_pk, pkg_sig), (room_id, invite_id), inv_key) in
+  let pkg_sig = sign((room_id, bob_pk, bob_kem_pk1), bob_sk) in
+  let sealed_join = aead_enc((bob_pk, bob_kem_pk1, pkg_sig), (room_id, invite_id), inv_key) in
   out(c_relay, sealed_join);
 
-  in(c_relay, (commit2_body: bitstring, welcome_auth: bitstring, commit2_sig: bitstring));
-  let (=room_id, th1: bitstring, host_pk: pkey, =bob_pk, =bob_kem_pk, ct2: bitstring, wrapped_e2: bitstring) =
+  (* Unwrap SealedRoomCommit for Epoch 2 *)
+  in(c_relay, (=rt, tag_b2: bitstring, ct2: bitstring, wrapped_e2: bitstring, sealed_commit2: bitstring));
+  if tag_b2 = hash((DOM_WRAP_TAG, room_id, bob_pk, bob_kem_pk1)) then
+  let wrap_k2 = kem_decap(ct2, bob_kem_sk1) in
+  let (epoch_secret2: key, =room_id) = aead_dec(wrapped_e2, (room_id, bob_pk), wrap_k2) in
+  let seal_k2 = hkdf((epoch_secret2, room_id), (DOM_COMMIT_SEAL, rt)) in
+  let (commit2_body: bitstring, welcome_auth: bitstring, commit2_sig: bitstring) =
+    aead_dec(sealed_commit2, (rt, tag_b2, ct2, wrapped_e2), seal_k2) in
+  let (=room_id, th1: bitstring, host_pk: pkey, =bob_pk, =bob_kem_pk1, =tag_b2, wrap_dig2: bitstring) =
     commit2_body in
+  if wrap_dig2 = hash((ct2, wrapped_e2)) then
   let th2 = hash(commit2_body) in
   if verify(commit2_sig, commit2_body, host_pk) = true then
   if welcome_auth = hmac(inv_key, (DOM_WELCOME_AUTH, room_id, invite_id, th2)) then
-  let wrap_k2 = kem_decap(ct2, bob_kem_sk) in
-  let (epoch_secret2: key, =room_id) = aead_dec(wrapped_e2, (room_id, bob_pk), wrap_k2) in
   event JoinerAccepted(host_pk, bob_pk, room_id, th2);
+  event SanityReachedWelcome();
 
+  (* Receive seq=0 msg_epoch2_fs *)
   let meta_k2 = hkdf((epoch_secret2, th2), DOM_META_KEY) in
-  let host_chain2 = hkdf((epoch_secret2, th2), (DOM_SENDER_CHAIN, host_pk)) in
-  let msg_k2 = hkdf((host_chain2, th2), DOM_MSG_KEY) in
+  let host_chain2_0 = hkdf((epoch_secret2, th2), (DOM_SENDER_CHAIN, host_pk)) in
+  let bob_chain2_0 = hkdf((epoch_secret2, th2), (DOM_SENDER_CHAIN, bob_pk)) in
+  let msg_k2_0 = hkdf((host_chain2_0, th2), DOM_MSG_KEY) in
   in(c_relay, (sealed_hdr: bitstring, body_ct: bitstring));
   let (sender_pk: pkey, msg_sig: bitstring) = aead_dec(sealed_hdr, (room_id, th2, body_ct), meta_k2) in
   if sender_pk = host_pk then
   if verify(msg_sig, (room_id, th2, sender_pk, body_ct), sender_pk) = true then
-  let pt = aead_dec(body_ct, (room_id, th2, sender_pk), msg_k2) in
-  event RecvAuthMsg(sender_pk, th2, pt).
+  let pt = aead_dec(body_ct, (room_id, th2, sender_pk), msg_k2_0) in
+  event RecvAuthMsg(sender_pk, th2, pt);
 
-(* Scenario B: 3-party room (Host, Bob, and malicious authorized insider Eve = attacker!) *)
-let Host3PWithMaliciousInsider(host_sk: skey, room_id: bitstring, invite_id: bitstring, invite_secret: bitstring) =
+  (* Rotate ephemeral prekey -> generate bob_kem_sk2, send ML-DSA-87 signed PrekeyUpdate *)
+  new bob_kem_sk2: kem_sk;
+  let bob_kem_pk2 = kem_pub(bob_kem_sk2) in
+  let bob_msg_k2_0 = hkdf((bob_chain2_0, th2), DOM_MSG_KEY) in
+  let upd_ct = aead_enc((DOM_PREKEY_UPDATE, bob_kem_pk2), (room_id, th2, bob_pk), bob_msg_k2_0) in
+  let upd_sig = sign((room_id, th2, bob_pk, upd_ct), bob_sk) in
+  let upd_hdr = aead_enc((bob_pk, upd_sig), (room_id, th2, upd_ct), meta_k2) in
+  out(c_relay, (upd_hdr, upd_ct));
+
+  (* Unwrap Epoch 3 SealedRoomCommit using bob_kem_sk2 -> promotes bob_kem_sk2 and zeroizes bob_kem_sk1! *)
+  in(c_relay, (=rt, tag_b3: bitstring, ct3: bitstring, wrapped_e3: bitstring, sealed_commit3: bitstring));
+  if tag_b3 = hash((DOM_WRAP_TAG, room_id, bob_pk, bob_kem_pk2)) then
+  let wrap_k3 = kem_decap(ct3, bob_kem_sk2) in
+  let (epoch_secret3: key, =room_id) = aead_dec(wrapped_e3, (room_id, bob_pk), wrap_k3) in
+  let seal_k3 = hkdf((epoch_secret3, room_id), (DOM_COMMIT_SEAL, rt)) in
+  let (commit3_body: bitstring, commit3_sig: bitstring) =
+    aead_dec(sealed_commit3, (rt, tag_b3, ct3, wrapped_e3), seal_k3) in
+  let (=room_id, =th2, =host_pk, =bob_pk, =bob_kem_pk2, =tag_b3, wrap_dig3: bitstring) = commit3_body in
+  if wrap_dig3 = hash((ct3, wrapped_e3)) then
+  if verify(commit3_sig, commit3_body, host_pk) = true then
+  let th3 = hash(commit3_body) in
+  let meta_k3 = hkdf((epoch_secret3, th3), DOM_META_KEY) in
+  let next_chain3 = hkdf((epoch_secret3, th3), DOM_NEXT_CHAIN) in
+  let host_chain3_0 = hkdf((epoch_secret3, th3), (DOM_SENDER_CHAIN, host_pk)) in
+  let bob_chain3_0 = hkdf((epoch_secret3, th3), (DOM_SENDER_CHAIN, bob_pk)) in
+
+  (* PHASE 1: FULL RETAINED-STATE COMPROMISE of Bob AFTER bob_kem_sk1 zeroization! *)
+  phase 1;
+  out(c_relay, (bob_sk, bob_kem_sk2, meta_k3, next_chain3, host_chain3_0, bob_chain3_0)).
+
+(* ============================================================================
+ * SCENARIO B: Post-Compromise Recovery + SealedRoomCommit Metadata Confidentiality
+ * ============================================================================ *)
+let HostB(host_sk: skey, room_id: bitstring, invite_id: bitstring, invite_secret: bitstring) =
   let host_pk = pk(host_sk) in
+  let rt = hash((DOM_ROUTING_TOKEN, room_id)) in
   let inv_key = hkdf(invite_secret, (DOM_INVITE_KEY, room_id, invite_id)) in
   new init_chain: bitstring;
   let th1 = hash((room_id, host_pk)) in
 
-  (* Admit legitimate Bob *)
+  in(c_relay, sealed_join: bitstring);
+  let (bob_pk: pkey, bob_kem_pk1: kem_pk, pkg_sig: bitstring) =
+    aead_dec(sealed_join, (room_id, invite_id), inv_key) in
+  if verify(pkg_sig, (room_id, bob_pk, bob_kem_pk1), bob_pk) = true then
+
+  new fresh_e2: bitstring;
+  let epoch_secret2 = hkdf((init_chain, fresh_e2), (DOM_EPOCH, th1)) in
+  new kem_r2: bitstring;
+  let ct2 = kem_encap(bob_kem_pk1, kem_r2) in
+  let wrap_k2 = kem_ss(bob_kem_pk1, kem_r2) in
+  let wrapped_e2 = aead_enc((epoch_secret2, room_id), (room_id, bob_pk), wrap_k2) in
+  let tag_b2 = hash((DOM_WRAP_TAG, room_id, bob_pk, bob_kem_pk1)) in
+  let commit2_body = (room_id, th1, host_pk, bob_pk, bob_kem_pk1, tag_b2, hash((ct2, wrapped_e2))) in
+  let th2 = hash(commit2_body) in
+  let welcome_auth = hmac(inv_key, (DOM_WELCOME_AUTH, room_id, invite_id, th2)) in
+  let commit2_sig = sign(commit2_body, host_sk) in
+  let seal_k2 = hkdf((epoch_secret2, room_id), (DOM_COMMIT_SEAL, rt)) in
+  let sealed_commit2 = aead_enc((commit2_body, welcome_auth, commit2_sig), (rt, tag_b2, ct2, wrapped_e2), seal_k2) in
+  event HostAdmitted(bob_pk, room_id, th2);
+  out(c_relay, (rt, tag_b2, ct2, wrapped_e2, sealed_commit2));
+
+  (* TEMPORARY COMPROMISE of Epoch 2 secrets (epoch_secret2, meta_k2, next_chain2, room_id)! *)
+  let meta_k2 = hkdf((epoch_secret2, th2), DOM_META_KEY) in
+  let next_chain2 = hkdf((epoch_secret2, th2), DOM_NEXT_CHAIN) in
+  let bob_chain2_0 = hkdf((epoch_secret2, th2), (DOM_SENDER_CHAIN, bob_pk)) in
+  out(c_relay, (epoch_secret2, meta_k2, next_chain2, room_id));
+
+  (* Attacker loses endpoint access -> Bob sends ML-DSA-87 signed PrekeyUpdate(bob_kem_pk2) *)
+  in(c_relay, (upd_hdr: bitstring, upd_ct: bitstring));
+  let (upd_sender: pkey, upd_sig: bitstring) = aead_dec(upd_hdr, (room_id, th2, upd_ct), meta_k2) in
+  if upd_sender = bob_pk then
+  if verify(upd_sig, (room_id, th2, bob_pk, upd_ct), bob_pk) = true then
+  let bob_msg_k2_0 = hkdf((bob_chain2_0, th2), DOM_MSG_KEY) in
+  let (=DOM_PREKEY_UPDATE, bob_kem_pk2: kem_pk) = aead_dec(upd_ct, (room_id, th2, bob_pk), bob_msg_k2_0) in
+
+  (* Host mixes fresh_e3 + wraps to bob_kem_pk2; seals room_name_secret inside SealedRoomCommit! *)
+  new fresh_e3: bitstring;
+  let epoch_secret3 = hkdf((next_chain2, fresh_e3), (DOM_EPOCH, th2)) in
+  new kem_r3: bitstring;
+  let ct3 = kem_encap(bob_kem_pk2, kem_r3) in
+  let wrap_k3 = kem_ss(bob_kem_pk2, kem_r3) in
+  let wrapped_e3 = aead_enc((epoch_secret3, room_id), (room_id, bob_pk), wrap_k3) in
+  let tag_b3 = hash((DOM_WRAP_TAG, room_id, bob_pk, bob_kem_pk2)) in
+  let commit3_body = (room_id, room_name_secret, th2, host_pk, bob_pk, bob_kem_pk2, tag_b3, hash((ct3, wrapped_e3))) in
+  let th3 = hash(commit3_body) in
+  let commit3_sig = sign(commit3_body, host_sk) in
+  let seal_k3 = hkdf((epoch_secret3, room_id), (DOM_COMMIT_SEAL, rt)) in
+  let sealed_commit3 = aead_enc((commit3_body, commit3_sig), (rt, tag_b3, ct3, wrapped_e3), seal_k3) in
+  out(c_relay, (rt, tag_b3, ct3, wrapped_e3, sealed_commit3));
+
+  let meta_k3 = hkdf((epoch_secret3, th3), DOM_META_KEY) in
+  let host_chain3_0 = hkdf((epoch_secret3, th3), (DOM_SENDER_CHAIN, host_pk)) in
+  let msg_k3_0 = hkdf((host_chain3_0, th3), DOM_MSG_KEY) in
+  let body_ct3 = aead_enc(msg_pcs_recovered, (room_id, th3, host_pk), msg_k3_0) in
+  let msg_sig3 = sign((room_id, th3, host_pk, body_ct3), host_sk) in
+  let sealed_hdr3 = aead_enc((host_pk, msg_sig3), (room_id, th3, body_ct3), meta_k3) in
+  event SenderSentMsg(host_pk, th3, msg_pcs_recovered);
+  out(c_relay, (sealed_hdr3, body_ct3)).
+
+let BobB() =
+  in(c_invite_b, (room_id: bitstring, invite_id: bitstring, invite_secret: bitstring));
+  let rt = hash((DOM_ROUTING_TOKEN, room_id)) in
+  let inv_key = hkdf(invite_secret, (DOM_INVITE_KEY, room_id, invite_id)) in
+  new bob_sk: skey;
+  new bob_kem_sk1: kem_sk;
+  let bob_pk = pk(bob_sk) in
+  let bob_kem_pk1 = kem_pub(bob_kem_sk1) in
+
+  let pkg_sig = sign((room_id, bob_pk, bob_kem_pk1), bob_sk) in
+  let sealed_join = aead_enc((bob_pk, bob_kem_pk1, pkg_sig), (room_id, invite_id), inv_key) in
+  out(c_relay, sealed_join);
+
+  in(c_relay, (=rt, tag_b2: bitstring, ct2: bitstring, wrapped_e2: bitstring, sealed_commit2: bitstring));
+  if tag_b2 = hash((DOM_WRAP_TAG, room_id, bob_pk, bob_kem_pk1)) then
+  let wrap_k2 = kem_decap(ct2, bob_kem_sk1) in
+  let (epoch_secret2: key, =room_id) = aead_dec(wrapped_e2, (room_id, bob_pk), wrap_k2) in
+  let seal_k2 = hkdf((epoch_secret2, room_id), (DOM_COMMIT_SEAL, rt)) in
+  let (commit2_body: bitstring, welcome_auth: bitstring, commit2_sig: bitstring) =
+    aead_dec(sealed_commit2, (rt, tag_b2, ct2, wrapped_e2), seal_k2) in
+  let (=room_id, th1: bitstring, host_pk: pkey, =bob_pk, =bob_kem_pk1, =tag_b2, wrap_dig2: bitstring) =
+    commit2_body in
+  if wrap_dig2 = hash((ct2, wrapped_e2)) then
+  let th2 = hash(commit2_body) in
+  if verify(commit2_sig, commit2_body, host_pk) = true then
+  if welcome_auth = hmac(inv_key, (DOM_WELCOME_AUTH, room_id, invite_id, th2)) then
+  event JoinerAccepted(host_pk, bob_pk, room_id, th2);
+
+  (* Leak Bob's compromised Epoch 2 prekey bob_kem_sk1! *)
+  out(c_relay, bob_kem_sk1);
+
+  (* Bob generates fresh bob_kem_sk2 and sends ML-DSA-87 signed PrekeyUpdate *)
+  let meta_k2 = hkdf((epoch_secret2, th2), DOM_META_KEY) in
+  let bob_chain2_0 = hkdf((epoch_secret2, th2), (DOM_SENDER_CHAIN, bob_pk)) in
+  let bob_msg_k2_0 = hkdf((bob_chain2_0, th2), DOM_MSG_KEY) in
+  new bob_kem_sk2: kem_sk;
+  let bob_kem_pk2 = kem_pub(bob_kem_sk2) in
+  let upd_ct = aead_enc((DOM_PREKEY_UPDATE, bob_kem_pk2), (room_id, th2, bob_pk), bob_msg_k2_0) in
+  let upd_sig = sign((room_id, th2, bob_pk, upd_ct), bob_sk) in
+  let upd_hdr = aead_enc((bob_pk, upd_sig), (room_id, th2, upd_ct), meta_k2) in
+  out(c_relay, (upd_hdr, upd_ct));
+
+  (* Bob unwraps recovered Epoch 3 SealedRoomCommit and decrypts msg_pcs_recovered *)
+  in(c_relay, (=rt, tag_b3: bitstring, ct3: bitstring, wrapped_e3: bitstring, sealed_commit3: bitstring));
+  if tag_b3 = hash((DOM_WRAP_TAG, room_id, bob_pk, bob_kem_pk2)) then
+  let wrap_k3 = kem_decap(ct3, bob_kem_sk2) in
+  let (epoch_secret3: key, =room_id) = aead_dec(wrapped_e3, (room_id, bob_pk), wrap_k3) in
+  let seal_k3 = hkdf((epoch_secret3, room_id), (DOM_COMMIT_SEAL, rt)) in
+  let (commit3_body: bitstring, commit3_sig: bitstring) =
+    aead_dec(sealed_commit3, (rt, tag_b3, ct3, wrapped_e3), seal_k3) in
+  let (=room_id, rn: bitstring, =th2, =host_pk, =bob_pk, =bob_kem_pk2, =tag_b3, wrap_dig3: bitstring) =
+    commit3_body in
+  if wrap_dig3 = hash((ct3, wrapped_e3)) then
+  if verify(commit3_sig, commit3_body, host_pk) = true then
+  let th3 = hash(commit3_body) in
+  let meta_k3 = hkdf((epoch_secret3, th3), DOM_META_KEY) in
+  let host_chain3_0 = hkdf((epoch_secret3, th3), (DOM_SENDER_CHAIN, host_pk)) in
+  let msg_k3_0 = hkdf((host_chain3_0, th3), DOM_MSG_KEY) in
+  in(c_relay, (sealed_hdr3: bitstring, body_ct3: bitstring));
+  let (sender_pk3: pkey, msg_sig3: bitstring) = aead_dec(sealed_hdr3, (room_id, th3, body_ct3), meta_k3) in
+  if sender_pk3 = host_pk then
+  if verify(msg_sig3, (room_id, th3, sender_pk3, body_ct3), sender_pk3) = true then
+  let pt3 = aead_dec(body_ct3, (room_id, th3, sender_pk3), msg_k3_0) in
+  event RecvAuthMsg(sender_pk3, th3, pt3);
+  event SanityReachedPcsRecovered().
+
+(* ============================================================================
+ * SCENARIO C: 3-Party Room with Malicious Authorized Insider Eve
+ * ============================================================================ *)
+let HostC(host_sk: skey, room_id: bitstring, invite_id: bitstring, invite_secret: bitstring) =
+  let host_pk = pk(host_sk) in
+  let rt = hash((DOM_ROUTING_TOKEN, room_id)) in
+  let inv_key = hkdf(invite_secret, (DOM_INVITE_KEY, room_id, invite_id)) in
+  new init_chain: bitstring;
+  let th1 = hash((room_id, host_pk)) in
+
   in(c_relay, sealed_join: bitstring);
   let (bob_pk: pkey, bob_kem_pk: kem_pk, pkg_sig: bitstring) =
     aead_dec(sealed_join, (room_id, invite_id), inv_key) in
   if verify(pkg_sig, (room_id, bob_pk, bob_kem_pk), bob_pk) = true then
 
-  (* Epoch 2 includes BOTH Bob AND malicious insider Eve -> leak epoch_secret2 directly to attacker (Eve)! *)
   new fresh_e2: bitstring;
   let epoch_secret2 = hkdf((init_chain, fresh_e2), (DOM_EPOCH, th1)) in
   new kem_r2: bitstring;
   let ct2 = kem_encap(bob_kem_pk, kem_r2) in
   let wrap_k2 = kem_ss(bob_kem_pk, kem_r2) in
   let wrapped_e2 = aead_enc((epoch_secret2, room_id), (room_id, bob_pk), wrap_k2) in
-  let commit2_body = (room_id, th1, host_pk, bob_pk, bob_kem_pk, ct2, wrapped_e2) in
+  let tag_b2 = hash((DOM_WRAP_TAG, room_id, bob_pk, bob_kem_pk)) in
+  let commit2_body = (room_id, th1, host_pk, bob_pk, bob_kem_pk, tag_b2, hash((ct2, wrapped_e2))) in
   let th2 = hash(commit2_body) in
   let welcome_auth = hmac(inv_key, (DOM_WELCOME_AUTH, room_id, invite_id, th2)) in
   let commit2_sig = sign(commit2_body, host_sk) in
-
+  let seal_k2 = hkdf((epoch_secret2, room_id), (DOM_COMMIT_SEAL, rt)) in
+  let sealed_commit2 = aead_enc((commit2_body, welcome_auth, commit2_sig), (rt, tag_b2, ct2, wrapped_e2), seal_k2) in
   event HostAdmitted(bob_pk, room_id, th2);
-  out(c_relay, (commit2_body, welcome_auth, commit2_sig));
+  out(c_relay, (rt, tag_b2, ct2, wrapped_e2, sealed_commit2));
 
-  (* Malicious authorized member Eve holds epoch_secret2, meta_k2, next_chain2, and room_id! *)
+  (* Malicious authorized insider Eve holds epoch_secret2, meta_k2, next_chain2, and room_id! *)
   let meta_k2 = hkdf((epoch_secret2, th2), DOM_META_KEY) in
   let next_chain2 = hkdf((epoch_secret2, th2), DOM_NEXT_CHAIN) in
   out(c_relay, (epoch_secret2, meta_k2, next_chain2, room_id));
 
-  (* Host sends authenticated message in Epoch 2 *)
+  (* Host sends individually ML-DSA-87 signed message in Epoch 2 *)
   let host_chain2 = hkdf((epoch_secret2, th2), (DOM_SENDER_CHAIN, host_pk)) in
   let msg_k2 = hkdf((host_chain2, th2), DOM_MSG_KEY) in
   let body_ct = aead_enc(msg_insider_auth, (room_id, th2, host_pk), msg_k2) in
@@ -223,7 +506,7 @@ let Host3PWithMaliciousInsider(host_sk: skey, room_id: bitstring, invite_id: bit
   event SenderSentMsg(host_pk, th2, msg_insider_auth);
   out(c_relay, (sealed_hdr, body_ct));
 
-  (* COCOON Drop: Host grants independent transfer_key wrapped ONLY to Bob while Eve is still in room! *)
+  (* COCOON Drop: Host grants independent transfer_key wrapped ONLY to Bob while Eve is in room *)
   new transfer_id: bitstring;
   new transfer_key: key;
   new kem_rd: bitstring;
@@ -234,21 +517,33 @@ let Host3PWithMaliciousInsider(host_sk: skey, room_id: bitstring, invite_id: bit
   let chunk_ct = aead_enc(drop_file_for_bob, (room_id, transfer_id, host_pk), chunk_k) in
   out(c_relay, (drop_ct_kem, drop_grant, chunk_ct));
 
-  (* Epoch 3: Host removes malicious insider Eve, mixing fresh_e3 and wrapping ONLY to Bob *)
+  (* Epoch 3: Host removes Eve via SealedRoomCommit (NO wrap for Eve; only signed MemberRemoved notice under meta_k2) *)
   new fresh_e3: bitstring;
   let epoch_secret3 = hkdf((next_chain2, fresh_e3), (DOM_EPOCH, th2)) in
-  let th3 = hash((room_id, th2, host_pk, bob_pk)) in
-  event HostRemovedEve(th3);
   new kem_r3: bitstring;
   let ct3 = kem_encap(bob_kem_pk, kem_r3) in
   let wrap_k3 = kem_ss(bob_kem_pk, kem_r3) in
   let wrapped_e3 = aead_enc((epoch_secret3, room_id), (room_id, bob_pk), wrap_k3) in
+  let tag_b3 = hash((DOM_WRAP_TAG, room_id, bob_pk, bob_kem_pk)) in
+  let commit3_body = (room_id, epoch3_roster_secret, th2, host_pk, bob_pk, tag_b3, hash((ct3, wrapped_e3))) in
+  let th3 = hash(commit3_body) in
+  let commit3_sig = sign(commit3_body, host_sk) in
+  let seal_k3 = hkdf((epoch_secret3, room_id), (DOM_COMMIT_SEAL, rt)) in
+  let sealed_commit3 = aead_enc((commit3_body, commit3_sig), (rt, tag_b3, ct3, wrapped_e3), seal_k3) in
+  let notice_k3 = hkdf((meta_k2, room_id), (DOM_COMMIT_NOTICE, rt)) in
+  let rm_notice_sig = sign((room_id, th2, host_pk), host_sk) in
+  let sealed_notice3 = aead_enc((room_id, th2, rm_notice_sig), (rt, sealed_commit3), notice_k3) in
+  event HostRemovedEve(th3);
+  out(c_relay, (rt, tag_b3, ct3, wrapped_e3, sealed_commit3, sealed_notice3));
+
   let host_chain3 = hkdf((epoch_secret3, th3), (DOM_SENDER_CHAIN, host_pk)) in
   let msg_k3 = hkdf((host_chain3, th3), DOM_MSG_KEY) in
-  out(c_relay, (ct3, wrapped_e3, aead_enc(msg_after_eve_removal, (room_id, th3, host_pk), msg_k3))).
+  let post_ct = aead_enc(msg_after_eve_removal, (room_id, th3, host_pk), msg_k3) in
+  out(c_relay, post_ct).
 
-let Bob3P() =
-  in(c_invite_3p, (room_id: bitstring, invite_id: bitstring, invite_secret: bitstring));
+let BobC() =
+  in(c_invite_c, (room_id: bitstring, invite_id: bitstring, invite_secret: bitstring));
+  let rt = hash((DOM_ROUTING_TOKEN, room_id)) in
   let inv_key = hkdf(invite_secret, (DOM_INVITE_KEY, room_id, invite_id)) in
   new bob_sk: skey;
   new bob_kem_sk: kem_sk;
@@ -259,17 +554,22 @@ let Bob3P() =
   let sealed_join = aead_enc((bob_pk, bob_kem_pk, pkg_sig), (room_id, invite_id), inv_key) in
   out(c_relay, sealed_join);
 
-  in(c_relay, (commit2_body: bitstring, welcome_auth: bitstring, commit2_sig: bitstring));
-  let (=room_id, th1: bitstring, host_pk: pkey, =bob_pk, =bob_kem_pk, ct2: bitstring, wrapped_e2: bitstring) =
+  in(c_relay, (=rt, tag_b2: bitstring, ct2: bitstring, wrapped_e2: bitstring, sealed_commit2: bitstring));
+  if tag_b2 = hash((DOM_WRAP_TAG, room_id, bob_pk, bob_kem_pk)) then
+  let wrap_k2 = kem_decap(ct2, bob_kem_sk) in
+  let (epoch_secret2: key, =room_id) = aead_dec(wrapped_e2, (room_id, bob_pk), wrap_k2) in
+  let seal_k2 = hkdf((epoch_secret2, room_id), (DOM_COMMIT_SEAL, rt)) in
+  let (commit2_body: bitstring, welcome_auth: bitstring, commit2_sig: bitstring) =
+    aead_dec(sealed_commit2, (rt, tag_b2, ct2, wrapped_e2), seal_k2) in
+  let (=room_id, th1: bitstring, host_pk: pkey, =bob_pk, =bob_kem_pk, =tag_b2, wrap_dig2: bitstring) =
     commit2_body in
+  if wrap_dig2 = hash((ct2, wrapped_e2)) then
   let th2 = hash(commit2_body) in
   if verify(commit2_sig, commit2_body, host_pk) = true then
   if welcome_auth = hmac(inv_key, (DOM_WELCOME_AUTH, room_id, invite_id, th2)) then
-  let wrap_k2 = kem_decap(ct2, bob_kem_sk) in
-  let (epoch_secret2: key, =room_id) = aead_dec(wrapped_e2, (room_id, bob_pk), wrap_k2) in
   event JoinerAccepted(host_pk, bob_pk, room_id, th2);
 
-  (* Bob receives any envelope over untrusted relay (which malicious insider Eve can forge!) *)
+  (* Verify individual ML-DSA-87 message even while Eve holds epoch_secret2 & meta_k2 *)
   let meta_k2 = hkdf((epoch_secret2, th2), DOM_META_KEY) in
   let host_chain2 = hkdf((epoch_secret2, th2), (DOM_SENDER_CHAIN, host_pk)) in
   let msg_k2 = hkdf((host_chain2, th2), DOM_MSG_KEY) in
@@ -278,22 +578,59 @@ let Bob3P() =
   if sender_pk = host_pk then
   if verify(msg_sig, (room_id, th2, sender_pk, body_ct), sender_pk) = true then
   let pt = aead_dec(body_ct, (room_id, th2, sender_pk), msg_k2) in
-  event RecvAuthMsg(sender_pk, th2, pt).
+  event RecvAuthMsg(sender_pk, th2, pt);
+  event SanityReachedAuthMsg();
+
+  (* Unwrap COCOON Drop transfer key and decrypt chunk *)
+  in(c_relay, (drop_ct_kem: bitstring, drop_grant: bitstring, chunk_ct: bitstring));
+  let drop_wk = kem_decap(drop_ct_kem, bob_kem_sk) in
+  let (t_key: key, t_id: bitstring) = aead_dec(drop_grant, (room_id, host_pk, bob_pk), drop_wk) in
+  let chunk_k = hkdf((t_key, t_id), DOM_DROP_KEY) in
+  let file_pt = aead_dec(chunk_ct, (room_id, t_id, host_pk), chunk_k) in
+  event SanityReachedDropChunk();
+
+  (* Unwrap post-removal Epoch 3 SealedRoomCommit and decrypt post-removal message *)
+  in(c_relay, (=rt, tag_b3: bitstring, ct3: bitstring, wrapped_e3: bitstring, sealed_commit3: bitstring, sealed_notice3: bitstring));
+  if tag_b3 = hash((DOM_WRAP_TAG, room_id, bob_pk, bob_kem_pk)) then
+  let wrap_k3 = kem_decap(ct3, bob_kem_sk) in
+  let (epoch_secret3: key, =room_id) = aead_dec(wrapped_e3, (room_id, bob_pk), wrap_k3) in
+  let seal_k3 = hkdf((epoch_secret3, room_id), (DOM_COMMIT_SEAL, rt)) in
+  let (commit3_body: bitstring, commit3_sig: bitstring) =
+    aead_dec(sealed_commit3, (rt, tag_b3, ct3, wrapped_e3), seal_k3) in
+  let (=room_id, roster3: bitstring, =th2, =host_pk, =bob_pk, =tag_b3, wrap_dig3: bitstring) = commit3_body in
+  if wrap_dig3 = hash((ct3, wrapped_e3)) then
+  if verify(commit3_sig, commit3_body, host_pk) = true then
+  let th3 = hash(commit3_body) in
+  let host_chain3 = hkdf((epoch_secret3, th3), (DOM_SENDER_CHAIN, host_pk)) in
+  let msg_k3 = hkdf((host_chain3, th3), DOM_MSG_KEY) in
+  in(c_relay, post_ct: bitstring);
+  let post_pt = aead_dec(post_ct, (room_id, th3, host_pk), msg_k3) in
+  event SanityReachedPostRemoval().
 
 process
   new host_sk_a: skey;
+  new host_kem_sk_a: kem_sk;
   new room_id_a: bitstring;
   new invite_id_a: bitstring;
   new invite_secret_a: bitstring;
+
   new host_sk_b: skey;
   new room_id_b: bitstring;
   new invite_id_b: bitstring;
   new invite_secret_b: bitstring;
+
+  new host_sk_c: skey;
+  new room_id_c: bitstring;
+  new invite_id_c: bitstring;
+  new invite_secret_c: bitstring;
   (
-    out(c_invite_2p, (room_id_a, invite_id_a, invite_secret_a))
-    | Host2P(host_sk_a, room_id_a, invite_id_a, invite_secret_a)
-    | Bob2P()
-    | out(c_invite_3p, (room_id_b, invite_id_b, invite_secret_b))
-    | Host3PWithMaliciousInsider(host_sk_b, room_id_b, invite_id_b, invite_secret_b)
-    | Bob3P()
+    out(c_invite_a, (room_id_a, invite_id_a, invite_secret_a))
+    | HostA(host_sk_a, host_kem_sk_a, room_id_a, invite_id_a, invite_secret_a)
+    | BobA()
+    | out(c_invite_b, (room_id_b, invite_id_b, invite_secret_b))
+    | HostB(host_sk_b, room_id_b, invite_id_b, invite_secret_b)
+    | BobB()
+    | out(c_invite_c, (room_id_c, invite_id_c, invite_secret_c))
+    | HostC(host_sk_c, room_id_c, invite_id_c, invite_secret_c)
+    | BobC()
   )

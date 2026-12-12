@@ -42,13 +42,13 @@ export interface RoomSnapshot {
   terminated: boolean;
   transcript_hash_hex: string;
   members: RoomMemberPublic[];
+  confirmed_member_ids: string[];
   active_invites: number;
   needs_prekey_rotation: boolean;
 }
 
 export interface CreatedRoomBundle {
   snapshot: RoomSnapshot;
-  commit: Record<string, unknown>;
   invite_fragment_token: string;
   invite_id_hex: string;
   invite_auth_token: string;
@@ -160,6 +160,12 @@ export type RoomAppPayload =
       key_id: number;
       x25519_pub_b64: string;
       ml_kem_pub_b64: string;
+    }
+  | {
+      kind: 'epoch_confirm';
+      epoch: number;
+      transcript_hash_hex: string;
+      roster_fingerprint: string;
     };
 
 export interface VerifiedRoomMessage {

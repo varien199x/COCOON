@@ -99,14 +99,17 @@ await bobWs.next(); // hello
 const CANARY_ROOM = 'CANARY_ROOM_TOP_SECRET';
 const CANARY_ALICE = 'CANARY_ALICE_DISPLAY';
 const CANARY_BOB = 'CANARY_BOB_DISPLAY';
+const CANARY_RENAMED = 'CANARY_BOB_RENAMED';
 const CANARY_MSG = 'CANARY_MSG_PLAINTEXT_987654321';
 const CANARY_FILE = 'CANARY_SECRET_DOC.pdf';
 const CANARY_MIME = 'application/x-canary-secret';
+const CANARY_FILE_MARKER = 'CANARY_FILE_BODY_MARKER_XYZ777';
 
 const now = Date.now();
 const alice = new WasmRoom(CANARY_ROOM, CANARY_ALICE, 3_600_000, false, now);
 const created = JSON.parse(alice.take_creation_bundle_json());
 const rt = created.snapshot.routing_token;
+const rawRoomIdHex = created.snapshot.room_id_hex;
 const aliceId = created.snapshot.local_member_id;
 
 aliceWs.send({
@@ -158,10 +161,32 @@ const rxMsg = await bobWs.next();
 const decMsg = JSON.parse(bob.decrypt_envelope_verified_json(JSON.stringify(rxMsg.envelope), Date.now()));
 if (decMsg.payload.text !== CANARY_MSG) throw new Error('canary chat mismatch');
 
+// Exchange authenticated EpochConfirm, Rename, and PCS PrekeyUpdate + Rekey over live relay!
+const confA = JSON.parse(alice.create_epoch_confirm_json(Date.now()));
+aliceWs.send({ t: 'room_msg', routing_token: rt, envelope: confA });
+const rxConfA = await bobWs.next();
+bob.decrypt_envelope_verified_json(JSON.stringify(rxConfA.envelope), Date.now());
+
+const renameEnv = JSON.parse(bob.set_display_name_json(CANARY_RENAMED, Date.now()));
+bobWs.send({ t: 'room_msg', routing_token: rt, envelope: renameEnv });
+const rxRename = await aliceWs.next();
+alice.decrypt_envelope_verified_json(JSON.stringify(rxRename.envelope), Date.now());
+
+const pkUpd = JSON.parse(bob.rotate_local_prekey_json(Date.now()));
+bobWs.send({ t: 'room_msg', routing_token: rt, envelope: pkUpd });
+const rxPkUpd = await aliceWs.next();
+alice.decrypt_envelope_verified_json(JSON.stringify(rxPkUpd.envelope), Date.now());
+
+const rekeyCommit = JSON.parse(alice.rekey_room_json(Date.now()));
+aliceWs.send({ t: 'room_commit', routing_token: rt, commit: rekeyCommit, terminate: false });
+const rxRekey = await bobWs.next();
+bob.apply_commit_json(JSON.stringify(rxRekey.commit), Date.now());
+
 // Run real end-to-end WebSocket COCOON Drop transfer
 const CHUNK_SIZE = 64 * 1024;
 const patternChunk = new Uint8Array(CHUNK_SIZE);
 for (let i = 0; i < CHUNK_SIZE; i++) patternChunk[i] = (i * 29 + 13) & 0xff;
+patternChunk.set(Buffer.from(CANARY_FILE_MARKER, 'utf8'), 0);
 
 async function runLiveWsTransfer(sizeMiB, fileName) {
   const totalBytes = sizeMiB * 1024 * 1024;
@@ -288,11 +313,20 @@ async function runLiveWsTransfer(sizeMiB, fileName) {
 const t1 = await runLiveWsTransfer(1, CANARY_FILE);
 const t100 = await runLiveWsTransfer(100, 'bench-100m.bin');
 
-// Test mid-transfer participant removal -> sender transfer wiped, removed peer cannot get new grant
+// Test mid-transfer participant removal over live relay -> sender & non-host transfer wiped,
+// AND test SealedRoomCommit for RemoveMember & Terminate on the wire!
 const offerMid = JSON.parse(
   alice.start_file_offer_json('mid-remove.bin', 'application/octet-stream', 1024 * 1024, CHUNK_SIZE, Date.now()),
 );
-alice.remove_member_json(bobSnap.local_member_id, Date.now());
+const rmCommit = JSON.parse(alice.remove_member_json(bobSnap.local_member_id, Date.now()));
+aliceWs.send({ t: 'room_commit', routing_token: rt, commit: rmCommit, terminate: false });
+const rxRm = await bobWs.next();
+let bobRejectedRemoved = false;
+try {
+  bob.apply_commit_json(JSON.stringify(rxRm.commit), Date.now());
+} catch (err) {
+  bobRejectedRemoved = String(err).toLowerCase().includes('removed');
+}
 let postRemovalChunkBlocked = false;
 try {
   alice.encrypt_file_chunk_json(offerMid.transfer_id, 0, patternChunk);
@@ -300,27 +334,54 @@ try {
   postRemovalChunkBlocked = true;
 }
 
-// Wire metadata leakage audit across ALL captured frames
-const msgAndChunkWire = wireFrames
-  .filter((f) => f.t === 'room_msg' || f.t === 'room_chunk' || f.t === 'join_request' || f.t === 'create_room')
+// Reconnect probe (subscribe_room) + explicit sealed room termination
+aliceWs.send({ t: 'subscribe_room', routing_token: rt });
+await aliceWs.next(); // room_ready
+const termCommit = JSON.parse(alice.terminate_room_json(Date.now()));
+aliceWs.send({ t: 'room_commit', routing_token: rt, commit: termCommit, terminate: true });
+
+// Wire metadata leakage audit across ALL captured frames (INCLUDING every RoomCommit!)
+const allWire = wireFrames.map((f) => f.raw).join('\n');
+const allCommitsWire = wireFrames
+  .filter((f) => f.t === 'room_commit')
   .map((f) => f.raw)
   .join('\n');
 
 const leakageAudit = {
   framesInspected: wireFrames.length,
-  leakedMessagePlaintext: msgAndChunkWire.includes(CANARY_MSG),
-  leakedFileName: msgAndChunkWire.includes(CANARY_FILE),
-  leakedMimeType: msgAndChunkWire.includes(CANARY_MIME),
-  leakedDisplayNameInMsgs: msgAndChunkWire.includes(CANARY_ALICE) || msgAndChunkWire.includes(CANARY_BOB),
-  leakedInviteToken: msgAndChunkWire.includes(created.invite_fragment_token),
-  leakedSenderIdInRoomMsg: wireFrames
-    .filter((f) => f.t === 'room_msg')
-    .some((f) => f.raw.includes(aliceId) || f.raw.includes(bobSnap.local_member_id)),
+  commitFramesInspected: wireFrames.filter((f) => f.t === 'room_commit').length,
+  leakedMessagePlaintext: allWire.includes(CANARY_MSG),
+  leakedFilePlaintext: allWire.includes(CANARY_FILE_MARKER),
+  leakedFileName: allWire.includes(CANARY_FILE),
+  leakedMimeType: allWire.includes(CANARY_MIME),
+  leakedRoomName: allWire.includes(CANARY_ROOM),
+  leakedRawRoomId: allWire.includes(rawRoomIdHex),
+  leakedDisplayNames:
+    allWire.includes(CANARY_ALICE) ||
+    allWire.includes(CANARY_BOB) ||
+    allWire.includes(CANARY_RENAMED),
+  leakedParticipantIds: allWire.includes(aliceId) || allWire.includes(bobSnap.local_member_id),
+  leakedInviteToken: allWire.includes(created.invite_fragment_token),
+  leakedMembershipControlInCommits:
+    allCommitsWire.includes('roster') ||
+    allCommitsWire.includes('add_member') ||
+    allCommitsWire.includes('remove_member') ||
+    allCommitsWire.includes('dsa_pub_b64') ||
+    allCommitsWire.includes('ml_kem_pub_b64'),
   leakedSeqInRoomMsg: wireFrames
     .filter((f) => f.t === 'room_msg')
     .some((f) => f.raw.includes('"seq":')),
   postRemovalTransferAborted: postRemovalChunkBlocked,
+  removedMemberVerifiedExclusion: bobRejectedRemoved,
 };
+
+const anyLeak = Object.entries(leakageAudit)
+  .filter(([k]) => k.startsWith('leaked'))
+  .some(([, v]) => v === true);
+if (anyLeak || !postRemovalChunkBlocked || !bobRejectedRemoved) {
+  console.error('LEAKAGE OR EXCLUSION ASSERTION FAILED:', leakageAudit);
+  process.exitCode = 1;
+}
 
 alice.leave_and_wipe();
 alice.free();

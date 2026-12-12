@@ -25,8 +25,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.94.1"
           targets: wasm32-unknown-unknown
       - run: cargo install --locked wasm-bindgen-cli --version 0.2.130
       - uses: actions/setup-node@v4

@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cocoon_core::mesh::MeshPacket;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -95,7 +94,7 @@ pub enum ClientFrame {
     SubscribeRoom {
         routing_token: String,
     },
-    /// Broadcast an opaque signed RoomCommit to all room connections (and optionally specific target conn).
+    /// Broadcast an opaque encrypted `SealedRoomCommit` to all room connections (and optionally specific target conn).
     RoomCommit {
         routing_token: String,
         commit: serde_json::Value,
@@ -121,10 +120,6 @@ pub enum ClientFrame {
         routing_token: String,
         target_conn_id: String,
         signal: serde_json::Value,
-    },
-    /// Sealed-sender gossip mesh packet scoped to active connections.
-    Mesh {
-        packet: MeshPacket,
     },
     /// Leave a room slot immediately.
     LeaveRoom {
@@ -175,9 +170,6 @@ pub enum ServerFrame {
         routing_token: String,
         from_conn_id: String,
         signal: serde_json::Value,
-    },
-    Mesh {
-        packet: MeshPacket,
     },
     RoomExpired {
         routing_token: String,
@@ -265,7 +257,6 @@ pub struct RelayMetrics {
     pub relayed_messages: u64,
     pub relayed_chunks: u64,
     pub chunk_backpressure_drops: u64,
-    pub relayed_mesh_packets: u64,
     pub expired_rooms_purged: u64,
     pub rejected_frames: u64,
 }
@@ -277,7 +268,6 @@ pub struct RelayState {
     conn_ips: HashMap<String, IpAddr>,
     conn_rooms: HashMap<String, HashSet<String>>,
     rooms: HashMap<String, OpaqueRoom>,
-    seen_mesh_ids: VecDeque<String>,
     total_queued_bytes: usize,
     pub metrics: RelayMetrics,
 }
@@ -291,7 +281,6 @@ impl RelayState {
             conn_ips: HashMap::new(),
             conn_rooms: HashMap::new(),
             rooms: HashMap::new(),
-            seen_mesh_ids: VecDeque::new(),
             total_queued_bytes: 0,
             metrics: RelayMetrics::default(),
         }
@@ -748,39 +737,6 @@ impl RelayState {
                         signal,
                     },
                 );
-            }
-
-            ClientFrame::Mesh { mut packet } => {
-                if packet.v != cocoon_core::PROTOCOL_VERSION
-                    || packet.ttl < 1
-                    || packet.ttl > 12
-                    || packet.hop_count >= packet.max_hops
-                    || packet.dest_hint.len() != 16
-                    || packet.packet_id.len() < 16
-                    || packet.packet_id.len() > 64
-                    || packet.payload_b64.is_empty()
-                {
-                    self.reject(conn_id, "invalid_mesh", "malformed mesh packet");
-                    return;
-                }
-                if self.seen_mesh_ids.iter().any(|s| s == &packet.packet_id) {
-                    return;
-                }
-                self.seen_mesh_ids.push_back(packet.packet_id.clone());
-                while self.seen_mesh_ids.len() > 512 {
-                    self.seen_mesh_ids.pop_front();
-                }
-                packet.ttl -= 1;
-                packet.hop_count += 1;
-                self.metrics.relayed_mesh_packets += 1;
-                let fwd = ServerFrame::Mesh { packet };
-                if let Ok(json) = serde_json::to_string(&fwd) {
-                    for other_id in self.connections.keys() {
-                        if other_id != conn_id {
-                            self.send_raw(other_id, &json);
-                        }
-                    }
-                }
             }
 
             ClientFrame::LeaveRoom { routing_token } => {

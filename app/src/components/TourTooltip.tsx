@@ -39,7 +39,7 @@ export function writeTourCompleted(done: boolean): void {
 
 interface TourTooltipProps {
   step: TourStep;
-  align?: 'left' | 'right' | 'inline';
+  placement?: 'right' | 'below' | 'below-end';
   onDismiss: () => void;
   onNext?: () => void;
 }
@@ -48,7 +48,12 @@ interface TourTooltipProps {
  * Minimal anchored contextual tooltip (no full-screen overlay, non-blocking,
  * Escape-dismissible, screen-reader announced, zero dependencies).
  */
-export function TourTooltip({ step, align = 'left', onDismiss, onNext }: TourTooltipProps) {
+export function TourTooltip({
+  step,
+  placement = 'right',
+  onDismiss,
+  onNext,
+}: TourTooltipProps) {
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') onDismiss();
@@ -58,37 +63,37 @@ export function TourTooltip({ step, align = 'left', onDismiss, onNext }: TourToo
   }, [onDismiss]);
 
   const copy = TOUR_COPY[step];
-  const cls =
-    align === 'inline'
-      ? 'tour-tip tour-inline'
-      : align === 'right'
-        ? 'tour-tip tour-right'
-        : 'tour-tip tour-left';
+
   return (
-    <div className={cls} role="status" aria-live="polite">
-      <div className="tour-head">
-        <span>{copy.title}</span>
-        <button
-          type="button"
-          className="link-btn"
-          onClick={onDismiss}
-          aria-label="Dismiss quick tour"
-        >
-          Dismiss
-        </button>
-      </div>
-      <p className="tour-body">{copy.body}</p>
-      <div className="tour-foot">
+    <aside
+      className={`tip tip--${placement}`}
+      role="dialog"
+      aria-label={`Tour, step ${step} of 3`}
+      aria-live="polite"
+    >
+      <p>{copy.body}</p>
+      <footer>
+        <span className="data">{step} / 3</span>
         {onNext ? (
-          <button type="button" className="btn btn-sm btn-primary" onClick={onNext}>
+          <>
+            <button
+              type="button"
+              className="link"
+              onClick={onDismiss}
+              aria-label="Skip tour"
+            >
+              Skip tour
+            </button>
+            <button type="button" className="btn btn--sm" onClick={onNext}>
+              Next
+            </button>
+          </>
+        ) : (
+          <button type="button" className="btn btn--sm" onClick={onDismiss}>
             Got it
           </button>
-        ) : (
-          <button type="button" className="btn btn-sm btn-primary" onClick={onDismiss}>
-            Done
-          </button>
         )}
-      </div>
-    </div>
+      </footer>
+    </aside>
   );
 }

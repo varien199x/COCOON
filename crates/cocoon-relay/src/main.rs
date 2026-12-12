@@ -2,10 +2,12 @@ use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
 use std::path::PathBuf;
 use std::process::Command;
 
-use cocoon_core::signing::generate_release_signing_key;
+use cocoon_core::primitives::{b64_decode, sha384_hex, ML_DSA_87_PUB_BYTES};
+use cocoon_core::signing::{generate_release_signing_key, release_key_id};
 use cocoon_relay::state::{now_ms, RelayConfig};
 use cocoon_relay::verify::{
-    sign_portable_directory, verify_checksums_only, verify_signed_portable_release,
+    sign_portable_directory, verify_checksums_only, verify_signed_portable_release_with_policy,
+    ReleaseVerifyPolicy,
 };
 use cocoon_relay::{start_relay_server, RelayServerOptions};
 
@@ -126,11 +128,44 @@ async fn main() {
         }
     }
 
+    // Print out-of-band release key fingerprint: cocoon-relay --print-release-key-id <pub.key>
+    if let Some(pos) = args.iter().position(|a| a == "--print-release-key-id") {
+        let Some(pub_arg) = args.get(pos + 1) else {
+            eprintln!("Usage: cocoon-relay --print-release-key-id <pub_path_or_b64>");
+            std::process::exit(2);
+        };
+        let pub_b64 = match read_key_material(pub_arg) {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        };
+        let pub_bytes = match b64_decode(&pub_b64) {
+            Ok(b) if b.len() == ML_DSA_87_PUB_BYTES => b,
+            _ => {
+                eprintln!("Invalid ML-DSA-87 public key (expected {ML_DSA_87_PUB_BYTES} bytes base64).");
+                std::process::exit(2);
+            }
+        };
+        println!("key_id    : {}", release_key_id(&pub_bytes));
+        println!("sha384    : {}", sha384_hex(&pub_bytes));
+        return;
+    }
+
     let verify_flag = args.iter().any(|a| a == "--verify");
     let verify_key_arg = arg_value(&args, "--verify-key")
+        .or_else(|| std::env::var("COCOON_RELEASE_PUBKEY_FILE").ok())
         .or_else(|| std::env::var("COCOON_RELEASE_PUBKEY_B64").ok())
         .filter(|s| !s.trim().is_empty());
     let verify_only = args.iter().any(|a| a == "--verify-only");
+    let expect_version = arg_value(&args, "--expect-version");
+    let expect_target = arg_value(&args, "--expect-target");
+    let any_target = args.iter().any(|a| a == "--any-target");
+    let min_built_at_ms: u64 = arg_value(&args, "--min-build-time")
+        .or_else(|| std::env::var("COCOON_MIN_BUILD_TIME_MS").ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
     let open_flag = args.iter().any(|a| a == "--open")
         || std::env::var("COCOON_OPEN_BROWSER").ok().as_deref() == Some("1");
     let no_browser = args.iter().any(|a| a == "--no-browser")
@@ -147,9 +182,23 @@ async fn main() {
                     .unwrap_or_else(|| PathBuf::from("."))
             });
 
+        let host_target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+        let default_target = if any_target {
+            None
+        } else {
+            Some(expect_target.as_deref().unwrap_or(host_target.as_str()))
+        };
+        let policy = ReleaseVerifyPolicy {
+            expected_version: expect_version.as_deref(),
+            expected_target: default_target,
+            min_built_at_ms,
+        };
+
         let result = if let Some(ref key_src) = verify_key_arg {
             match read_key_material(key_src) {
-                Ok(pub_b64) => verify_signed_portable_release(&base_dir, &pub_b64),
+                Ok(pub_b64) => {
+                    verify_signed_portable_release_with_policy(&base_dir, &pub_b64, &policy)
+                }
                 Err(e) => Err(e),
             }
         } else {
@@ -159,19 +208,29 @@ async fn main() {
         match result {
             Ok(rep) if rep.signed_authentic => {
                 println!(
-                    "[cocoon] AUTHENTIC RELEASE VERIFIED (ML-DSA-87 key_id={}, {} files checked, zero unexpected executables).",
+                    "[cocoon] AUTHENTIC RELEASE VERIFIED (ML-DSA-87 key_id={}, version={}, target={}, built_at_ms={}, {} files checked, zero unexpected executables).",
                     rep.signing_key_id.unwrap_or_default(),
+                    rep.version.unwrap_or_default(),
+                    rep.target.unwrap_or_default(),
+                    rep.built_at_ms.unwrap_or(0),
                     rep.verified_files
                 );
             }
             Ok(rep) => {
-                println!(
-                    "[cocoon] Checksum check passed ({} files verified against SHA256SUMS.txt; supply --verify-key <pub.key> to verify ML-DSA-87 release authenticity).",
-                    rep.verified_files
-                );
+                if rep.manifest_present {
+                    println!(
+                        "[cocoon] INTEGRITY ONLY ({} files match SHA256SUMS.txt). WARNING: RELEASE-MANIFEST.sig.json is present but NOT authenticated because no independently trusted --verify-key was provided.",
+                        rep.verified_files
+                    );
+                } else {
+                    println!(
+                        "[cocoon] INTEGRITY ONLY ({} files match SHA256SUMS.txt; local corruption check only — does not verify publisher authenticity. Supply an independently obtained --verify-key <pub.key> to verify ML-DSA-87 release signatures).",
+                        rep.verified_files
+                    );
+                }
             }
             Err(err) => {
-                eprintln!("[cocoon] INTEGRITY CHECK FAILED: {err}");
+                eprintln!("[cocoon] VERIFICATION FAILED: {err}");
                 std::process::exit(2);
             }
         }

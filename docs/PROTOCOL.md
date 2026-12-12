@@ -1,121 +1,179 @@
-# COCOON v4 — Cryptographic Specification, Audit Resolution & Threat Model
+# COCOON v4 — Open Protocol Specification, Interoperability & Threat Model
 
-## 1. Architecture Summary
-
-COCOON v4 replaces the legacy JavaScript cryptographic implementation and Node.js relay with a unified **Rust + WebAssembly** architecture:
-
-- **`crates/cocoon-core`**: Pure-Rust (`#![forbid(unsafe_code)]`) protocol and cryptographic engine built on audited RustCrypto FIPS 203/204 crates (`ml-kem 0.3.7`, `ml-dsa 0.1.3`, `x25519-dalek 3.0.0`, `chacha20poly1305 0.11.0`, `argon2 0.6.0`, `hkdf 0.13.0`, `sha2 0.11.3`, `sha3 0.12.0`, `zeroize 1.9.2`, `subtle 2.6.1`).
-- **`crates/cocoon-wasm`**: `wasm-bindgen` wrapper compiled to `wasm32-unknown-unknown`. All secret keys, ratchet states, and group epoch secrets live exclusively inside WASM linear memory behind opaque handles implementing `Drop` + `Zeroize`; raw secret key material never enters the JavaScript heap.
-- **`crates/cocoon-relay`**: Single-executable zero-knowledge Rust relay (Axum + Tokio) enforcing opaque routing tokens, active background room expiration, global/per-IP connection and memory caps, zero PII logging, and strict HTTP security headers.
+> **Privacy Statement:** COCOON encrypts conversations and files on participants' devices. Compatible relays forward ciphertext without receiving conversation decryption keys. COCOON requires no accounts or centrally operated service. Network infrastructure can still observe connection metadata, including IP addresses, timing, and traffic volume.
 
 ---
 
-## 2. Cryptographic Primitives & Protocol Construction
+## 1. Architecture & Trust Boundaries
 
-Suite identifier: `cocoon-v4/X25519+ML-KEM-1024/ML-DSA-87/XChaCha20-Poly1305/HKDF-SHA-384`.
+COCOON v4 is an open communications protocol and reference implementation split into three focused crates:
 
-| Role | Primitive | Standard / Notes |
+- **`crates/cocoon-core`** (`#![forbid(unsafe_code)]`): Pure-Rust protocol & cryptography built on RustCrypto primitives (`ml-kem 0.3.7`, `ml-dsa 0.1.3`, `x25519-dalek 3.0.0`, `chacha20poly1305 0.11.0`, `argon2 0.6.0`, `hkdf 0.13.0`, `sha2 0.11.3`, `sha3 0.12.0`, `zeroize 1.9.2`, `subtle 2.6.1`). Research modules (`ratchet`, `lora`, `mesh`, `vault`) are gated behind the optional `extras` Cargo feature and excluded from both `cocoon-wasm` and `cocoon-relay`.
+- **`crates/cocoon-wasm`**: `wasm-bindgen` wrapper compiled to `wasm32-unknown-unknown`. All private keys, sender chains, transfer keys, and archive keys stay inside WASM linear memory behind opaque handles implementing `Drop` + `Zeroize`.
+- **`crates/cocoon-relay`**: Single-executable content-blind WebSocket relay and static asset server (Axum + Tokio) enforcing opaque 32-byte routing tokens, active background room expiration, global/per-IP connection and memory caps, zero conversation logging, and strict HTTP security headers.
+
+**Status distinction:** Individual primitives (`X25519`, `ML-KEM-1024`, `ML-DSA-87`, `XChaCha20-Poly1305`, `HKDF-SHA-384`, `Argon2id`) are standardized and independently reviewed; the assembled COCOON v4 group room protocol is **experimental**, symbolically checked with ProVerif 2.05 (`docs/formal/cocoon_v4.pv`), and has **not** undergone an independent third-party cryptographic audit.
+
+---
+
+## 2. Cryptographic Suite & Canonical Encoding
+
+- **Protocol Version (`v`)**: `4` (`u16`)
+- **Suite Identifier (`suite`)**: `cocoon-v4/X25519+ML-KEM-1024/ML-DSA-87/XChaCha20-Poly1305/HKDF-SHA-384`
+- **Canonical Transcript Encoding (`TranscriptBuilder`)**:
+  All signatures, AADs, and hashes use deterministic length-prefixed binary encoding:
+  `[u32_be(domain.len()) || domain] || field_1 || field_2 || ...`
+  where `u16` is 2-byte big-endian, `u32` is 4-byte big-endian, `u64` is 8-byte big-endian, and variable-length byte slices / UTF-8 strings are encoded as `[u32_be(len) || bytes]`.
+- **Hybrid KEM Combiner (`X25519 + ML-KEM-1024`)**:
+  Rejects all-zero / low-order X25519 points (`CocoonError::LowOrderPoint`). Combines classical DH `ss_x` (32 B) and `ML-KEM-1024` `ss_pq` (32 B) with `SHA3-256("cocoon/v4/hybrid-kem-combiner" || ss_pq || ss_x || kem_ct || eph_x_pub || rec_x_pub)`.
+- **Bucket Padding (`padding.rs`)**:
+  `[u32_be(pt.len()) || pt || csprng_pad]` rounded to the smallest power of two in `256 B .. 512 KiB` before AEAD encryption.
+
+| Role | Primitive | Domain / Context |
 | :--- | :--- | :--- |
-| Identity & Commit Signing | `ML-DSA-87` | NIST FIPS 204, hedged signing, native FIPS 204 `ctx` domain separation |
-| Hybrid Key Encapsulation | `X25519 + ML-KEM-1024` | RFC 7748 + NIST FIPS 203, combined via X-Wing-style `SHA3-256` combiner with contributory low-order rejection |
-| Message AEAD | `XChaCha20-Poly1305` | 192-bit random nonces, canonical length-prefixed binary AAD |
-| Key Derivation & MAC | `HKDF-SHA-384` / `HMAC-SHA-384` | Domain-separated info labels; constant-time MAC verification (`subtle`) |
-| Archive Passphrase KDF | `Argon2id` (`argon2 0.6.0`) | Default `32 MiB`, `t=3`, `p=1`; strict parse bounds (`16..128 MiB`, `t=2..10`, `p=1..4`) |
-| Traffic Size Padding | Bucket Padding | `[u32_be len][plaintext][csprng_pad]` rounded to `256 B .. 512 KiB` powers of two before AEAD |
-
-### 2.1 Production Protocol Boundary: Group Rooms vs. 1:1 Triple Ratchet
-COCOON strictly distinguishes which cryptographic construction runs in production browser sessions:
-- **Production Browser Group Rooms (`crates/cocoon-core/src/room.rs`)**: Uses Authenticated Group Epoch KEM (`X25519 + ML-KEM-1024` per-member wraps) + immediate `epoch_secret` zeroization + per-sender forward-secret `HKDF-SHA-384` chains + sealed-sender `metadata_key` headers + **per-message individual `ML-DSA-87` sender signatures** + automatic joiner prekey rotation (`needs_prekey_rotation` → `rekey_room`).
-- **Direct 1:1 `TripleRatchetSession` (`crates/cocoon-core/src/ratchet.rs`)**: Implemented in `cocoon-core` (Symmetric `HKDF-SHA-384` + per-turn `X25519` DH + Sparse `ML-KEM-1024` PQ ratchet every 6 turns) and verified by Rust KATs and the Advanced Inspector WASM self-test; **not** advertised as the group-room wire transport.
-
-### 2.2 Disposable Encrypted Group Rooms (`crates/cocoon-core/src/room.rs`)
-- **Compact URL-Fragment Invite Capabilities (`66 B` binary / `88 chars` base64url)**: Encodes `(v, single_use_flag, room_id[16], invite_id[8], invite_secret[32], expires_at_ms)` strictly inside `#room=<token>`. The client scrubs the fragment from `window.history` immediately on load.
-  - Relay routing uses opaque `room_routing_token = SHA-384("cocoon/v4/room-routing-token" || room_id)[..32]`.
-  - Relay invite enforcement uses opaque `invite_auth_token = SHA-384("cocoon/v4/invite-auth-token" || room_id || invite_id || invite_secret)[..32]` so the relay can enforce single-use and expiration without learning `invite_secret`.
-  - Join requests (`SignedKeyPackage`) are AEAD-encrypted under `HKDF-SHA-384(invite_secret, room_id || invite_id)`.
-  - **Inviter-Authenticated Welcome (`welcome_auth_b64`)**: Host binds `HMAC-SHA-384(invite_aead_key, "cocoon/v4/welcome-auth" || room_id || invite_id || transcript_hash)` to every `AddMember` Welcome commit; joiners verify it in constant time in `PendingRoomJoin::complete_join`, preventing a malicious relay or outsider without `invite_secret` from spoofing a room welcome.
-- **Individual Group Sender Authentication & Sealed-Sender Headers**:
-  - `RoomMessageEnvelope` carries only `{ v, room_routing_token, epoch, expires_at_ms, header_nonce_b64, sealed_header_b64, nonce_b64, ct_b64 }` — hiding `sender_member_id` and `seq` from the relay.
-  - `sealed_header` (`{ sender_member_id, seq, sender_sig_b64 }`) is AEAD-encrypted under epoch `metadata_key` (`HKDF-SHA-384(epoch_secret, th, "cocoon/v4/room-meta-key")`).
-  - `sender_sig_b64` is an **individual `ML-DSA-87` signature** (context `cocoon/v4/room-msg-sig`) over `(v, suite, room_id, th, epoch, sender_member_id, seq, expires_at_ms, nonce, ct)`, verified against the pinned roster `dsa_pub` **before** advancing `SenderChain`. Malicious authorized members cannot impersonate other members, forge renames, or corrupt receive chains.
-  - **Explicit trade-off**: Per-message `ML-DSA-87` signatures provide `O(1)` post-quantum unforgeability against malicious group members (~4.5 ms roundtrip, ~6.2 KiB b64 signature) while sacrificing cryptographic deniability against participants who retain transcripts; pairwise deniable MACs would require `O(N^2)` pairwise rekeying.
-- **Within-Epoch Forward Secrecy & Recipient Prekey Rotation**:
-  - Raw `epoch_secret` is **immediately zeroized** inside `install_epoch` after deriving `metadata_key`, `next_epoch_chaining_secret` (one-way), and initial `SenderChain`s — mid-epoch RAM compromise cannot re-derive spent `seq < next_seq` keys.
-  - Non-committing members set `needs_prekey_rotation = true` whenever their `local_prekey` unwraps an epoch commit and automatically rotate & zeroize their spent prekey via `rekey_room`, protecting historical epoch wraps and restoring PCS.
-- **Strict Commit Invariants**: `apply_commit` enforces single-step `epoch == self.epoch + 1`, immutable `host_member_id`, non-increasing `expires_at_ms`, exact per-action roster diffs (preventing non-host `Rekey` commits from adding/removing members or mutating other members' prekeys), cryptographic removal exclusion, and protocol-level expiration.
-
-### 2.3 COCOON Drop — Bounded-Memory Streaming File Exchange (`crates/cocoon-core/src/transfer.rs`)
-- **Explicit Approval & Independent Transfer Keys**: Senders transmit a signed `FileOffer` (filename sanitized via `sanitize_filename` against path traversal, NUL/control chars, Unicode BiDi overrides, and Windows reserved device names). Only after a recipient sends signed `FileAccept`, the sender wraps an independent random 256-bit `transfer_key` specifically to that recipient's `(X25519, ML-KEM-1024)` prekey (`FileKeyGrant`). Removed or non-accepting members never receive `transfer_key`.
-- **Streaming Chunk AEAD (`64 KiB` default, `4..256 KiB` bounds)**: Each chunk derives a unique `HKDF-SHA-384(transfer_key, transfer_id || chunk_index)` key, encrypts with `XChaCha20-Poly1305` (AAD binding version, room ID, epoch, sender ID, transfer ID, chunk index, total chunks, total bytes, finality flag, and chunk length), and updates an incremental `SHA-384` digest. Receivers verify sequential order, replay, truncation, and constant-time full-file `SHA-384` before showing `Transfer complete`.
-- **Relay Zero-Accumulation & Separate Budget**: `cocoon-relay` forwards `room_chunk` frames under an independent token bucket (`400/s`, burst `128`) without ever queueing chunks in room memory or writing to disk; filenames, MIME types, contents, and digests never appear on the relay wire (volume and timing remain observable).
-- **External References**: `https://`, `http://`, and `magnet:?` URIs stay ordinary encrypted chat text, are never auto-fetched or auto-invoked, and require explicit user confirmation noting external resources/BitTorrent sit outside COCOON's privacy boundary.
-
-### 2.4 Honest Relay Attestation (`crates/cocoon-core/src/attestation.rs`)
-COCOON strictly separates three attestation states and never displays a verified hardware TEE badge unless every check succeeds:
-1. `SOFTWARE_SELF_SIGNED`: Relay signed the live challenge + binary SHA-384 with its ephemeral `ML-DSA-87` key. Supports TOFU key pinning only.
-2. `HARDWARE_REPORT_UNVERIFIED_CHAIN`: Relay supplied a structurally valid AMD SEV-SNP v2+ binary report (`>=1184 B`, `DEBUG=0`, `report_data == SHA-384(challenge || dsa_pub || kem_pub)`), but no manufacturer VCEK/ARK root-of-trust verifier or pinned measurement was configured.
-3. `HARDWARE_TEE_VERIFIED`: Returned **only** when report structure, `DEBUG=0`, challenge-bound `report_data`, expected workload measurement, AND manufacturer-rooted certificate/signature verification all succeed.
-
-### 2.4 Encrypted `.cocoon` Conversation Archives (`crates/cocoon-core/src/archive.rs`)
-Conversations remain disposable by default, with optional client-side encrypted export (`format: "cocoon-archive-v4"`, `v: 4`):
-- **Independent Archive Key**: Each export generates a fresh random 256-bit `archive_key` inside WASM linear memory. Live room keys, identity keys, and ratchet state are **never** exported.
-- **Key Wrapping Modes**:
-  1. `argon2id`: Wraps `archive_key` with `XChaCha20-Poly1305` under a key derived by `Argon2id` (`32 MiB`, `t=3`, `p=1`, random 16-byte salt). Untrusted archive headers are bounded (`16 MiB <= m <= 128 MiB`, `2 <= t <= 10`, `1 <= p <= 4`, archive `<= 16 MiB`) to prevent KDF memory-bomb DoS.
-  2. `recovery-secret`: Wraps `archive_key` under `HKDF-SHA-384(secret_256bit, salt, "cocoon/v4/archive-recovery-wrap")` using a randomly generated 256-bit secret formatted in 8-hex-char groups.
-- **Zero Cleartext Conversation Metadata**: Room name, participant names, timestamps, messages, and attachments are serialized, bucket-padded, and encrypted inside `payload_ct` with canonical AAD binding `(format, v, mode, kdf_params, salt, wrap_nonce, wrapped_key, payload_nonce)`. Only cryptographic framing parameters appear outside the ciphertext.
-- **Offline Read-Only Viewer**: Archives decrypt entirely locally inside WASM without network requests, automatic media/link fetches, or developer key-recovery paths.
-
-### 2.5 Transport Privacy Policy & Minimal VPS Hosting
-- **Two Connection Modes**:
-  - `Hide my IP from other participants` (default): WebSocket relay only; zero direct WebRTC dialing and zero third-party STUN requests.
-  - `Automatic connection`: Relay rendezvous plus optional direct WebRTC DataChannel (still zero hardcoded third-party STUN servers; direct peers see each other's network address).
-- **Minimal Hosting (`deploy/`)**: Caddy (automatic HTTPS, `log { output discard }`, HSTS) reverse-proxying to a non-root, read-only `cocoon-relay` process (`deploy/docker-compose.vps.yml` and `deploy/cocoon-relay.service`). Zero database, zero conversation logs, and zero privileged decryption path.
-- **Signed Release Authenticity (`crates/cocoon-core/src/signing.rs`, `crates/cocoon-relay/src/verify.rs`)**:
-  - Offline key generation (`--keygen-release <seed.key> <pub.key>`) and offline manifest signing (`--sign-release <dir> <seed.key>`) produce `RELEASE-MANIFEST.sig.json` signed with NIST FIPS 204 `ML-DSA-87` (`cocoon/v4/release-manifest`). Production hosting servers never hold the signing seed.
-  - Launching with `--verify-key <pub.key>` (an independently obtained public verification key) verifies the `ML-DSA-87` signature, rejects any symlink inside the bundle (`symlink_metadata`), enforces canonical path containment, checks exact file sizes and SHA-256 digests, and **fails closed** if any unexpected executable, script, or web asset (`.exe`, `.dll`, `.js`, `.wasm`, `.html`, `.sh`, `.bat`, etc.) exists outside the signed manifest.
-- **Local Session Lock**: Room-level `Lock session` (and automatic fail-closed trigger on verified relay pin mismatch or identity substitution/downgrade) immediately disconnects transports, stops reconnect timers, cancels active file transfers, revokes active object URLs, clears conversation state, and frees/zeroizes WASM handles. No remote developer kill switch exists.
-- **Host-Serialized Commits, `PrekeyUpdate`, & Equivocation Fork Detection**: Non-host members rotate ephemeral prekeys via encrypted, ML-DSA-87 signed `RoomAppPayload::PrekeyUpdate` messages rather than racing the Host on epoch numbers, eliminating concurrent rekey storms. The Host sequences all epoch commits (`AddMember`, `RemoveMember`, `Rekey`, `Terminate`); `apply_commit` tracks observed `(epoch -> transcript_hash)` pairs and returns `CocoonError::ForkDetected` (triggering fail-closed local session lock) if two validly signed commits with different transcript hashes are ever observed for the same epoch.
-- **Formal Protocol Model (`docs/formal/cocoon_v4.pv`, output in `docs/formal/proverif-output.txt`)**: Machine-executed with **ProVerif 2.05** in WSL2 Ubuntu under a full Dolev-Yao network/relay adversary, a malicious authorized 3rd participant (`Eve` holding `epoch_secret2`, `meta_k2`, `next_chain2`), and `phase 1` mid-epoch RAM compromise of retained state. **All 5 queries proved TRUE**:
-  1. `not attacker_p1(msg_epoch2_fs[])` — within-epoch forward secrecy after `epoch_secret2` zeroization.
-  2. `not attacker_p1(msg_after_eve_removal[])` — post-removal confidentiality against evicted insider `Eve`.
-  3. `not attacker_p1(drop_file_for_bob[])` — COCOON Drop `FileKeyGrant` secrecy against authorized insider `Eve`.
-  4. `inj-event(JoinerAccepted(...)) ==> inj-event(HostAdmitted(...))` — injective inviter-authenticated Welcome agreement.
-  5. `event(RecvAuthMsg(...)) ==> event(SenderSentMsg(...))` — individual sender authentication against malicious insider `Eve`.
-  *Scope boundary*: ProVerif assumes idealized symbolic cryptography and does not prove Rust/WASM implementation memory safety, side-channel resistance, or endpoint security.
-- **Reverse-Proxy-Aware Relay Rate Limiting**: `cocoon-relay` defaults to `trust_loopback_proxy = false` (ignoring arbitrary `X-Forwarded-For`/`X-Real-IP` headers). Behind a trusted loopback reverse proxy (e.g., Caddy in `deploy/`), setting `COCOON_TRUST_LOOPBACK_PROXY=1` resolves client IPs only when the peer socket is loopback.
+| Identity & Commit Signing | `ML-DSA-87` (FIPS 204) | `cocoon/v4/room-commit`, `cocoon/v4/commit-removal-notice`, `cocoon/v4/room-msg-sig`, `cocoon/v4/release-manifest` |
+| Hybrid KEM | `X25519 + ML-KEM-1024` | `cocoon/v4/room-member-wrap`, `cocoon/v4/drop-transfer-key-wrap` |
+| AEAD | `XChaCha20-Poly1305` | 24-byte CSPRNG nonces; domain-separated canonical AAD |
+| KDF & MAC | `HKDF-SHA-384` / `HMAC-SHA-384` | Constant-time comparisons (`subtle`) |
+| Archive KDF | `Argon2id` | Default `m=32768 KiB`, `t=3`, `p=1`; strict parse bounds `16..128 MiB`, `t=2..10`, `p=1..4` |
 
 ---
 
-## 3. Verified Security Audit Findings from COCOON v3 & Resolutions
+## 3. Disposable Encrypted Room Protocol (`crates/cocoon-core/src/room.rs`)
 
-| Finding in COCOON v3 | Severity | Resolution in COCOON v4 |
+### 3.1 Compact URL-Fragment Invite Capabilities (`66 B` raw / `88 chars` base64url)
+Encoded strictly in the URL fragment (`#room=<base64url>`), never sent in HTTP requests, and scrubbed from `window.history` immediately upon load:
+
+```text
+[0]      version = 4 (u8)
+[1]      single_use flag (0 = multi-use, 1 = single-use)
+[2..18]  room_id (16 random bytes; NEVER sent in cleartext to relay)
+[18..26] invite_id (8 random bytes)
+[26..58] invite_secret (32 random bytes)
+[58..66] expires_at_ms (u64 big-endian)
+```
+
+Derived opaque relay tokens:
+- `room_routing_token = hex(SHA-384(TB("cocoon/v4/room-routing-token", room_id))[..32])` (64 hex chars)
+- `invite_auth_token = hex(SHA-384(TB("cocoon/v4/invite-auth-token", room_id, invite_id, invite_secret))[..32])` (64 hex chars)
+- `invite_aead_key = HKDF-SHA-384(ikm = invite_secret, salt = room_id || invite_id, info = "cocoon/v4/invite-aead-key")`
+
+Joiners generate fresh room-scoped `(ML-DSA-87 identity, 52-bit key_id X25519+ML-KEM-1024 EphemeralPrekey)`, sign `SignedKeyPackage`, and encrypt it into `SealedInviteBlob` under `invite_aead_key` (`purpose = "join_request"`).
+
+### 3.2 Encrypted Room-Control Envelope (`SealedRoomCommit`)
+To eliminate plaintext membership metadata exposure on relays, `RoomCommit` is **never** transmitted in cleartext. Every transition (`AddMember`, `RemoveMember`, `Rekey`, `Terminate`) is transmitted as a `SealedRoomCommit`:
+
+```json
+{
+  "v": 4,
+  "room_routing_token": "<64 hex>",
+  "epoch": 2,
+  "expires_at_ms": 1800000000000,
+  "key_wraps": [
+    {
+      "recipient_tag_b64": "<16B opaque per-epoch tag>",
+      "ephemeral_x25519_pub_b64": "<32B>",
+      "ml_kem_ct_b64": "<1568B>",
+      "nonce_b64": "<24B>",
+      "wrapped_epoch_secret_b64": "<48B>"
+    }
+  ],
+  "commit_nonce_b64": "<24B>",
+  "sealed_commit_ct_b64": "<padded AEAD ciphertext of signed inner RoomCommit>",
+  "notice_nonce_b64": "<24B>",
+  "sealed_notice_b64": "<padded AEAD ciphertext under prev epoch metadata_key>"
+}
+```
+
+Key design properties (zero circular key dependency):
+1. **Anonymous Recipient Tags**: `recipient_tag = b64(SHA-384(TB("cocoon/v4/wrap-recipient-tag", v, room_id, epoch, member_id, key_id))[..16])`. Rotates every epoch and requires secret `room_id`; the relay never learns `member_id` or `key_id`.
+2. **Non-Circular Sealing**:
+   - For `AddMember` / `RemoveMember` / `Rekey`: each authorized member in `next_members` (both remaining members and new joiners) matches their `recipient_tag`, hybrid-decapsulates `new_epoch_secret`, derives `commit_seal_key = HKDF-SHA-384(new_epoch_secret, room_id || epoch, "cocoon/v4/commit-seal-key")`, and AEAD-decrypts `sealed_commit_ct_b64` (AAD binds `v, suite, room_id, routing_token, epoch, expires_at_ms, hash(key_wraps)`).
+   - Inside the decrypted `RoomCommit`, `key_wrap_bindings` binds every outer `SealedKeyWrap`'s `recipient_tag` and `SHA-384` digest into `canonical_commit_transcript` and Host's `ML-DSA-87` signature — preventing any relay wrap substitution without duplicating 1.6 KiB ML-KEM ciphertexts.
+   - Welcome commits additionally carry `welcome_auth_b64 = HMAC-SHA-384(invite_aead_key, TB("cocoon/v4/welcome-auth", v, room_id, invite_id, transcript_hash))`, proving the committer holds `invite_secret`.
+3. **Removed Participants & Anti-DoS**:
+   - Removed members receive **no** `SealedKeyWrap` and cannot decrypt `new_epoch_secret` or `sealed_commit_ct_b64` (cannot see the new roster, new prekeys, or future messages).
+   - `sealed_notice_b64` (encrypted under `prev_epoch`'s `metadata_key`) carries a Host `ML-DSA-87`-signed `MemberRemoved` notice (`cocoon/v4/commit-removal-notice`). A removed member wipes local state **only** after verifying Host's pinned signature, so a malicious relay or insider cannot DoS honest members with bogus wraps.
+4. **Explicit Termination**: `key_wraps` is empty and `sealed_commit_ct_b64` is encrypted under `HKDF-SHA-384(prev_metadata_key, room_id || next_epoch, "cocoon/v4/commit-terminate-seal-key")`.
+
+### 3.3 Sealed-Sender Messages, Individual Auth, Consistency & Forward Secrecy
+- **Immediate `epoch_secret` zeroization**: `install_epoch` derives one-way `next_epoch_chaining_secret`, `metadata_key`, and per-member `SenderChain`s (`MAX_GROUP_SKIP = 64`, `MAX_GROUP_TOTAL_SKIPPED = 256`), then immediately zeroizes raw `epoch_secret`.
+- **Sealed-sender `RoomMessageEnvelope`**: Outer JSON exposes only `{ v, room_routing_token, epoch, expires_at_ms, header_nonce_b64, sealed_header_b64, nonce_b64, ct_b64 }`. `sealed_header` encrypts `{ sender_member_id, seq, sender_sig_b64 }` under `metadata_key`. `sender_sig_b64` is verified by `ML-DSA-87` against the pinned roster key **before** advancing `SenderChain`.
+- **Deniability trade-off**: Per-message `ML-DSA-87` signatures provide `O(1)` unforgeability against authorized malicious insiders at the cost of sacrificing cryptographic deniability against participants who archive signed transcripts.
+- **Host-Serialized Prekey Rotation & Fork Detection**: Non-host members rotate spent prekeys via signed `PrekeyUpdate` envelopes; Host coalesces concurrent updates into a single PCS `rekey_room` commit. Participants exchange signed `EpochConfirm { epoch, transcript_hash_hex, roster_fingerprint }`; observing conflicting signed commits for the same epoch or a conflicting `EpochConfirm` triggers `CocoonError::ForkDetected` and fail-closed `Lock session`. Missing commits (`got > current`) surface an explicit out-of-sync warning.
+
+### 3.4 COCOON Drop Streaming File Exchange (`crates/cocoon-core/src/transfer.rs`)
+- Signed `FileOffer` (filename sanitized via `sanitize_filename`) -> explicit recipient `FileAccept` -> sender wraps independent 256-bit `transfer_key` strictly to accepting recipient's `(X25519, ML-KEM-1024)` prekey (`FileKeyGrant`).
+- `64 KiB` chunks (`4..256 KiB` bounds), per-chunk `HKDF-SHA-384(transfer_key, transfer_id || chunk_index)` key, `XChaCha20-Poly1305` AAD binding room/epoch/sender/transfer/index/totals/finality, incremental `SHA-384` checked before `Transfer complete`.
+- **Membership removal exclusion**: Any `RemoveMember`, `Leave`, or `Terminate` commit immediately wipes active `senders` and `receivers` in WASM and aborts JS streaming runtimes for both host and non-host participants. Previously downloaded bytes/keys cannot be remotely recalled.
+
+### 3.5 Encrypted `.cocoon` Archives (`crates/cocoon-core/src/archive.rs`)
+`format: "cocoon-archive-v4"`, `v: 4`. Generates an independent random 256-bit `archive_key`, wrapped via bounded `Argon2id` or a 256-bit recovery secret. Never exports live session/identity/ratchet keys. `"Start a new room from this conversation"` creates a brand-new room with fresh keys and keeps selected archived messages strictly local.
+
+---
+
+## 4. Relay Wire Contract & Independent Interoperability
+
+A compatible relay implements WebSocket `/ws` JSON frames (`ClientFrame` / `ServerFrame` in `crates/cocoon-relay/src/state.rs`):
+- `ClientFrame`: `create_room`, `register_invite`, `join_request`, `subscribe_room`, `room_commit`, `room_msg`, `room_chunk`, `room_signal`, `leave_room`.
+- `ServerFrame`: `hello`, `room_ready`, `invite_registered`, `join_request`, `room_commit`, `room_msg`, `room_chunk`, `room_signal`, `room_expired`, `slot_count`, `err`.
+- **Mandatory Relay Limits (reference defaults)**: `max_frame_bytes = 512 KiB`, `max_connections = 2048`, `max_conns_per_ip = 32`, `max_rooms = 512`, `max_room_members = 64`, `max_room_queue_bytes = 2 MiB`, `max_global_queue_bytes = 32 MiB`, `max_room_ttl_ms = 7 days`, chat rate `30/s` (burst `60`), chunk rate `400/s` (burst `128`, **never queued in RAM**), active expiration sweeper, zero conversation logging, and `trust_loopback_proxy = false` by default.
+
+### Deterministic Interoperability Test Vectors (`cargo test deterministic_interoperability_kat_vectors`)
+Using fixed test inputs:
+- `room_id = 0123456789abcdef1032547698badcfe`
+- `invite_id = aabbccdd11223344`
+- `invite_secret = 5a * 32`
+- `single_use = true`, `expires_at_ms = 1800000000000`
+- `encode_fragment_token()` produces an exact 88-character base64url string decoding identically back to `InviteCapability`.
+- `derive_room_routing_token(&room_id)` produces a deterministic 64-char hex string matching `cap.room_routing_token()`.
+- `derive_wrap_recipient_tag(&room_id, 2, "member-kat-1", 42)` produces a 16-byte base64 tag strictly distinct from epoch `3`.
+- Primitive KATs (`kat_deterministic_primitives_and_crc`): CRC-16/CCITT-FALSE(`"123456789"`) = `0x29B1`, deterministic FIPS 204 `ML-DSA-87` (`seed = 0x11*32`), deterministic FIPS 203 `ML-KEM-1024` (`seed = 0x22*64`, `rand = 0x33*32`).
+
+---
+
+## 5. Formal Verification Scope & Assumptions (`docs/formal/cocoon_v4.pv`)
+
+Machine-checked with **ProVerif 2.05** (reproducibly executed in GitHub CI; verbatim output in `docs/formal/proverif-output.txt`):
+- **8/8 security queries proved `TRUE`** (`attacker_p1` full Phase 1 compromise):
+  1. `msg_epoch2_fs` — within-epoch & post-rotation cross-epoch forward secrecy even when ALL currently retained secrets of BOTH Host and Bob (`host_sk`, `bob_sk`, `host_kem_sk`, `bob_kem_sk2`, current chains, distinct skipped key, `meta_k2`, `next_chain2`, `meta_k3`, `next_chain3`, `drop_key`) are leaked in Phase 1 while recorded Phase 0 ciphertexts & wraps exist.
+  2. `msg_pcs_recovered` — post-compromise recovery after temporary compromise of all Epoch 2 secrets + Bob's spent `bob_kem_sk1`.
+  3. `room_name_secret` — `SealedRoomCommit` metadata confidentiality against a malicious relay.
+  4. `msg_after_eve_removal` — post-removal confidentiality against evicted malicious insider `Eve`.
+  5. `epoch3_roster_secret` — post-removal `SealedRoomCommit` roster confidentiality against evicted `Eve` (who held `meta_k2` & `next_chain2`).
+  6. `drop_file_for_bob` — COCOON Drop chunk confidentiality against active malicious insider `Eve`.
+  7. `inj-event(JoinerAccepted) ==> inj-event(HostAdmitted)` — injective inviter-authenticated Welcome agreement.
+  8. `event(RecvAuthMsg) ==> event(SenderSentMsg)` — individual sender authentication against malicious insider `Eve`.
+- **5/5 reachability sanity checks proved `FALSE` (= reachable, non-vacuous)**.
+
+**Explicit Formal Model Boundaries:**
+- Assumes idealized symbolic cryptography (Dolev-Yao). Does **not** prove Rust/WASM memory safety, side-channel resistance, or endpoint integrity.
+- **Pre-rotation recipient prekey window**: Before a recipient's automatic `PrekeyUpdate` + Host rekey (~250–700 ms) promotes `pending_prekey` and zeroizes spent `bob_kem_sk1`, compromising that recipient's RAM alongside recorded `wrapped_e2` permits recovering that epoch.
+- **Long-lived signing key compromise**: Compromising a participant's room-scoped `ML-DSA-87` signing key allows impersonation inside that room until a new room/identity is created.
+- **Relay partition / denial of delivery**: A malicious relay can always drop packets or permanently isolate two subsets of participants; `EpochConfirm` detects conflicting views once any cross-message is observed and surfaces epoch-gap warnings on missed commits, but cannot guarantee availability or universal partition detection under total network isolation.
+
+---
+
+## 6. Verified Security Findings Resolved (v3 -> v4 -> Final RC)
+
+| Finding | Severity | Resolution |
 | :--- | :--- | :--- |
-| Static `X25519` + `ML-KEM-1024` identity keys reused for all handshakes & rekeys (zero handshake FS, no real PCS) | Critical | Separated `ML-DSA-87` identity from rotating `EphemeralPrekey` + Triple Ratchet (DH + Sparse PQ) and per-epoch Group KEM wraps |
-| `HARDWARE_TEE` badge trusted arbitrary bytes + relay's own self-signed signature | High | Strict AMD SEV-SNP binary parser + `DEBUG=0` + `report_data` challenge binding + explicit trust-level separation (never fakes TEE) |
-| Global `peers` directory, `lookup` by username, plaintext `from`/`to` headers, unbounded relay maps (OOM DoS) | High | Removed global presence/lookup; opaque 32B room routing tokens; strict global/per-IP connection & queue caps; active TTL sweeper |
-| Hardcoded Google STUN servers (`stun.l.google.com`) + silent automatic WebRTC dialing leaking user IP | Medium | Default **Relay-Only Privacy Mode**; zero hardcoded third-party STUN servers |
-| Missing CSP, `Referrer-Policy`, `Permissions-Policy`, `X-Frame-Options`, and path-traversal prefix check | High | Strict CSP (`'wasm-unsafe-eval'`, zero inline scripts/styles), full security headers, `std::fs::canonicalize` containment |
-| Invite QR code encoded non-functional stub URI instead of working invite | Medium | 88-char compact `#room=` fragment capability fits in a scannable QR code and joins in 1 click |
-| Duplicated JS crypto across client & server; secrets lived in JS GC heap | Medium | Single shared Rust core (`cocoon-core`) compiled to WASM (linear memory + `ZeroizeOnDrop`) and native relay |
-| `EphemeralPrekey::key_id` (`u64`) exceeded JS `Number.MAX_SAFE_INTEGER` in `2da239f`, silently rounding low bits across JSON and breaking `ML-DSA-87` commit verification in browsers | Critical | Masked `key_id` to 52 bits (`& 0x000F_FFFF_FFFF_FFFF`) in `crates/cocoon-core/src/identity.rs`; covered by WASM Vitest regression and live WS delivery benchmark |
-| Shared-epoch group messages in `c22b101` lacked individual sender signatures (malicious authorized member could forge messages/renames or corrupt receive chains) | Critical | Added per-message `ML-DSA-87` sender signatures verified BEFORE advancing `SenderChain`, wrapped inside epoch-encrypted sealed-sender headers (`room.rs`) |
-| Retained `epoch_secret` in `RoomSession` allowed mid-epoch RAM compromise to re-derive earlier `seq=0..n` sender chains; non-committing members never rotated `local_prekey` | High | Immediately zeroize raw `epoch_secret` after deriving one-way `next_epoch_chaining_secret`, `metadata_key`, and `SenderChain`s; track `needs_prekey_rotation` and auto-rotate joiner prekeys |
-| `apply_commit` did not enforce roster/host/TTL invariants on `Rekey` commits; `complete_join` did not authenticate Welcome commit against `invite_secret` | Critical | Enforced strict `epoch == prev + 1`, immutable `host_member_id`, non-increasing `expires_at_ms`, exact per-action roster diffs, and constant-time `welcome_auth_b64` HMAC verification |
+| Static `X25519`/`ML-KEM` identity keys reused in v3 (no handshake FS / PCS) | Critical | Separated `ML-DSA-87` identity from rotating `EphemeralPrekey` + per-epoch Hybrid KEM wraps |
+| `RoomCommit` exposed `room_name`, raw `room_id`, `roster`, display names, member IDs & public keys to relay (`8d54e8c`) | Critical | Encrypted `SealedRoomCommit` with anonymous per-epoch `recipient_tag`, non-circular sealing, and signed `MemberRemoved` notice; verified `0` leaks across `200` live frames |
+| Shared-epoch group messages lacked individual sender auth (`c22b101`) | Critical | Per-message `ML-DSA-87` signatures inside `metadata_key`-encrypted sealed headers verified before advancing `SenderChain` |
+| Unauthenticated Welcome commits & unconstrained `Rekey` mutations (`c22b101`) | Critical | Constant-time `welcome_auth_b64` HMAC + Host-serialized commits + exact per-action roster diffs + `EpochConfirm` & `ForkDetected` |
+| 2-party `RemoveMember` with empty `key_wraps` misrouted to `Terminate` decrypt path | High | `apply_commit` falls through to Host-signed `CommitNotice::MemberRemoved` check when zero-wrap commit is not `Terminate` |
+| Concurrent joiners lost `WasmPendingJoin` if another joiner's commit arrived first | Medium | Added `PendingRoomJoin::matches_commit` check before consuming `self.inner` in `WasmPendingJoin::complete_join` |
+| `verify_release_manifest_with_floor` unused by CLI (`8d54e8c`) | High | Wired `--verify-key`, `--expect-version`, `--expect-target`, `--min-build-time`, required-asset checks, and explicit integrity vs. authenticity messaging |
+| Unexercised research crypto/mesh code in production WASM & relay binaries | Medium | Gated `ratchet`/`lora`/`mesh`/`vault`/`pbkdf2` behind `extras` (`default-features = false` in both `cocoon-wasm` and `cocoon-relay`) |
 
 ---
 
-## 4. Threat Model & Explicit Limitations
+## 7. Explicit Threat Model Limitations
 
-### Protected Against
-- **Passive & active network adversaries / Harvest-Now-Decrypt-Later**: Hybrid `X25519 + ML-KEM-1024` key exchange, `ML-DSA-87` authentication, bucket padding, and forward-secret per-message ratchets.
-- **Honest-but-curious or malicious relay operators**: Relay cannot decrypt messages, join requests, display names, or group keys, and cannot forge commits or substitute identities without breaking `ML-DSA-87` verification or key pinning.
-- **Replay, downgrade, key-substitution, and removed-member eavesdropping**: Strict version/suite checks, canonical transcripts, sequence/epoch replay rejection, and cryptographic rekeying on removal.
-- **Unintended browser persistence**: RAM-only by default (zero `sessionStorage` or `IndexedDB` writes; `localStorage` stores at most a single non-identifying `cocoon_tour_v4=done` boolean flag when the first-use tour is dismissed); URL fragments scrubbed immediately.
-
-### Explicit Limitations (Not Solved by Protocol Alone)
-- **Compromised endpoints & malicious browser extensions**: Malware, keyloggers, OS screen capture, or privileged browser extensions with DOM/memory read access can observe plaintext on an endpoint.
-- **Participant screenshots or manual forwarding**: Authorized participants can copy or photograph messages they can read.
-- **Operating-system & browser memory management**: Although Rust `zeroize` deterministically overwrites WASM linear memory on drop/leave/expiration, browser JS/DOM rendering buffers, GPU textures, or OS swap/hibernation files cannot be guaranteed wiped by a web application.
-- **Global traffic-analysis adversary**: Bucket padding and opaque room tokens reduce message-size and identity correlation, but a global passive observer monitoring both endpoints and the relay can still perform timing and volume correlation. COCOON does not provide Tor-style onion routing.
-- **Browser-delivered JavaScript trust**: Users loading COCOON from a remote website must trust that host's served assets for that load; use the verified offline portable bundle (`dist-portable/` + `SHA256SUMS.txt`) when higher assurance is required.
-- **Formal verification & independent audit**: The symbolic protocol model in `docs/formal/cocoon_v4.pv` has been machine-checked with ProVerif 2.05 (`5/5` queries TRUE; see `docs/formal/proverif-output.txt`), and core state-machine invariants are backed by 22 automated Rust/WASM adversarial tests. However, symbolic formal verification is **not** proof that the Rust/WASM implementation is vulnerability-free, and COCOON has **not** undergone an independent third-party cryptographic audit.
+- **Compromised endpoints, malware, & malicious browser extensions**: Out of protocol scope.
+- **Participant screenshots / manual copying**: Authorized recipients can record messages they can read.
+- **OS & browser memory retention**: Rust `zeroize` overwrites WASM linear memory on wipe, but browser DOM/JS GC buffers and OS swap files cannot be guaranteed erased by a web app.
+- **Traffic analysis**: Relays and network observers still see IP addresses, connection identifiers, opaque `routing_token`, `epoch`, `expires_at_ms`, `key_wraps.len()`, `terminate` flag, timing, padded message bucket sizes, and file transfer volume. COCOON is not an onion-routing anonymity network.
+- **Code delivery trust**: Loading COCOON from a remote website trusts that host's served JS/WASM for that load; use an independently verified portable distribution (`docs/RELEASE-SIGNING.md`) for higher assurance.
+- **No independent external audit**: Independent third-party cryptographic and implementation review remains a prerequisite for high-assurance production claims.

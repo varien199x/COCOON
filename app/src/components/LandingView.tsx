@@ -15,6 +15,7 @@ interface LandingViewProps {
   state: SessionState;
   showCreateTour: boolean;
   onDismissTour: () => void;
+  onAdvanceTour: () => void;
   onReplayTour: () => void;
   onOpenArchiveViewer: () => void;
   onCreateRoom: (opts: {
@@ -33,6 +34,7 @@ export function LandingView({
   state,
   showCreateTour,
   onDismissTour,
+  onAdvanceTour,
   onReplayTour,
   onOpenArchiveViewer,
   onCreateRoom,
@@ -56,45 +58,56 @@ export function LandingView({
   }, [state.initialInviteToken]);
 
   const disabled = !state.wasmReady;
+  const tourActive = showCreateTour && !disabled && !joinOpen;
 
   return (
-    <main className="landing-shell">
-      <div className="landing-card">
-        <header className="brand-header">
-          <span className="brand-icon" aria-hidden="true">
-            <CocoonArchMark size={24} />
-          </span>
-          <div>
-            <h1 className="brand-name">COCOON</h1>
-            <p className="hero-title">A private place to talk.</p>
-            <p className="brand-tagline">No accounts. No permanent conversations.</p>
-          </div>
-        </header>
+    <>
+      <header className="top">
+        <a
+          className="brand"
+          href="#top"
+          onClick={(e) => {
+            e.preventDefault();
+            setJoinOpen(false);
+          }}
+        >
+          <CocoonArchMark />
+          <span className="wordmark">Cocoon</span>
+        </a>
+        <span className="sm quiet">{state.reachability.label}</span>
+      </header>
+      <hr className="rule" />
+
+      <main className="landing">
+        <div className="stack">
+          <h1 className="title">A private place to talk.</h1>
+          <p className="lead">No accounts. No permanent conversations.</p>
+        </div>
 
         {state.wasmError && (
-          <div className="callout err" role="alert">
-            <AlertIcon size={15} />
+          <p className="callout callout--err" role="alert">
+            <AlertIcon />
             <span>{state.wasmError}</span>
-          </div>
+          </p>
         )}
 
         {state.initialInviteToken && (
-          <div className="callout ok">
-            <ShieldCheckIcon size={15} />
+          <p className="callout callout--ok">
+            <ShieldCheckIcon />
             <span>
               {state.initialInviteIsDemo
-                ? 'Same-device demo invite loaded. Click Join below to connect to the other tab.'
+                ? 'Same-device demo invite loaded. Click Join room below to connect to the other tab.'
                 : 'Room invite loaded and cleared from your browser address bar.'}
             </span>
-          </div>
+          </p>
         )}
 
         {!joinOpen ? (
-          <div className="stack">
-            <div className="tour-anchor">
+          <div className="actions">
+            <div className={`anchor span${tourActive ? ' brackets' : ''}`}>
               <button
                 type="button"
-                className="btn btn-primary btn-lg btn-block"
+                className="btn btn--primary btn--lg btn--block"
                 disabled={disabled}
                 onClick={() =>
                   onCreateRoom({
@@ -105,26 +118,31 @@ export function LandingView({
                   })
                 }
               >
-                <LockIcon size={15} />
+                <LockIcon />
                 {disabled ? 'Starting encryption engine…' : 'Create room'}
               </button>
-              {showCreateTour && !disabled && (
-                <TourTooltip step={1} align="inline" onDismiss={onDismissTour} />
+              {tourActive && (
+                <TourTooltip
+                  step={1}
+                  placement="right"
+                  onDismiss={onDismissTour}
+                  onNext={onAdvanceTour}
+                />
               )}
             </div>
 
             <button
               type="button"
-              className="btn btn-lg btn-block"
+              className="btn btn--lg"
               disabled={disabled}
               onClick={() => setJoinOpen(true)}
             >
-              <ShareLinkIcon size={15} /> Join room
+              <ShareLinkIcon /> Join room
             </button>
 
             <button
               type="button"
-              className="btn btn-block"
+              className="btn btn--lg"
               disabled={disabled}
               onClick={() =>
                 onCreateRoom({
@@ -135,38 +153,44 @@ export function LandingView({
                 })
               }
             >
-              <RadioIcon size={14} /> Try COCOON
+              <RadioIcon /> Try COCOON
             </button>
-            <p className="caption demo-note">
-              Opens a paired second tab in this browser with real end-to-end encryption.
+
+            <p className="hint span">
+              Try COCOON opens a second tab in this browser so you can see both sides of a room.
+              The encryption is real.
             </p>
           </div>
         ) : (
           <form
-            className="stack"
+            className="panel"
             onSubmit={(e) => {
               e.preventDefault();
               onJoinRoom(joinInput, displayName);
             }}
           >
             <div className="field">
-              <label htmlFor="join-link">Invite link or code</label>
+              <label className="label" htmlFor="join-link">
+                Invite link or code
+              </label>
               <textarea
                 id="join-link"
-                rows={2}
-                className="mono-input"
+                className="input input--data"
                 value={joinInput}
                 onChange={(e) => setJoinInput(e.target.value)}
-                placeholder="Paste your invite link or short code…"
+                placeholder="Paste your invite link or short code"
                 autoFocus
               />
             </div>
 
             <div className="field">
-              <label htmlFor="join-name">Display name (optional)</label>
+              <label className="label" htmlFor="join-name">
+                Display name (optional)
+              </label>
               <input
                 id="join-name"
                 type="text"
+                className="input"
                 maxLength={48}
                 value={displayName}
                 onChange={(e) => setDisplayName(e.target.value)}
@@ -174,17 +198,17 @@ export function LandingView({
               />
             </div>
 
-            <div className="btn-group">
+            <div className="row">
               <button
                 type="submit"
-                className="btn btn-primary btn-lg flex-1"
+                className="btn btn--primary btn--lg grow"
                 disabled={disabled || !joinInput.trim()}
               >
-                <LockIcon size={15} /> Join room
+                <LockIcon /> Join room
               </button>
               <button
                 type="button"
-                className="btn"
+                className="btn btn--lg"
                 onClick={() => setJoinOpen(false)}
               >
                 Back
@@ -194,71 +218,78 @@ export function LandingView({
         )}
 
         {state.lastError && (
-          <div className="callout err" role="alert">
-            <AlertIcon size={14} />
+          <p className="callout callout--err" role="alert">
+            <AlertIcon />
             <span>{state.lastError}</span>
-          </div>
+          </p>
         )}
 
-        <div className="conn-footer">
-          <span className="muted-text">{state.reachability.label}</span>
-          <div className="btn-group">
-            <button type="button" className="link-btn" disabled={disabled} onClick={onOpenArchiveViewer}>
+        <div className="foot">
+          <hr className="rule" />
+          <nav aria-label="More">
+            <button
+              type="button"
+              className="link"
+              disabled={disabled}
+              onClick={onOpenArchiveViewer}
+            >
               Open archive
             </button>
-            <button type="button" className="link-btn" onClick={onReplayTour}>
+            <button type="button" className="link" onClick={onReplayTour}>
               Help
             </button>
             <button
               type="button"
-              className="link-btn"
+              className="link"
               aria-expanded={advancedOpen}
               onClick={() => setAdvancedOpen((v) => !v)}
             >
-              {advancedOpen ? 'Hide Advanced' : 'Advanced'}
+              {advancedOpen ? 'Hide advanced' : 'Advanced'}
             </button>
-          </div>
+          </nav>
         </div>
 
         {advancedOpen && (
-          <div className="advanced-box stack">
-            <fieldset className="radio-fieldset">
-              <legend>Connection privacy</legend>
-              <label className="radio-row">
+          <section className="panel" aria-label="Advanced">
+            <fieldset className="group">
+              <legend className="label">Connection privacy</legend>
+              <label className="choice">
                 <input
                   type="radio"
                   name="privacyMode"
                   checked={state.privacyMode === 'auto'}
                   onChange={() => onChangePrivacyMode('auto')}
                 />
-                <span>
-                  <strong>Automatic connection</strong>
-                  <small>Uses direct peer connections when available, with encrypted relay fallback.</small>
+                <b>Automatic connection</b>
+                <span className="hint">
+                  Connects directly to other participants when it can, with an encrypted relay as
+                  the fallback.
                 </span>
               </label>
-              <label className="radio-row">
+              <label className="choice">
                 <input
                   type="radio"
                   name="privacyMode"
                   checked={state.privacyMode === 'hide-ip'}
                   onChange={() => onChangePrivacyMode('hide-ip')}
                 />
-                <span>
-                  <strong>Hide my IP from other participants</strong>
-                  <small>
-                    Routes exclusively through the relay and never opens direct peer connections.
-                    The relay still observes connection metadata (such as your IP and timing).
-                  </small>
+                <b>Hide my IP from other participants</b>
+                <span className="hint">
+                  Always goes through the relay and never opens a direct connection. The relay can
+                  still see connection details such as your IP and timing.
                 </span>
               </label>
             </fieldset>
 
-            <div className="field-row">
-              <div className="field">
-                <label htmlFor="adv-room-name">Room name (optional)</label>
+            <div className="row row--end">
+              <div className="field grow">
+                <label className="label" htmlFor="adv-room-name">
+                  Room name (optional)
+                </label>
                 <input
                   id="adv-room-name"
                   type="text"
+                  className="input"
                   maxLength={48}
                   value={roomName}
                   onChange={(e) => setRoomName(e.target.value)}
@@ -266,9 +297,12 @@ export function LandingView({
                 />
               </div>
               <div className="field">
-                <label htmlFor="adv-ttl">Expires after</label>
+                <label className="label" htmlFor="adv-ttl">
+                  Expires after
+                </label>
                 <select
                   id="adv-ttl"
+                  className="input"
                   value={ttlMinutes}
                   onChange={(e) => setTtlMinutes(Number(e.target.value))}
                 >
@@ -280,28 +314,31 @@ export function LandingView({
               </div>
             </div>
 
-            <label className="checkbox-row">
+            <label className="choice">
               <input
                 type="checkbox"
                 checked={requireApproval}
                 onChange={(e) => setRequireApproval(e.target.checked)}
               />
-              <span>Ask my approval before new participants enter</span>
+              <b>Ask my approval before new participants enter</b>
             </label>
 
             <div className="field">
-              <label htmlFor="adv-relay">Relay address</label>
+              <label className="label" htmlFor="adv-relay">
+                Relay address
+              </label>
               <input
                 id="adv-relay"
                 type="text"
-                className="mono-input"
+                className="input input--data"
                 value={state.relayUrl}
                 onChange={(e) => onChangeRelayUrl(e.target.value)}
+                placeholder="wss://relay.example.org"
               />
             </div>
-          </div>
+          </section>
         )}
-      </div>
-    </main>
+      </main>
+    </>
   );
 }

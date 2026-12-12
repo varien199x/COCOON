@@ -45,6 +45,7 @@ pub const MIN_ROOM_TTL_MS: u64 = 60_000; // 1 minute
 pub const MAX_ROOM_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 const COMMIT_SIG_CTX: &[u8] = b"cocoon/v4/room-commit";
+const COMMIT_NOTICE_SIG_CTX: &[u8] = b"cocoon/v4/commit-removal-notice";
 const ROOM_MSG_SIG_CTX: &[u8] = b"cocoon/v4/room-msg-sig";
 const WELCOME_AUTH_DOMAIN: &[u8] = b"cocoon/v4/welcome-auth";
 const ROOM_TOKEN_DOMAIN: &[u8] = b"cocoon/v4/room-routing-token";
@@ -54,6 +55,13 @@ const EPOCH_DERIVE_INFO: &[u8] = b"cocoon/v4/room-epoch-secret";
 const NEXT_EPOCH_CHAIN_INFO: &[u8] = b"cocoon/v4/next-epoch-chain";
 const ROOM_META_KEY_INFO: &[u8] = b"cocoon/v4/room-meta-key";
 const ROOM_META_AAD_DOMAIN: &[u8] = b"cocoon/v4/room-meta-aad";
+const COMMIT_SEAL_KEY_INFO: &[u8] = b"cocoon/v4/commit-seal-key";
+const COMMIT_TERMINATE_SEAL_INFO: &[u8] = b"cocoon/v4/commit-terminate-seal-key";
+const COMMIT_NOTICE_KEY_INFO: &[u8] = b"cocoon/v4/commit-notice-key";
+const COMMIT_SEAL_AAD_DOMAIN: &[u8] = b"cocoon/v4/commit-seal-aad";
+const COMMIT_NOTICE_AAD_DOMAIN: &[u8] = b"cocoon/v4/commit-notice-aad";
+const WRAP_RECIPIENT_TAG_DOMAIN: &[u8] = b"cocoon/v4/wrap-recipient-tag";
+const WRAP_BINDING_DIGEST_DOMAIN: &[u8] = b"cocoon/v4/wrap-binding-digest";
 const SENDER_CHAIN_INFO: &[u8] = b"cocoon/v4/room-sender-chain";
 const SENDER_NEXT_INFO: &[u8] = b"cocoon/v4/room-sender-next";
 const SENDER_MSG_INFO: &[u8] = b"cocoon/v4/room-sender-msg";
@@ -261,14 +269,26 @@ pub struct RoomMemberPublic {
     pub is_host: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MemberKeyWrap {
-    pub recipient_member_id: String,
-    pub recipient_key_id: u64,
+/// Anonymous per-member hybrid-KEM key wrap carried on the wire in `SealedRoomCommit`.
+/// Contains ZERO `recipient_member_id` or `recipient_key_id` in cleartext.
+/// `recipient_tag_b64` is a 16-byte per-epoch opaque tag derived from secret `room_id`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SealedKeyWrap {
+    pub recipient_tag_b64: String,
     pub ephemeral_x25519_pub_b64: String,
     pub ml_kem_ct_b64: String,
     pub nonce_b64: String,
     pub wrapped_epoch_secret_b64: String,
+}
+
+/// Cryptographic binding inside the encrypted `RoomCommit` tying each outer `SealedKeyWrap`
+/// to an authorized recipient member & prekey ID without duplicating ML-KEM ciphertexts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemberWrapBinding {
+    pub recipient_member_id: String,
+    pub recipient_key_id: u64,
+    pub recipient_tag_b64: String,
+    pub wrap_digest_hex: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -282,6 +302,8 @@ pub enum CommitAction {
     Terminate,
 }
 
+/// Inner signed room-control payload. Always encrypted inside `SealedRoomCommit` before
+/// leaving the client; NEVER transmitted in cleartext over an untrusted relay.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomCommit {
     pub v: u16,
@@ -296,13 +318,53 @@ pub struct RoomCommit {
     pub action: CommitAction,
     pub prev_transcript_hash_hex: String,
     pub roster: Vec<RoomMemberPublic>,
-    pub key_wraps: Vec<MemberKeyWrap>,
+    pub key_wrap_bindings: Vec<MemberWrapBinding>,
     pub created_at_ms: u64,
     /// HMAC-SHA-384(invite_aead_key, "cocoon/v4/welcome-auth" || transcript_hash) binding
     /// a Welcome commit to the inviter's possession of `invite_secret`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub welcome_auth_b64: Option<String>,
     pub sig_b64: String,
+}
+
+/// Wire-level encrypted room-control envelope forwarded by untrusted relays.
+///
+/// The relay observes ONLY `{ v, room_routing_token, epoch, expires_at_ms, key_wraps,
+/// commit_nonce_b64, sealed_commit_ct_b64, notice_nonce_b64, sealed_notice_b64 }` —
+/// NEVER `room_id_hex`, `room_name`, `host_member_id`, `committer_member_id`, `roster`,
+/// `display_name`, participant public keys, or membership `action`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SealedRoomCommit {
+    pub v: u16,
+    pub room_routing_token: String,
+    pub epoch: u64,
+    pub expires_at_ms: u64,
+    pub key_wraps: Vec<SealedKeyWrap>,
+    pub commit_nonce_b64: String,
+    pub sealed_commit_ct_b64: String,
+    pub notice_nonce_b64: String,
+    pub sealed_notice_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum CommitNotice {
+    EpochAdvanced {
+        epoch: u64,
+    },
+    MemberRemoved {
+        v: u16,
+        suite: String,
+        room_id_hex: String,
+        epoch: u64,
+        prev_transcript_hash_hex: String,
+        host_member_id: String,
+        removed_member_id: String,
+        sig_b64: String,
+    },
+    Terminated {
+        epoch: u64,
+    },
 }
 
 /// Sealed-sender, individually ML-DSA-87 authenticated room message envelope.
@@ -399,6 +461,14 @@ pub enum RoomAppPayload {
         x25519_pub_b64: String,
         ml_kem_pub_b64: String,
     },
+    /// Authenticated per-epoch transcript & roster agreement confirmation.
+    /// Allows participants to detect relay-induced group divergence whenever any confirmed peer's
+    /// transcript hash or roster fingerprint disagrees with local state.
+    EpochConfirm {
+        epoch: u64,
+        transcript_hash_hex: String,
+        roster_fingerprint: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -423,9 +493,10 @@ pub struct RoomSnapshot {
     pub terminated: bool,
     pub transcript_hash_hex: String,
     pub members: Vec<RoomMemberPublic>,
+    pub confirmed_member_ids: Vec<String>,
     pub active_invites: usize,
     /// True when our current ephemeral prekey has already been used to unwrap an epoch commit;
-    /// rotating via `rekey_room` immediately zeroizes the spent prekey for historical wrap FS & PCS.
+    /// rotating via `PrekeyUpdate` + Host rekey immediately zeroizes the spent prekey.
     pub needs_prekey_rotation: bool,
 }
 
@@ -585,16 +656,136 @@ fn canonical_commit_transcript(commit: &RoomCommit) -> Vec<u8> {
             .push_u16(if m.is_host { 1 } else { 0 });
     }
 
-    tb.push_u32(commit.key_wraps.len() as u32);
-    for w in &commit.key_wraps {
+    tb.push_u32(commit.key_wrap_bindings.len() as u32);
+    for w in &commit.key_wrap_bindings {
         tb.push_str(&w.recipient_member_id)
             .push_u64(w.recipient_key_id)
-            .push_str(&w.ephemeral_x25519_pub_b64)
-            .push_str(&w.ml_kem_ct_b64)
-            .push_str(&w.nonce_b64)
-            .push_str(&w.wrapped_epoch_secret_b64);
+            .push_str(&w.recipient_tag_b64)
+            .push_str(&w.wrap_digest_hex);
     }
 
+    tb.into_bytes()
+}
+
+/// Derives an opaque 16-byte per-epoch recipient tag from secret `room_id`, preventing the relay
+/// from learning `member_id` or `key_id` or correlating wraps across epochs.
+pub fn derive_wrap_recipient_tag(
+    room_id: &[u8; 16],
+    epoch: u64,
+    member_id: &str,
+    key_id: u64,
+) -> String {
+    let mut tb = TranscriptBuilder::new(WRAP_RECIPIENT_TAG_DOMAIN);
+    tb.push_u16(PROTOCOL_VERSION)
+        .push_bytes(room_id)
+        .push_u64(epoch)
+        .push_str(member_id)
+        .push_u64(key_id);
+    b64_encode(&tb.hash_sha384()[..16])
+}
+
+fn sealed_wrap_digest_hex(wrap: &SealedKeyWrap) -> String {
+    let mut tb = TranscriptBuilder::new(WRAP_BINDING_DIGEST_DOMAIN);
+    tb.push_str(&wrap.recipient_tag_b64)
+        .push_str(&wrap.ephemeral_x25519_pub_b64)
+        .push_str(&wrap.ml_kem_ct_b64)
+        .push_str(&wrap.nonce_b64)
+        .push_str(&wrap.wrapped_epoch_secret_b64);
+    sha384_hex(&tb.into_bytes())
+}
+
+fn hash_sealed_wraps(wraps: &[SealedKeyWrap]) -> [u8; 48] {
+    let mut tb = TranscriptBuilder::new(WRAP_BINDING_DIGEST_DOMAIN);
+    tb.push_u32(wraps.len() as u32);
+    for w in wraps {
+        tb.push_str(&sealed_wrap_digest_hex(w));
+    }
+    tb.hash_sha384()
+}
+
+fn commit_salt(room_id: &[u8; 16], epoch: u64) -> [u8; 24] {
+    let mut salt = [0u8; 24];
+    salt[..16].copy_from_slice(room_id);
+    salt[16..24].copy_from_slice(&epoch.to_be_bytes());
+    salt
+}
+
+fn derive_commit_seal_key(epoch_secret: &[u8; 32], room_id: &[u8; 16], epoch: u64) -> Zeroizing<[u8; 32]> {
+    let salt = commit_salt(room_id, epoch);
+    hkdf_sha384::<32>(epoch_secret, Some(&salt), COMMIT_SEAL_KEY_INFO)
+}
+
+fn derive_terminate_seal_key(
+    prev_metadata_key: &[u8; 32],
+    room_id: &[u8; 16],
+    epoch: u64,
+) -> Zeroizing<[u8; 32]> {
+    let salt = commit_salt(room_id, epoch);
+    hkdf_sha384::<32>(prev_metadata_key, Some(&salt), COMMIT_TERMINATE_SEAL_INFO)
+}
+
+fn derive_commit_notice_key(
+    prev_metadata_key: &[u8; 32],
+    room_id: &[u8; 16],
+    epoch: u64,
+) -> Zeroizing<[u8; 32]> {
+    let salt = commit_salt(room_id, epoch);
+    hkdf_sha384::<32>(prev_metadata_key, Some(&salt), COMMIT_NOTICE_KEY_INFO)
+}
+
+fn commit_seal_aad(
+    room_id: &[u8; 16],
+    routing_token: &str,
+    epoch: u64,
+    expires_at_ms: u64,
+    wraps_digest: &[u8; 48],
+) -> Vec<u8> {
+    let mut tb = TranscriptBuilder::new(COMMIT_SEAL_AAD_DOMAIN);
+    tb.push_u16(PROTOCOL_VERSION)
+        .push_str(SUITE_ID)
+        .push_bytes(room_id)
+        .push_str(routing_token)
+        .push_u64(epoch)
+        .push_u64(expires_at_ms)
+        .push_bytes(wraps_digest);
+    tb.into_bytes()
+}
+
+fn commit_notice_aad(
+    room_id: &[u8; 16],
+    routing_token: &str,
+    epoch: u64,
+    expires_at_ms: u64,
+    commit_nonce: &[u8; XCHACHA_NONCE_BYTES],
+    sealed_commit_ct: &[u8],
+) -> Vec<u8> {
+    let mut tb = TranscriptBuilder::new(COMMIT_NOTICE_AAD_DOMAIN);
+    tb.push_u16(PROTOCOL_VERSION)
+        .push_str(SUITE_ID)
+        .push_bytes(room_id)
+        .push_str(routing_token)
+        .push_u64(epoch)
+        .push_u64(expires_at_ms)
+        .push_bytes(commit_nonce)
+        .push_bytes(sealed_commit_ct);
+    tb.into_bytes()
+}
+
+fn removal_notice_transcript(
+    room_id_hex: &str,
+    epoch: u64,
+    prev_transcript_hash_hex: &str,
+    host_member_id: &str,
+    removed_member_id: &str,
+) -> Vec<u8> {
+    let mut tb = TranscriptBuilder::new(COMMIT_NOTICE_SIG_CTX);
+    tb.push_u16(PROTOCOL_VERSION)
+        .push_str(SUITE_ID)
+        .push_str(room_id_hex)
+        .push_u64(epoch)
+        .push_str(prev_transcript_hash_hex)
+        .push_str(host_member_id)
+        .push_str(removed_member_id);
     tb.into_bytes()
 }
 
@@ -678,7 +869,7 @@ fn wrap_epoch_secret_for_member(
     room_id: &[u8; 16],
     epoch: u64,
     epoch_secret: &[u8; 32],
-) -> Result<MemberKeyWrap> {
+) -> Result<(SealedKeyWrap, MemberWrapBinding)> {
     let x_raw = b64_decode(&member.x25519_pub_b64)?;
     let kem_pub = b64_decode(&member.ml_kem_pub_b64)?;
     if x_raw.len() != X25519_KEY_BYTES || kem_pub.len() != ML_KEM_1024_PUB_BYTES {
@@ -703,26 +894,34 @@ fn wrap_epoch_secret_for_member(
     let aad = aad_tb.into_bytes();
 
     let wrapped = aead_encrypt(&wrap_key, &nonce, &aad, epoch_secret)?;
-    Ok(MemberKeyWrap {
-        recipient_member_id: member.member_id.clone(),
-        recipient_key_id: member.key_id,
+    let recipient_tag_b64 = derive_wrap_recipient_tag(room_id, epoch, &member.member_id, member.key_id);
+    let sealed_wrap = SealedKeyWrap {
+        recipient_tag_b64: recipient_tag_b64.clone(),
         ephemeral_x25519_pub_b64: b64_encode(&enc.ephemeral_x25519_pub),
         ml_kem_ct_b64: b64_encode(&enc.ml_kem_ciphertext),
         nonce_b64: b64_encode(&nonce),
         wrapped_epoch_secret_b64: b64_encode(&wrapped),
-    })
+    };
+    let binding = MemberWrapBinding {
+        recipient_member_id: member.member_id.clone(),
+        recipient_key_id: member.key_id,
+        recipient_tag_b64,
+        wrap_digest_hex: sealed_wrap_digest_hex(&sealed_wrap),
+    };
+    Ok((sealed_wrap, binding))
 }
 
 fn unwrap_epoch_secret(
-    wrap: &MemberKeyWrap,
+    wrap: &SealedKeyWrap,
     local_prekey: &EphemeralPrekey,
     room_id: &[u8; 16],
     epoch: u64,
     local_member_id: &str,
 ) -> Result<Zeroizing<[u8; 32]>> {
-    if wrap.recipient_member_id != local_member_id || wrap.recipient_key_id != local_prekey.key_id {
+    let expected_tag = derive_wrap_recipient_tag(room_id, epoch, local_member_id, local_prekey.key_id);
+    if wrap.recipient_tag_b64 != expected_tag {
         return Err(CocoonError::InvalidKey(
-            "key wrap does not match local member or prekey id".into(),
+            "key wrap recipient tag does not match local member or prekey".into(),
         ));
     }
     let eph_raw = b64_decode(&wrap.ephemeral_x25519_pub_b64)?;
@@ -763,6 +962,45 @@ fn unwrap_epoch_secret(
     Ok(out)
 }
 
+fn verify_wrap_bindings(
+    outer_wraps: &[SealedKeyWrap],
+    bindings: &[MemberWrapBinding],
+    roster: &[RoomMemberPublic],
+    committer_member_id: &str,
+    room_id: &[u8; 16],
+    epoch: u64,
+) -> Result<()> {
+    if outer_wraps.len() != bindings.len() {
+        return Err(CocoonError::KeyConfirmationFailed);
+    }
+    let mut expected_recipients: HashSet<&str> = roster
+        .iter()
+        .filter(|m| m.member_id != committer_member_id)
+        .map(|m| m.member_id.as_str())
+        .collect();
+    if bindings.len() != expected_recipients.len() {
+        return Err(CocoonError::KeyConfirmationFailed);
+    }
+    for (wrap, binding) in outer_wraps.iter().zip(bindings.iter()) {
+        if !expected_recipients.remove(binding.recipient_member_id.as_str()) {
+            return Err(CocoonError::KeyConfirmationFailed);
+        }
+        let expected_tag = derive_wrap_recipient_tag(
+            room_id,
+            epoch,
+            &binding.recipient_member_id,
+            binding.recipient_key_id,
+        );
+        if wrap.recipient_tag_b64 != expected_tag
+            || binding.recipient_tag_b64 != expected_tag
+            || binding.wrap_digest_hex != sealed_wrap_digest_hex(wrap)
+        {
+            return Err(CocoonError::KeyConfirmationFailed);
+        }
+    }
+    Ok(())
+}
+
 /// Active participant state inside a disposable encrypted group room.
 ///
 /// Forward-secrecy invariant: raw `epoch_secret` is NEVER retained after `install_epoch`.
@@ -785,6 +1023,7 @@ pub struct RoomSession {
     pending_prekey: Option<EphemeralPrekey>,
 
     members: BTreeMap<String, RoomMemberPublic>,
+    confirmed_peers: HashSet<String>,
     epoch_transcripts: BTreeMap<u64, [u8; 48]>,
     next_epoch_chaining_secret: Zeroizing<[u8; 32]>,
     metadata_key: Zeroizing<[u8; 32]>,
@@ -842,7 +1081,7 @@ impl RoomSession {
             action: CommitAction::Create,
             prev_transcript_hash_hex: hex::encode(prev_hash),
             roster: vec![host_member.clone()],
-            key_wraps: Vec::new(),
+            key_wrap_bindings: Vec::new(),
             created_at_ms: now_ms,
             welcome_auth_b64: None,
             sig_b64: String::new(),
@@ -876,6 +1115,9 @@ impl RoomSession {
         let mut epoch_transcripts = BTreeMap::new();
         epoch_transcripts.insert(1, transcript_hash);
 
+        let mut confirmed_peers = HashSet::new();
+        confirmed_peers.insert(local_identity.member_id().to_string());
+
         let session = Self {
             room_id,
             routing_token,
@@ -891,6 +1133,7 @@ impl RoomSession {
             local_prekey,
             pending_prekey: None,
             members,
+            confirmed_peers,
             epoch_transcripts,
             next_epoch_chaining_secret,
             metadata_key,
@@ -996,13 +1239,13 @@ impl RoomSession {
     }
 
     /// Host adds a verified joiner, advances the group epoch with fresh PQ+X25519 wrapped secret,
-    /// and returns a signed `RoomCommit`. New joiner gets ONLY the new epoch secret (zero history).
+    /// and returns an encrypted `SealedRoomCommit`. New joiner gets ONLY the new epoch secret (zero history).
     pub fn add_member(
         &mut self,
         joiner_pkg: &SignedKeyPackage,
         invite_id_hex: Option<&str>,
         now_ms: u64,
-    ) -> Result<RoomCommit> {
+    ) -> Result<SealedRoomCommit> {
         self.assert_active(now_ms)?;
         if !self.is_host() {
             return Err(CocoonError::Unauthorized(
@@ -1051,7 +1294,7 @@ impl RoomSession {
 
     /// Host cryptographically removes a member: advances epoch with fresh entropy and wraps the
     /// new epoch secret ONLY for remaining members. The removed member is cryptographically excluded.
-    pub fn remove_member(&mut self, target_member_id: &str, now_ms: u64) -> Result<RoomCommit> {
+    pub fn remove_member(&mut self, target_member_id: &str, now_ms: u64) -> Result<SealedRoomCommit> {
         self.assert_active(now_ms)?;
         if !self.is_host() {
             return Err(CocoonError::Unauthorized(
@@ -1093,7 +1336,7 @@ impl RoomSession {
     /// Host-serialized Post-Compromise Security (PCS) rekey across all active room members.
     /// Rotates and zeroizes the host's spent `local_prekey` and wraps fresh epoch entropy to
     /// every active member's latest authenticated prekey.
-    pub fn rekey_room(&mut self, now_ms: u64) -> Result<RoomCommit> {
+    pub fn rekey_room(&mut self, now_ms: u64) -> Result<SealedRoomCommit> {
         self.assert_active(now_ms)?;
         if !self.is_host() {
             return Err(CocoonError::Unauthorized(
@@ -1129,8 +1372,21 @@ impl RoomSession {
         self.encrypt_message(&payload, now_ms)
     }
 
-    /// Explicit room termination (host only): signs a termination commit and immediately wipes all keys.
-    pub fn terminate_room(&mut self, now_ms: u64) -> Result<RoomCommit> {
+    /// Creates a sealed-sender, individually ML-DSA-87 signed `EpochConfirm` message attesting
+    /// our current `(epoch, transcript_hash, room_safety_fingerprint)` to detect relay-induced forks.
+    pub fn create_epoch_confirm(&mut self, now_ms: u64) -> Result<RoomMessageEnvelope> {
+        self.assert_active(now_ms)?;
+        let payload = RoomAppPayload::EpochConfirm {
+            epoch: self.epoch,
+            transcript_hash_hex: hex::encode(self.transcript_hash),
+            roster_fingerprint: self.room_safety_fingerprint(),
+        };
+        self.encrypt_message(&payload, now_ms)
+    }
+
+    /// Explicit room termination (host only): seals a signed termination commit under the current
+    /// epoch's metadata key and immediately wipes all secrets.
+    pub fn terminate_room(&mut self, now_ms: u64) -> Result<SealedRoomCommit> {
         if self.terminated {
             return Err(CocoonError::ExpiredOrTerminated);
         }
@@ -1153,7 +1409,7 @@ impl RoomSession {
             action: CommitAction::Terminate,
             prev_transcript_hash_hex: hex::encode(self.transcript_hash),
             roster: Vec::new(),
-            key_wraps: Vec::new(),
+            key_wrap_bindings: Vec::new(),
             created_at_ms: now_ms,
             welcome_auth_b64: None,
             sig_b64: String::new(),
@@ -1161,10 +1417,70 @@ impl RoomSession {
         let transcript = canonical_commit_transcript(&commit);
         let sig = self.local_identity.sign(&transcript, COMMIT_SIG_CTX)?;
         commit.sig_b64 = b64_encode(&sig);
+
+        let seal_key = derive_terminate_seal_key(&self.metadata_key, &self.room_id, next_epoch);
+        let sealed = self.seal_commit_envelope(
+            &commit,
+            Vec::new(),
+            &seal_key,
+            &CommitNotice::Terminated { epoch: next_epoch },
+        )?;
+
         self.epoch = next_epoch;
         self.terminated = true;
         self.wipe_secrets();
-        Ok(commit)
+        Ok(sealed)
+    }
+
+    fn seal_commit_envelope(
+        &self,
+        commit: &RoomCommit,
+        key_wraps: Vec<SealedKeyWrap>,
+        seal_key: &[u8; 32],
+        notice: &CommitNotice,
+    ) -> Result<SealedRoomCommit> {
+        let commit_json = Zeroizing::new(
+            serde_json::to_vec(commit).map_err(|e| CocoonError::MalformedInput(e.to_string()))?,
+        );
+        let padded_commit = Zeroizing::new(pad_plaintext(&commit_json)?);
+        let commit_nonce = random_bytes::<XCHACHA_NONCE_BYTES>()?;
+        let wraps_digest = hash_sealed_wraps(&key_wraps);
+        let c_aad = commit_seal_aad(
+            &self.room_id,
+            &self.routing_token,
+            commit.epoch,
+            commit.expires_at_ms,
+            &wraps_digest,
+        );
+        let sealed_commit_ct = aead_encrypt(seal_key, &commit_nonce, &c_aad, &padded_commit)?;
+
+        let notice_key = derive_commit_notice_key(&self.metadata_key, &self.room_id, commit.epoch);
+        let notice_json = Zeroizing::new(
+            serde_json::to_vec(notice).map_err(|e| CocoonError::MalformedInput(e.to_string()))?,
+        );
+        let padded_notice = Zeroizing::new(pad_plaintext(&notice_json)?);
+        let notice_nonce = random_bytes::<XCHACHA_NONCE_BYTES>()?;
+        let n_aad = commit_notice_aad(
+            &self.room_id,
+            &self.routing_token,
+            commit.epoch,
+            commit.expires_at_ms,
+            &commit_nonce,
+            &sealed_commit_ct,
+        );
+        let sealed_notice = aead_encrypt(&notice_key, &notice_nonce, &n_aad, &padded_notice)?;
+
+        Ok(SealedRoomCommit {
+            v: PROTOCOL_VERSION,
+            room_routing_token: self.routing_token.clone(),
+            epoch: commit.epoch,
+            expires_at_ms: commit.expires_at_ms,
+            key_wraps,
+            commit_nonce_b64: b64_encode(&commit_nonce),
+            sealed_commit_ct_b64: b64_encode(&sealed_commit_ct),
+            notice_nonce_b64: b64_encode(&notice_nonce),
+            sealed_notice_b64: b64_encode(&sealed_notice),
+        })
     }
 
     fn commit_epoch_transition(
@@ -1173,7 +1489,7 @@ impl RoomSession {
         next_members: BTreeMap<String, RoomMemberPublic>,
         welcome_invite: Option<&InviteCapability>,
         now_ms: u64,
-    ) -> Result<RoomCommit> {
+    ) -> Result<SealedRoomCommit> {
         let next_epoch = self.epoch + 1;
         let fresh_entropy = Zeroizing::new(random_bytes::<32>()?);
         let roster: Vec<RoomMemberPublic> = next_members.values().cloned().collect();
@@ -1187,17 +1503,45 @@ impl RoomSession {
             hkdf_sha384::<32>(&ikm, Some(&self.transcript_hash), EPOCH_DERIVE_INFO);
 
         let mut key_wraps = Vec::with_capacity(roster.len());
+        let mut key_wrap_bindings = Vec::with_capacity(roster.len());
         for m in &roster {
             if m.member_id == self.local_identity.member_id() {
                 continue;
             }
-            key_wraps.push(wrap_epoch_secret_for_member(
+            let (wrap, binding) = wrap_epoch_secret_for_member(
                 m,
                 &self.room_id,
                 next_epoch,
                 &new_epoch_secret,
-            )?);
+            )?;
+            key_wraps.push(wrap);
+            key_wrap_bindings.push(binding);
         }
+
+        let prev_th_hex = hex::encode(self.transcript_hash);
+        let notice = match &action {
+            CommitAction::RemoveMember { member_id } => {
+                let n_transcript = removal_notice_transcript(
+                    &self.room_id_hex(),
+                    next_epoch,
+                    &prev_th_hex,
+                    &self.host_member_id,
+                    member_id,
+                );
+                let n_sig = self.local_identity.sign(&n_transcript, COMMIT_NOTICE_SIG_CTX)?;
+                CommitNotice::MemberRemoved {
+                    v: PROTOCOL_VERSION,
+                    suite: SUITE_ID.to_string(),
+                    room_id_hex: self.room_id_hex(),
+                    epoch: next_epoch,
+                    prev_transcript_hash_hex: prev_th_hex.clone(),
+                    host_member_id: self.host_member_id.clone(),
+                    removed_member_id: member_id.clone(),
+                    sig_b64: b64_encode(&n_sig),
+                }
+            }
+            _ => CommitNotice::EpochAdvanced { epoch: next_epoch },
+        };
 
         let mut commit = RoomCommit {
             v: PROTOCOL_VERSION,
@@ -1210,9 +1554,9 @@ impl RoomSession {
             expires_at_ms: self.expires_at_ms,
             require_approval: self.require_approval,
             action,
-            prev_transcript_hash_hex: hex::encode(self.transcript_hash),
+            prev_transcript_hash_hex: prev_th_hex,
             roster,
-            key_wraps,
+            key_wrap_bindings,
             created_at_ms: now_ms,
             welcome_auth_b64: None,
             sig_b64: String::new(),
@@ -1227,22 +1571,316 @@ impl RoomSession {
         let sig = self.local_identity.sign(&transcript, COMMIT_SIG_CTX)?;
         commit.sig_b64 = b64_encode(&sig);
 
+        let seal_key = derive_commit_seal_key(&new_epoch_secret, &self.room_id, next_epoch);
+        let sealed = self.seal_commit_envelope(&commit, key_wraps, &seal_key, &notice)?;
+
         // Commit state locally and immediately zeroize raw new_epoch_secret & old chains
         self.install_epoch(next_epoch, new_transcript_hash, new_epoch_secret, next_members);
-        Ok(commit)
+        Ok(sealed)
     }
 
-    /// Applies an incoming signed `RoomCommit` for an existing room member.
-    /// Enforces strict single-step epoch progression, host/membership authorization invariants,
-    /// pinned ML-DSA-87 identity keys, non-increasing TTL, and immediate epoch_secret zeroization.
-    pub fn apply_commit(&mut self, commit: &RoomCommit, now_ms: u64) -> Result<()> {
+    /// Decrypts and applies an incoming `SealedRoomCommit` for an existing room member.
+    ///
+    /// Security invariants:
+    /// - Zero circular key dependency: remaining members unwrap `new_epoch_secret` via their
+    ///   anonymous `SealedKeyWrap` to decrypt the inner signed `RoomCommit`; `Terminate` commits
+    ///   decrypt under the current epoch's `metadata_key`.
+    /// - Removed members receive NO key wrap and CANNOT decrypt the new epoch secret or new roster.
+    ///   They verify Host's ML-DSA-87 signature on `CommitNotice::MemberRemoved` before wiping state,
+    ///   preventing a malicious relay from DoSing honest members with bogus wraps.
+    /// - Enforces strict single-step epoch progression, pinned ML-DSA-87 keys, wrap-binding
+    ///   integrity, equivocation/fork detection, non-increasing TTL, and immediate `epoch_secret`
+    ///   zeroization.
+    pub fn apply_commit(&mut self, sealed: &SealedRoomCommit, now_ms: u64) -> Result<CommitAction> {
         if self.terminated {
             return Err(CocoonError::ExpiredOrTerminated);
         }
+        if sealed.v != PROTOCOL_VERSION {
+            return Err(CocoonError::DowngradeOrVersionMismatch(
+                "sealed commit protocol version mismatch".into(),
+            ));
+        }
+        if sealed.room_routing_token != self.routing_token {
+            return Err(CocoonError::IdentityMismatch(
+                "sealed commit routing token mismatch".into(),
+            ));
+        }
+        if sealed.key_wraps.len() > MAX_ROOM_MEMBERS
+            || sealed.sealed_commit_ct_b64.len() > 512 * 1024
+            || sealed.sealed_notice_b64.len() > 32 * 1024
+        {
+            return Err(CocoonError::MalformedInput(
+                "sealed commit exceeds safe bounds".into(),
+            ));
+        }
+
+        let commit_nonce_raw = b64_decode(&sealed.commit_nonce_b64)?;
+        if commit_nonce_raw.len() != XCHACHA_NONCE_BYTES {
+            return Err(CocoonError::MalformedInput("invalid sealed commit nonce".into()));
+        }
+        let mut commit_nonce = [0u8; XCHACHA_NONCE_BYTES];
+        commit_nonce.copy_from_slice(&commit_nonce_raw);
+        let sealed_commit_ct = b64_decode(&sealed.sealed_commit_ct_b64)?;
+        let wraps_digest = hash_sealed_wraps(&sealed.key_wraps);
+        let c_aad = commit_seal_aad(
+            &self.room_id,
+            &self.routing_token,
+            sealed.epoch,
+            sealed.expires_at_ms,
+            &wraps_digest,
+        );
+
+        // Path 1: Zero key_wraps occurs in TWO legitimate cases:
+        // (a) Explicit room termination (sealed under current epoch `terminate_seal_key`), OR
+        // (b) 2-party RemoveMember leaving only the Host (sealed under new_epoch_secret, with
+        //     Host-signed `MemberRemoved` notice in `sealed_notice_b64` under `notice_key`).
+        if sealed.key_wraps.is_empty() {
+            let seal_key = derive_terminate_seal_key(&self.metadata_key, &self.room_id, sealed.epoch);
+            if let Ok(padded) = aead_decrypt(&seal_key, &commit_nonce, &c_aad, &sealed_commit_ct) {
+                let padded = Zeroizing::new(padded);
+                let raw = Zeroizing::new(unpad_plaintext(&padded)?);
+                let commit: RoomCommit = serde_json::from_slice(&raw)
+                    .map_err(|_| CocoonError::MalformedInput("malformed decrypted terminate commit".into()))?;
+                if !matches!(commit.action, CommitAction::Terminate) {
+                    return Err(CocoonError::Unauthorized(
+                        "zero-wrap commit must be a Terminate action".into(),
+                    ));
+                }
+                self.verify_inner_commit_common(&commit, sealed)?;
+                self.epoch = commit.epoch;
+                self.terminated = true;
+                self.wipe_secrets();
+                return Ok(CommitAction::Terminate);
+            }
+            if sealed.epoch == self.epoch + 1 {
+                if let Ok(true) =
+                    self.verify_removal_notice_for_self(sealed, &commit_nonce, &sealed_commit_ct)
+                {
+                    self.terminated = true;
+                    self.wipe_secrets();
+                    return Err(CocoonError::Unauthorized("removed from room by host".into()));
+                }
+            }
+            return Err(CocoonError::AeadFailure);
+        }
+
+        // Path 2: Look up our anonymous SealedKeyWrap by per-epoch opaque recipient tag
+        let local_id = self.local_identity.member_id().to_string();
+        let cur_tag = derive_wrap_recipient_tag(
+            &self.room_id,
+            sealed.epoch,
+            &local_id,
+            self.local_prekey.key_id,
+        );
+        let pend_tag = self.pending_prekey.as_ref().map(|p| {
+            derive_wrap_recipient_tag(&self.room_id, sealed.epoch, &local_id, p.key_id)
+        });
+
+        let matched = if let Some(ref pt) = pend_tag {
+            if let Some(w) = sealed.key_wraps.iter().find(|w| &w.recipient_tag_b64 == pt) {
+                Some((w, true))
+            } else {
+                sealed
+                    .key_wraps
+                    .iter()
+                    .find(|w| w.recipient_tag_b64 == cur_tag)
+                    .map(|w| (w, false))
+            }
+        } else {
+            sealed
+                .key_wraps
+                .iter()
+                .find(|w| w.recipient_tag_b64 == cur_tag)
+                .map(|w| (w, false))
+        };
+
+        let Some((my_wrap, promoted_pending)) = matched else {
+            // No wrap for us: check if Host signed an authentic MemberRemoved notice for epoch + 1.
+            // Without a valid Host ML-DSA-87 signature on the notice, fail WITHOUT wiping state (anti-DoS).
+            if sealed.epoch == self.epoch + 1 {
+                if let Ok(true) =
+                    self.verify_removal_notice_for_self(sealed, &commit_nonce, &sealed_commit_ct)
+                {
+                    self.terminated = true;
+                    self.wipe_secrets();
+                    return Err(CocoonError::Unauthorized("removed from room by host".into()));
+                }
+            }
+            if sealed.epoch > self.epoch + 1 || sealed.epoch <= self.epoch {
+                return Err(CocoonError::StaleEpoch {
+                    got: sealed.epoch,
+                    current: self.epoch,
+                });
+            }
+            return Err(CocoonError::Unauthorized(
+                "commit does not include key wrap for local member".into(),
+            ));
+        };
+
+        let new_epoch_secret = if promoted_pending {
+            let pending = self.pending_prekey.as_ref().ok_or_else(|| {
+                CocoonError::InvalidKey("missing pending prekey".into())
+            })?;
+            unwrap_epoch_secret(my_wrap, pending, &self.room_id, sealed.epoch, &local_id)?
+        } else {
+            unwrap_epoch_secret(
+                my_wrap,
+                &self.local_prekey,
+                &self.room_id,
+                sealed.epoch,
+                &local_id,
+            )?
+        };
+
+        let seal_key = derive_commit_seal_key(&new_epoch_secret, &self.room_id, sealed.epoch);
+        let padded = Zeroizing::new(aead_decrypt(
+            &seal_key,
+            &commit_nonce,
+            &c_aad,
+            &sealed_commit_ct,
+        )?);
+        let raw = Zeroizing::new(unpad_plaintext(&padded)?);
+        let commit: RoomCommit = serde_json::from_slice(&raw)
+            .map_err(|_| CocoonError::MalformedInput("malformed decrypted commit".into()))?;
+
+        let (candidate_hash, committer_is_host) = self.verify_inner_commit_common(&commit, sealed)?;
+
+        if matches!(commit.action, CommitAction::Terminate) {
+            self.epoch = commit.epoch;
+            self.terminated = true;
+            self.wipe_secrets();
+            return Ok(CommitAction::Terminate);
+        }
+
+        if commit.expires_at_ms > self.expires_at_ms {
+            return Err(CocoonError::Unauthorized(
+                "commit cannot extend room expiration".into(),
+            ));
+        }
+        if commit.expires_at_ms <= now_ms {
+            self.terminated = true;
+            self.wipe_secrets();
+            return Err(CocoonError::ExpiredOrTerminated);
+        }
+
+        verify_wrap_bindings(
+            &sealed.key_wraps,
+            &commit.key_wrap_bindings,
+            &commit.roster,
+            &commit.committer_member_id,
+            &self.room_id,
+            commit.epoch,
+        )?;
+
+        // Verify roster integrity, identity pinning, and exact per-action membership diff
+        let mut next_members = BTreeMap::new();
+        for m in &commit.roster {
+            let dsa_pub = b64_decode(&m.dsa_pub_b64)?;
+            if dsa_pub.len() != ML_DSA_87_PUB_BYTES || derive_member_id(&dsa_pub) != m.member_id {
+                return Err(CocoonError::IdentityMismatch(
+                    "roster member_id mismatch".into(),
+                ));
+            }
+            if m.is_host != (m.member_id == self.host_member_id) {
+                return Err(CocoonError::Unauthorized(
+                    "invalid is_host flag in commit roster".into(),
+                ));
+            }
+            if let Some(prev) = self.members.get(&m.member_id) {
+                if prev.dsa_pub_b64 != m.dsa_pub_b64 {
+                    return Err(CocoonError::IdentityMismatch(format!(
+                        "pinned ML-DSA-87 key changed for member {}",
+                        m.member_id
+                    )));
+                }
+                if !committer_is_host
+                    && m.member_id != commit.committer_member_id
+                    && (prev.key_id != m.key_id
+                        || prev.x25519_pub_b64 != m.x25519_pub_b64
+                        || prev.ml_kem_pub_b64 != m.ml_kem_pub_b64)
+                {
+                    return Err(CocoonError::Unauthorized(format!(
+                        "commit illegally modified prekey for non-committer {}",
+                        m.member_id
+                    )));
+                }
+            }
+            if next_members.insert(m.member_id.clone(), m.clone()).is_some() {
+                return Err(CocoonError::MalformedInput("duplicate member in roster".into()));
+            }
+        }
+
+        match &commit.action {
+            CommitAction::Rekey => {
+                if next_members.len() != self.members.len()
+                    || !self.members.keys().all(|k| next_members.contains_key(k))
+                {
+                    return Err(CocoonError::Unauthorized(
+                        "Rekey commit cannot add or remove room members".into(),
+                    ));
+                }
+            }
+            CommitAction::AddMember { member_id } => {
+                if self.members.contains_key(member_id)
+                    || !next_members.contains_key(member_id)
+                    || next_members.len() != self.members.len() + 1
+                    || !self.members.keys().all(|k| next_members.contains_key(k))
+                {
+                    return Err(CocoonError::Unauthorized(
+                        "AddMember roster diff does not match action".into(),
+                    ));
+                }
+            }
+            CommitAction::RemoveMember { member_id } | CommitAction::Leave { member_id } => {
+                if !self.members.contains_key(member_id)
+                    || next_members.contains_key(member_id)
+                    || next_members.len() + 1 != self.members.len()
+                    || !next_members.keys().all(|k| self.members.contains_key(k))
+                {
+                    return Err(CocoonError::Unauthorized(
+                        "Remove/Leave roster diff does not match action".into(),
+                    ));
+                }
+            }
+            CommitAction::Create | CommitAction::Terminate => unreachable!(),
+        }
+
+        if !next_members.contains_key(self.local_identity.member_id()) {
+            self.terminated = true;
+            self.wipe_secrets();
+            return Err(CocoonError::Unauthorized(
+                "removed from room by host".into(),
+            ));
+        }
+
+        if promoted_pending {
+            if let Some(fresh) = self.pending_prekey.take() {
+                // Old local_prekey is dropped & zeroized immediately via ZeroizeOnDrop!
+                self.local_prekey = fresh;
+                self.needs_prekey_rotation = false;
+            }
+        } else {
+            self.needs_prekey_rotation = true;
+        }
+
+        let applied_action = commit.action.clone();
+        self.expires_at_ms = commit.expires_at_ms;
+        self.install_epoch(commit.epoch, candidate_hash, new_epoch_secret, next_members);
+        Ok(applied_action)
+    }
+
+    fn verify_inner_commit_common(
+        &self,
+        commit: &RoomCommit,
+        sealed: &SealedRoomCommit,
+    ) -> Result<([u8; 48], bool)> {
         if commit.v != PROTOCOL_VERSION || commit.suite != SUITE_ID {
             return Err(CocoonError::DowngradeOrVersionMismatch(
                 "commit version or suite mismatch".into(),
             ));
+        }
+        if commit.epoch != sealed.epoch || commit.expires_at_ms != sealed.expires_at_ms {
+            return Err(CocoonError::KeyConfirmationFailed);
         }
         if commit.room_id_hex != self.room_id_hex() {
             return Err(CocoonError::IdentityMismatch("commit room_id mismatch".into()));
@@ -1252,13 +1890,12 @@ impl RoomSession {
                 "commit cannot alter room host_member_id".into(),
             ));
         }
-        if commit.roster.len() > MAX_ROOM_MEMBERS || commit.key_wraps.len() > MAX_ROOM_MEMBERS {
+        if commit.roster.len() > MAX_ROOM_MEMBERS || commit.key_wrap_bindings.len() > MAX_ROOM_MEMBERS {
             return Err(CocoonError::MalformedInput(
                 "commit exceeds maximum member capacity".into(),
             ));
         }
 
-        // Verify committer authorization & ML-DSA-87 signature using current roster's pinned key
         let committer = self.members.get(&commit.committer_member_id).ok_or_else(|| {
             CocoonError::Unauthorized("commit signed by non-member".into())
         })?;
@@ -1327,154 +1964,77 @@ impl RoomSession {
             ));
         }
 
-        if matches!(commit.action, CommitAction::Terminate) {
-            self.epoch = commit.epoch;
-            self.terminated = true;
-            self.wipe_secrets();
-            return Ok(());
-        }
+        Ok((candidate_hash, committer.is_host))
+    }
 
-        if commit.expires_at_ms > self.expires_at_ms {
-            return Err(CocoonError::Unauthorized(
-                "commit cannot extend room expiration".into(),
-            ));
+    fn verify_removal_notice_for_self(
+        &self,
+        sealed: &SealedRoomCommit,
+        commit_nonce: &[u8; XCHACHA_NONCE_BYTES],
+        sealed_commit_ct: &[u8],
+    ) -> Result<bool> {
+        let notice_nonce_raw = b64_decode(&sealed.notice_nonce_b64)?;
+        if notice_nonce_raw.len() != XCHACHA_NONCE_BYTES {
+            return Ok(false);
         }
-        if commit.expires_at_ms <= now_ms {
-            self.terminated = true;
-            self.wipe_secrets();
-            return Err(CocoonError::ExpiredOrTerminated);
-        }
-
-        // Verify roster integrity, identity pinning, and exact per-action membership diff
-        let mut next_members = BTreeMap::new();
-        for m in &commit.roster {
-            let dsa_pub = b64_decode(&m.dsa_pub_b64)?;
-            if dsa_pub.len() != ML_DSA_87_PUB_BYTES || derive_member_id(&dsa_pub) != m.member_id {
-                return Err(CocoonError::IdentityMismatch(
-                    "roster member_id mismatch".into(),
-                ));
-            }
-            if m.is_host != (m.member_id == self.host_member_id) {
-                return Err(CocoonError::Unauthorized(
-                    "invalid is_host flag in commit roster".into(),
-                ));
-            }
-            if let Some(prev) = self.members.get(&m.member_id) {
-                if prev.dsa_pub_b64 != m.dsa_pub_b64 {
-                    return Err(CocoonError::IdentityMismatch(format!(
-                        "pinned ML-DSA-87 key changed for member {}",
-                        m.member_id
-                    )));
-                }
-                // For non-host Leave commits, other members' prekeys cannot be mutated
-                if !committer.is_host
-                    && m.member_id != commit.committer_member_id
-                    && (prev.key_id != m.key_id
-                        || prev.x25519_pub_b64 != m.x25519_pub_b64
-                        || prev.ml_kem_pub_b64 != m.ml_kem_pub_b64)
-                {
-                    return Err(CocoonError::Unauthorized(format!(
-                        "commit illegally modified prekey for non-committer {}",
-                        m.member_id
-                    )));
-                }
-            }
-            if next_members.insert(m.member_id.clone(), m.clone()).is_some() {
-                return Err(CocoonError::MalformedInput("duplicate member in roster".into()));
-            }
-        }
-
-        // Verify exact membership transition matches declared CommitAction
-        match &commit.action {
-            CommitAction::Rekey => {
-                if next_members.len() != self.members.len()
-                    || !self.members.keys().all(|k| next_members.contains_key(k))
-                {
-                    return Err(CocoonError::Unauthorized(
-                        "Rekey commit cannot add or remove room members".into(),
-                    ));
-                }
-            }
-            CommitAction::AddMember { member_id } => {
-                if self.members.contains_key(member_id)
-                    || !next_members.contains_key(member_id)
-                    || next_members.len() != self.members.len() + 1
-                    || !self.members.keys().all(|k| next_members.contains_key(k))
-                {
-                    return Err(CocoonError::Unauthorized(
-                        "AddMember roster diff does not match action".into(),
-                    ));
-                }
-            }
-            CommitAction::RemoveMember { member_id } | CommitAction::Leave { member_id } => {
-                if !self.members.contains_key(member_id)
-                    || next_members.contains_key(member_id)
-                    || next_members.len() + 1 != self.members.len()
-                    || !next_members.keys().all(|k| self.members.contains_key(k))
-                {
-                    return Err(CocoonError::Unauthorized(
-                        "Remove/Leave roster diff does not match action".into(),
-                    ));
-                }
-            }
-            CommitAction::Create | CommitAction::Terminate => unreachable!(),
-        }
-
-        if !next_members.contains_key(self.local_identity.member_id()) {
-            // We were cryptographically removed from the room -> wipe all state immediately
-            self.terminated = true;
-            self.wipe_secrets();
-            return Err(CocoonError::Unauthorized(
-                "removed from room by host".into(),
-            ));
-        }
-
-        // Unwrap our hybrid KEM encrypted epoch secret (preferring pending rotated prekey if matched,
-        // immediately promoting it and zeroizing the spent old prekey!)
-        let my_wrap = commit
-            .key_wraps
-            .iter()
-            .find(|w| w.recipient_member_id == self.local_identity.member_id())
-            .ok_or_else(|| {
-                CocoonError::Unauthorized("commit does not include key wrap for local member".into())
-            })?;
-
-        let (new_epoch_secret, promoted_pending) = match self.pending_prekey.as_ref() {
-            Some(pending) if my_wrap.recipient_key_id == pending.key_id => (
-                unwrap_epoch_secret(
-                    my_wrap,
-                    pending,
-                    &self.room_id,
-                    commit.epoch,
-                    self.local_identity.member_id(),
-                )?,
-                true,
-            ),
-            _ => (
-                unwrap_epoch_secret(
-                    my_wrap,
-                    &self.local_prekey,
-                    &self.room_id,
-                    commit.epoch,
-                    self.local_identity.member_id(),
-                )?,
-                false,
-            ),
+        let mut notice_nonce = [0u8; XCHACHA_NONCE_BYTES];
+        notice_nonce.copy_from_slice(&notice_nonce_raw);
+        let sealed_notice_ct = b64_decode(&sealed.sealed_notice_b64)?;
+        let notice_key = derive_commit_notice_key(&self.metadata_key, &self.room_id, sealed.epoch);
+        let n_aad = commit_notice_aad(
+            &self.room_id,
+            &self.routing_token,
+            sealed.epoch,
+            sealed.expires_at_ms,
+            commit_nonce,
+            sealed_commit_ct,
+        );
+        let padded = Zeroizing::new(aead_decrypt(
+            &notice_key,
+            &notice_nonce,
+            &n_aad,
+            &sealed_notice_ct,
+        )?);
+        let raw = Zeroizing::new(unpad_plaintext(&padded)?);
+        let notice: CommitNotice = serde_json::from_slice(&raw)
+            .map_err(|_| CocoonError::MalformedInput("malformed commit notice".into()))?;
+        let CommitNotice::MemberRemoved {
+            v,
+            suite,
+            room_id_hex,
+            epoch,
+            prev_transcript_hash_hex,
+            host_member_id,
+            removed_member_id,
+            sig_b64,
+        } = notice
+        else {
+            return Ok(false);
         };
-
-        if promoted_pending {
-            if let Some(fresh) = self.pending_prekey.take() {
-                // Old local_prekey is dropped & zeroized immediately via ZeroizeOnDrop!
-                self.local_prekey = fresh;
-                self.needs_prekey_rotation = false;
-            }
-        } else {
-            self.needs_prekey_rotation = true;
+        if v != PROTOCOL_VERSION
+            || suite != SUITE_ID
+            || room_id_hex != self.room_id_hex()
+            || epoch != sealed.epoch
+            || prev_transcript_hash_hex != hex::encode(self.transcript_hash)
+            || host_member_id != self.host_member_id
+            || removed_member_id != self.local_identity.member_id()
+        {
+            return Ok(false);
         }
-
-        self.expires_at_ms = commit.expires_at_ms;
-        self.install_epoch(commit.epoch, candidate_hash, new_epoch_secret, next_members);
-        Ok(())
+        let host = self.members.get(&self.host_member_id).ok_or_else(|| {
+            CocoonError::Unauthorized("missing pinned host key".into())
+        })?;
+        let host_dsa_pub = b64_decode(&host.dsa_pub_b64)?;
+        let sig = b64_decode(&sig_b64)?;
+        let transcript = removal_notice_transcript(
+            &room_id_hex,
+            epoch,
+            &prev_transcript_hash_hex,
+            &host_member_id,
+            &removed_member_id,
+        );
+        ml_dsa87_verify(&host_dsa_pub, &transcript, COMMIT_NOTICE_SIG_CTX, &sig)?;
+        Ok(true)
     }
 
     fn install_epoch(
@@ -1517,6 +2077,9 @@ impl RoomSession {
         self.metadata_key = metadata_key;
         self.next_epoch_chaining_secret = next_epoch_chaining_secret;
         self.members = next_members;
+        self.confirmed_peers.clear();
+        self.confirmed_peers
+            .insert(self.local_identity.member_id().to_string());
         self.sender_chains = chains;
     }
 
@@ -1730,6 +2293,29 @@ impl RoomSession {
                         }
                     }
                 }
+            }
+            RoomAppPayload::EpochConfirm {
+                epoch,
+                transcript_hash_hex,
+                roster_fingerprint,
+            } => {
+                if *epoch != self.epoch {
+                    return Err(CocoonError::StaleEpoch {
+                        got: *epoch,
+                        current: self.epoch,
+                    });
+                }
+                let expected_th = hex::encode(self.transcript_hash);
+                let expected_fp = self.room_safety_fingerprint();
+                if !ct_eq(transcript_hash_hex.as_bytes(), expected_th.as_bytes())
+                    || !ct_eq(roster_fingerprint.as_bytes(), expected_fp.as_bytes())
+                {
+                    return Err(CocoonError::ForkDetected(format!(
+                        "peer {} confirmed conflicting transcript or roster for epoch {}",
+                        header.sender_member_id, self.epoch
+                    )));
+                }
+                self.confirmed_peers.insert(header.sender_member_id.clone());
             }
             _ => {}
         }
@@ -1957,6 +2543,8 @@ impl RoomSession {
     }
 
     pub fn snapshot(&self) -> RoomSnapshot {
+        let mut confirmed_member_ids: Vec<String> = self.confirmed_peers.iter().cloned().collect();
+        confirmed_member_ids.sort();
         RoomSnapshot {
             room_id_hex: self.room_id_hex(),
             routing_token: self.routing_token.clone(),
@@ -1970,6 +2558,7 @@ impl RoomSession {
             terminated: self.terminated,
             transcript_hash_hex: hex::encode(self.transcript_hash),
             members: self.members.values().cloned().collect(),
+            confirmed_member_ids,
             active_invites: self.active_invites.len(),
             needs_prekey_rotation: self.needs_prekey_rotation,
         }
@@ -2014,13 +2603,101 @@ pub struct PendingRoomJoin {
 }
 
 impl PendingRoomJoin {
-    /// Completes joining the room upon receiving the host's signed `RoomCommit` containing our
-    /// hybrid-KEM-wrapped epoch secret.
-    pub fn complete_join(self, commit: &RoomCommit, now_ms: u64) -> Result<RoomSession> {
+    /// Returns true if `sealed` contains an anonymous recipient wrap addressed to this pending joiner.
+    /// Allows concurrent joiners to ignore unrelated commits without consuming their pending state.
+    pub fn matches_commit(&self, sealed: &SealedRoomCommit) -> bool {
+        if sealed.v != PROTOCOL_VERSION
+            || sealed.room_routing_token != self.invite.room_routing_token()
+        {
+            return false;
+        }
+        let my_tag = derive_wrap_recipient_tag(
+            &self.invite.room_id,
+            sealed.epoch,
+            self.identity.member_id(),
+            self.prekey.key_id,
+        );
+        sealed.key_wraps.iter().any(|w| w.recipient_tag_b64 == my_tag)
+    }
+
+    /// Completes joining the room upon receiving the host's encrypted `SealedRoomCommit` containing
+    /// our anonymous hybrid-KEM-wrapped epoch secret and authenticated inner Welcome commit.
+    pub fn complete_join(self, sealed: &SealedRoomCommit, now_ms: u64) -> Result<RoomSession> {
+        if sealed.v != PROTOCOL_VERSION {
+            return Err(CocoonError::DowngradeOrVersionMismatch(
+                "welcome commit version mismatch".into(),
+            ));
+        }
+        if sealed.room_routing_token != self.invite.room_routing_token() {
+            return Err(CocoonError::IdentityMismatch(
+                "welcome commit routing token mismatch".into(),
+            ));
+        }
+        if sealed.expires_at_ms <= now_ms {
+            return Err(CocoonError::ExpiredOrTerminated);
+        }
+        if sealed.key_wraps.len() > MAX_ROOM_MEMBERS
+            || sealed.sealed_commit_ct_b64.len() > 512 * 1024
+        {
+            return Err(CocoonError::MalformedInput(
+                "welcome commit exceeds safe bounds".into(),
+            ));
+        }
+
+        let my_tag = derive_wrap_recipient_tag(
+            &self.invite.room_id,
+            sealed.epoch,
+            self.identity.member_id(),
+            self.prekey.key_id,
+        );
+        let my_wrap = sealed
+            .key_wraps
+            .iter()
+            .find(|w| w.recipient_tag_b64 == my_tag)
+            .ok_or_else(|| {
+                CocoonError::Unauthorized("welcome commit missing key wrap for joiner".into())
+            })?;
+        let mut epoch_secret = unwrap_epoch_secret(
+            my_wrap,
+            &self.prekey,
+            &self.invite.room_id,
+            sealed.epoch,
+            self.identity.member_id(),
+        )?;
+
+        let commit_nonce_raw = b64_decode(&sealed.commit_nonce_b64)?;
+        if commit_nonce_raw.len() != XCHACHA_NONCE_BYTES {
+            return Err(CocoonError::MalformedInput("invalid welcome commit nonce".into()));
+        }
+        let mut commit_nonce = [0u8; XCHACHA_NONCE_BYTES];
+        commit_nonce.copy_from_slice(&commit_nonce_raw);
+        let sealed_commit_ct = b64_decode(&sealed.sealed_commit_ct_b64)?;
+        let wraps_digest = hash_sealed_wraps(&sealed.key_wraps);
+        let c_aad = commit_seal_aad(
+            &self.invite.room_id,
+            &sealed.room_routing_token,
+            sealed.epoch,
+            sealed.expires_at_ms,
+            &wraps_digest,
+        );
+        let seal_key = derive_commit_seal_key(&epoch_secret, &self.invite.room_id, sealed.epoch);
+        let padded = Zeroizing::new(aead_decrypt(
+            &seal_key,
+            &commit_nonce,
+            &c_aad,
+            &sealed_commit_ct,
+        )?);
+        let raw = Zeroizing::new(unpad_plaintext(&padded)?);
+        let commit: RoomCommit = serde_json::from_slice(&raw)
+            .map_err(|_| CocoonError::MalformedInput("malformed decrypted welcome commit".into()))?;
+
         if commit.v != PROTOCOL_VERSION || commit.suite != SUITE_ID {
             return Err(CocoonError::DowngradeOrVersionMismatch(
                 "welcome commit version/suite mismatch".into(),
             ));
+        }
+        if commit.epoch != sealed.epoch || commit.expires_at_ms != sealed.expires_at_ms {
+            return Err(CocoonError::KeyConfirmationFailed);
         }
         if commit.room_id_hex != self.invite.room_id_hex() {
             return Err(CocoonError::IdentityMismatch(
@@ -2051,7 +2728,7 @@ impl PendingRoomJoin {
             ));
         }
         let sig = b64_decode(&commit.sig_b64)?;
-        let transcript = canonical_commit_transcript(commit);
+        let transcript = canonical_commit_transcript(&commit);
         let transcript_hash = sha384(&transcript);
         ml_dsa87_verify(&host_dsa_pub, &transcript, COMMIT_SIG_CTX, &sig)?;
 
@@ -2065,7 +2742,7 @@ impl PendingRoomJoin {
             return Err(CocoonError::KeyConfirmationFailed);
         }
 
-        // Verify Welcome commit action and our own roster keys were not substituted
+        // Verify Welcome commit action, wrap bindings, and joiner keys untouched
         if commit.action
             != (CommitAction::AddMember {
                 member_id: self.identity.member_id().to_string(),
@@ -2075,20 +2752,13 @@ impl PendingRoomJoin {
                 "welcome commit action does not add local joiner".into(),
             ));
         }
-
-        let my_wrap = commit
-            .key_wraps
-            .iter()
-            .find(|w| w.recipient_member_id == self.identity.member_id())
-            .ok_or_else(|| {
-                CocoonError::Unauthorized("welcome commit missing key wrap for joiner".into())
-            })?;
-        let mut epoch_secret = unwrap_epoch_secret(
-            my_wrap,
-            &self.prekey,
+        verify_wrap_bindings(
+            &sealed.key_wraps,
+            &commit.key_wrap_bindings,
+            &commit.roster,
+            &commit.committer_member_id,
             &self.invite.room_id,
             commit.epoch,
-            self.identity.member_id(),
         )?;
 
         let mut members = BTreeMap::new();
@@ -2128,6 +2798,8 @@ impl PendingRoomJoin {
 
         let mut epoch_transcripts = BTreeMap::new();
         epoch_transcripts.insert(commit.epoch, transcript_hash);
+        let mut confirmed_peers = HashSet::new();
+        confirmed_peers.insert(self.identity.member_id().to_string());
 
         Ok(RoomSession {
             room_id: self.invite.room_id,
@@ -2144,6 +2816,7 @@ impl PendingRoomJoin {
             local_prekey: self.prekey,
             pending_prekey: None,
             members,
+            confirmed_peers,
             epoch_transcripts,
             next_epoch_chaining_secret,
             metadata_key,

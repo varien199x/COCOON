@@ -18,7 +18,8 @@ export class WasmRoom {
      */
     admit_member_json(key_package_json: string, invite_id_hex: string | null | undefined, now_ms: number): string;
     /**
-     * Applies an incoming signed `RoomCommit` JSON and returns the updated `RoomSnapshot` JSON.
+     * Decrypts and applies an incoming `SealedRoomCommit` JSON and returns the updated `RoomSnapshot` JSON.
+     * Automatically wipes active file transfer keys on any membership removal, leave, or termination.
      */
     apply_commit_json(commit_json: string, now_ms: number): string;
     cancel_file_transfer(transfer_id: string): void;
@@ -27,6 +28,11 @@ export class WasmRoom {
      * Creates a new disposable encrypted room with an auto-generated room-scoped ML-DSA-87 identity.
      */
     constructor(room_name: string, display_name: string | null | undefined, ttl_ms: number, require_approval: boolean, now_ms: number);
+    /**
+     * Creates a sealed-sender, ML-DSA-87 signed `EpochConfirm` envelope attesting our current
+     * epoch transcript hash and room safety fingerprint.
+     */
+    create_epoch_confirm_json(now_ms: number): string;
     /**
      * Decrypts a `RoomMessageEnvelope` JSON into a `RoomAppPayload` JSON (after ML-DSA-87 verification).
      */
@@ -70,11 +76,11 @@ export class WasmRoom {
     snapshot_json(): string;
     start_file_offer_json(file_name: string, mime: string, total_bytes: number, chunk_size: number, now_ms: number): string;
     /**
-     * Returns creation metadata (initial invite capability token, auth token, initial commit, snapshot).
+     * Returns creation metadata (initial invite capability token, auth token, snapshot).
      */
     take_creation_bundle_json(): string;
     /**
-     * Host explicitly terminates the room, wipes all secrets, and returns signed termination commit JSON.
+     * Host explicitly terminates the room, wipes all secrets, and returns sealed termination commit JSON.
      */
     terminate_room_json(now_ms: number): string;
     /**
@@ -123,6 +129,7 @@ export interface InitOutput {
     readonly wasmroom_cancel_file_transfer: (a: number, b: number, c: number) => void;
     readonly wasmroom_check_expiration: (a: number, b: number) => number;
     readonly wasmroom_create: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
+    readonly wasmroom_create_epoch_confirm_json: (a: number, b: number, c: number) => void;
     readonly wasmroom_decrypt_envelope_json: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly wasmroom_decrypt_envelope_verified_json: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly wasmroom_decrypt_file_chunk_bytes: (a: number, b: number, c: number, d: number) => void;

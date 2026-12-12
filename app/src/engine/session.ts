@@ -113,6 +113,7 @@ export interface SessionState {
   transfers: FileTransferItem[];
   pendingApprovals: PendingApproval[];
   lockReason: string | null;
+  epochSyncWarning: string | null;
 
   attestation: AttestationVerification | null;
   attestationQuote: RelayAttestationQuote | null;
@@ -172,6 +173,7 @@ export class RoomSessionController {
   private inboundTransfers = new Map<string, InboundTransferRuntime>();
   private expiryTimer: number | null = null;
   private prekeyRotateTimer: number | null = null;
+  private hostRekeyTimer: number | null = null;
   private sessionGen = 0;
   private listeners = new Set<() => void>();
   private state: SessionState;
@@ -202,6 +204,7 @@ export class RoomSessionController {
       transfers: [],
       pendingApprovals: [],
       lockReason: null,
+      epochSyncWarning: null,
       attestation: null,
       attestationQuote: null,
       pinnedRelay: null,
@@ -310,6 +313,7 @@ export class RoomSessionController {
         reachability,
         lastError: null,
         lockReason: null,
+        epochSyncWarning: null,
         room: created.snapshot,
         roomSafetyFingerprint: created.room_safety_fingerprint,
         localFingerprint: room.local_fingerprint(),
@@ -382,6 +386,7 @@ export class RoomSessionController {
         reachability: classifyReachability(targetUrl),
         lastError: null,
         lockReason: null,
+        epochSyncWarning: null,
         room: null,
         transfers: [],
         messages: [
@@ -499,9 +504,11 @@ export class RoomSessionController {
       });
       this.patch({
         room: snap,
+        epochSyncWarning: null,
         roomSafetyFingerprint: this.room.room_safety_fingerprint(),
         pendingApprovals: this.state.pendingApprovals.filter((p) => p.memberId !== item.memberId),
       });
+      this.sendEpochConfirm();
       this.pushSystem(`Participant joined: ${item.displayName}`);
     } catch (err) {
       this.pushSystem(err instanceof Error ? err.message : 'Could not admit participant.', 'err');
@@ -529,6 +536,7 @@ export class RoomSessionController {
       });
       this.patch({
         room: snap,
+        epochSyncWarning: null,
         roomSafetyFingerprint: this.room.room_safety_fingerprint(),
         transfers: this.state.transfers.map((t) =>
           t.status === 'waiting' || t.status === 'offered' || t.status === 'transferring'
@@ -536,6 +544,7 @@ export class RoomSessionController {
             : t,
         ),
       });
+      this.sendEpochConfirm();
       this.pushSystem(`${member.display_name} was removed. Room keys rotated.`, 'warn');
     } catch (err) {
       this.pushSystem(err instanceof Error ? err.message : 'Could not remove participant.', 'err');
@@ -554,7 +563,8 @@ export class RoomSessionController {
           commit: JSON.parse(commitJson),
           terminate: false,
         });
-        this.patch({ room: snap });
+        this.patch({ room: snap, epochSyncWarning: null });
+        this.sendEpochConfirm();
         this.pushSystem(`Room keys rotated (Epoch ${snap.epoch}).`);
       } else {
         const envJson = this.room.rotate_local_prekey_json(Date.now());
@@ -1105,6 +1115,10 @@ export class RoomSessionController {
       window.clearTimeout(this.prekeyRotateTimer);
       this.prekeyRotateTimer = null;
     }
+    if (this.hostRekeyTimer !== null) {
+      window.clearTimeout(this.hostRekeyTimer);
+      this.hostRekeyTimer = null;
+    }
     this.abortAllTransfersRuntime();
     this.revokeAllObjectUrls();
     this.transport.disconnect();
@@ -1239,6 +1253,7 @@ export class RoomSessionController {
       });
       this.patch({
         room: snap,
+        epochSyncWarning: null,
         roomSafetyFingerprint: this.room.room_safety_fingerprint(),
         sneakernetExport: JSON.stringify(
           { format: 'cocoon-v4-drop', kind: 'commit', commit: commitObj },
@@ -1246,6 +1261,7 @@ export class RoomSessionController {
           2,
         ),
       });
+      this.sendEpochConfirm();
       this.pushSystem(`Participant joined: ${pkg.display_name}`);
     } catch {
       this.pushSystem('Rejected an invalid join request.', 'warn');
@@ -1264,32 +1280,19 @@ export class RoomSessionController {
         const snap = JSON.parse(joined.snapshot_json()) as RoomSnapshot;
         this.patch({
           phase: 'active',
+          epochSyncWarning: null,
           room: snap,
           roomSafetyFingerprint: joined.room_safety_fingerprint(),
           localFingerprint: joined.local_fingerprint(),
         });
         this.startExpiryWatcher();
+        this.sendEpochConfirm();
         this.pushSystem('Encrypted. Joined room — earlier messages are not shared.');
-        // Send authenticated non-conflicting PrekeyUpdate so Host rotates our spent join prekey
-        // cleanly without concurrent epoch contention.
         if (snap.needs_prekey_rotation) {
-          const gen = this.sessionGen;
-          this.prekeyRotateTimer = window.setTimeout(() => {
-            if (this.sessionGen !== gen || !this.room || !this.state.room || this.state.phase !== 'active') return;
-            try {
-              const updJson = this.room.rotate_local_prekey_json(Date.now());
-              this.transport.send({
-                t: 'room_msg',
-                routing_token: this.state.room.routing_token,
-                envelope: JSON.parse(updJson),
-              });
-            } catch {
-              // ignore transient failure
-            }
-          }, 250);
+          this.schedulePrekeyRotation(250);
         }
       } catch {
-        // Commit may target another pending joiner
+        // Commit may target another pending joiner (PendingRoomJoin stays intact!)
       }
       return;
     }
@@ -1301,35 +1304,136 @@ export class RoomSessionController {
       if (snap.terminated) {
         this.abortAllTransfersRuntime();
         this.transport.disconnect();
-        this.patch({ phase: 'expired', room: snap });
+        this.patch({ phase: 'expired', room: snap, epochSyncWarning: null });
         this.pushSystem('Room expired. Host ended the room and keys were wiped.', 'warn');
       } else {
-        this.patch({ room: snap, roomSafetyFingerprint: this.room.room_safety_fingerprint() });
+        const memberDropped = snap.members.length < prevCount;
+        if (memberDropped) {
+          this.abortAllTransfersRuntime();
+        }
+        this.patch({
+          room: snap,
+          epochSyncWarning: null,
+          roomSafetyFingerprint: this.room.room_safety_fingerprint(),
+          ...(memberDropped
+            ? {
+                transfers: this.state.transfers.map((t) =>
+                  t.status === 'waiting' || t.status === 'offered' || t.status === 'transferring'
+                    ? {
+                        ...t,
+                        status: 'cancelled',
+                        statusText: 'Cancelled (membership changed)',
+                        downloadReady: false,
+                      }
+                    : t,
+                ),
+              }
+            : {}),
+        });
+        this.sendEpochConfirm();
+        if (snap.needs_prekey_rotation && !snap.is_host) {
+          this.schedulePrekeyRotation(400);
+        }
         if (snap.members.length > prevCount) {
           this.pushSystem('Participant joined.');
-        } else if (snap.members.length < prevCount) {
-          this.abortAllTransfersRuntime();
+        } else if (memberDropped) {
           this.pushSystem('A participant left or was removed. Room keys rotated.', 'warn');
         }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
-      if (msg.toLowerCase().includes('removed')) {
+      const lower = msg.toLowerCase();
+      if (lower.includes('removed')) {
         this.abortAllTransfersRuntime();
         const snap = JSON.parse(this.room.snapshot_json()) as RoomSnapshot;
         this.transport.disconnect();
         this.patch({ phase: 'expired', room: snap });
         this.pushSystem('You were removed from this room. Local keys wiped.', 'err');
       } else if (
-        msg.toLowerCase().includes('pinned') ||
-        msg.toLowerCase().includes('downgrade') ||
-        msg.toLowerCase().includes('fork') ||
-        msg.toLowerCase().includes('conflicting')
+        lower.includes('pinned') ||
+        lower.includes('downgrade') ||
+        lower.includes('fork') ||
+        lower.includes('conflicting')
       ) {
         // Fail-closed local session lock on verified key substitution, downgrade, or equivocation fork
         this.lockSession(`Session locked: ${msg}`);
+      } else if (lower.includes('stale epoch')) {
+        const m = /got\s+(\d+),\s+current\s+(\d+)/i.exec(msg);
+        if (m && Number(m[1]) > Number(m[2])) {
+          const warn =
+            'Room state may be out of sync (missed a key or membership update). Rejoin with a fresh invite to restore consistency.';
+          this.patch({ epochSyncWarning: warn });
+          this.pushSystem(warn, 'warn');
+        }
       }
     }
+  }
+
+  private sendEpochConfirm(): void {
+    if (!this.room || !this.state.room || this.state.phase !== 'active') return;
+    if (this.state.room.members.length < 2) return;
+    try {
+      const envJson = this.room.create_epoch_confirm_json(Date.now());
+      this.transport.send({
+        t: 'room_msg',
+        routing_token: this.state.room.routing_token,
+        envelope: JSON.parse(envJson),
+      });
+    } catch {
+      // ignore transient error
+    }
+  }
+
+  private schedulePrekeyRotation(delayMs: number): void {
+    if (this.prekeyRotateTimer !== null) {
+      window.clearTimeout(this.prekeyRotateTimer);
+    }
+    const gen = this.sessionGen;
+    this.prekeyRotateTimer = window.setTimeout(() => {
+      this.prekeyRotateTimer = null;
+      if (this.sessionGen !== gen || !this.room || !this.state.room || this.state.phase !== 'active') return;
+      try {
+        const updJson = this.room.rotate_local_prekey_json(Date.now());
+        this.transport.send({
+          t: 'room_msg',
+          routing_token: this.state.room.routing_token,
+          envelope: JSON.parse(updJson),
+        });
+      } catch {
+        // ignore transient failure
+      }
+    }, delayMs);
+  }
+
+  private scheduleHostRekey(): void {
+    if (this.hostRekeyTimer !== null) return; // Coalesce simultaneous PrekeyUpdates into one commit
+    const gen = this.sessionGen;
+    this.hostRekeyTimer = window.setTimeout(() => {
+      this.hostRekeyTimer = null;
+      if (
+        this.sessionGen !== gen ||
+        !this.room ||
+        !this.state.room ||
+        !this.state.room.is_host ||
+        this.state.phase !== 'active'
+      ) {
+        return;
+      }
+      try {
+        const commitJson = this.room.rekey_room_json(Date.now());
+        const snap = JSON.parse(this.room.snapshot_json()) as RoomSnapshot;
+        this.transport.send({
+          t: 'room_commit',
+          routing_token: snap.routing_token,
+          commit: JSON.parse(commitJson),
+          terminate: false,
+        });
+        this.patch({ room: snap, epochSyncWarning: null });
+        this.sendEpochConfirm();
+      } catch {
+        // ignore if room expired concurrently
+      }
+    }, 300);
   }
 
   private markActiveInboundDisconnected(): void {
@@ -1471,22 +1575,16 @@ export class RoomSessionController {
       }
 
       if (payload.kind === 'prekey_update') {
-        // Host sequences a single clean PCS rekey commit adopting the member's verified fresh prekey
+        // Coalesce simultaneous PrekeyUpdates from multiple members into one clean Host PCS commit
         if (this.state.room.is_host && this.state.phase === 'active') {
-          try {
-            const commitJson = this.room.rekey_room_json(Date.now());
-            const snap = JSON.parse(this.room.snapshot_json()) as RoomSnapshot;
-            this.transport.send({
-              t: 'room_commit',
-              routing_token: snap.routing_token,
-              commit: JSON.parse(commitJson),
-              terminate: false,
-            });
-            this.patch({ room: snap });
-          } catch {
-            // ignore if room expired concurrently
-          }
+          this.scheduleHostRekey();
         }
+        return;
+      }
+
+      if (payload.kind === 'epoch_confirm') {
+        const snap = JSON.parse(this.room.snapshot_json()) as RoomSnapshot;
+        this.patch({ room: snap });
         return;
       }
 
@@ -1664,7 +1762,23 @@ export class RoomSessionController {
           // ignore ack send failure
         }
       }
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      const lower = msg.toLowerCase();
+      if (lower.includes('fork') || lower.includes('conflicting')) {
+        this.lockSession(`Session locked: ${msg}`);
+        return;
+      }
+      if (lower.includes('stale epoch')) {
+        const m = /got\s+(\d+),\s+current\s+(\d+)/i.exec(msg);
+        if (m && Number(m[1]) > Number(m[2])) {
+          const warn =
+            'Received an encrypted message from a newer room epoch (missed a membership or key update). Rejoin with a fresh invite.';
+          this.patch({ epochSyncWarning: warn });
+          this.pushSystem(warn, 'warn');
+          return;
+        }
+      }
       this.pushSystem('Rejected an unauthenticated, tampered, or expired message.', 'warn');
     }
   }

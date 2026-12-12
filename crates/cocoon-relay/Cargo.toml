@@ -3,12 +3,12 @@ name = "cocoon-relay"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Zero-knowledge opaque room & sealed-sender WebSocket relay + hardened static server for COCOON v4"
+description = "Content-blind opaque room WebSocket relay + hardened static server for COCOON v4"
 
 [dependencies]
 axum = { version = "0.8.9", features = ["ws"] }
 base64 = { workspace = true }
-cocoon-core = { path = "../cocoon-core" }
+cocoon-core = { path = "../cocoon-core", default-features = false }
 futures-util = "0.3.31"
 getrandom = { workspace = true }
 hex = { workspace = true }

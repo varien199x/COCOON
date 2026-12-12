@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use cocoon_core::attestation::{verify_relay_attestation, AttestationTrustLevel};
-use cocoon_core::room::{RoomAppPayload, RoomCommit, RoomMessageEnvelope, RoomSession, SealedInviteBlob};
+use cocoon_core::room::{RoomAppPayload, RoomMessageEnvelope, RoomSession, SealedInviteBlob, SealedRoomCommit};
 use futures_util::{SinkExt, StreamExt};
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
@@ -152,11 +152,19 @@ async fn e2e_disposable_room_single_use_invite_removal_and_active_expiration() {
         .add_member(&pkg, Some(&single_inv.invite_id_hex()), now_ms())
         .unwrap();
 
+    let commit_e2_val = serde_json::to_value(&commit_e2).unwrap();
+    let commit_e2_wire = commit_e2_val.to_string();
+    assert!(!commit_e2_wire.contains("Zero-Knowledge Room"));
+    assert!(!commit_e2_wire.contains("Alice-Secret-Name"));
+    assert!(!commit_e2_wire.contains("Host"));
+    assert!(!commit_e2_wire.contains(&host_room.room_id_hex()));
+    assert!(!commit_e2_wire.contains(host_room.local_member_id()));
+
     send_client_frame(
         &mut host_tx,
         &ClientFrame::RoomCommit {
             routing_token: host_room.routing_token().to_string(),
-            commit: serde_json::to_value(&commit_e2).unwrap(),
+            commit: commit_e2_val,
             target_conn_id: Some(alice_conn_id),
             terminate: false,
         },
@@ -164,7 +172,7 @@ async fn e2e_disposable_room_single_use_invite_removal_and_active_expiration() {
     .await;
 
     let alice_commit_evt = next_server_frame(&mut alice_rx).await;
-    let recv_commit: RoomCommit = match alice_commit_evt {
+    let recv_commit: SealedRoomCommit = match alice_commit_evt {
         ServerFrame::RoomCommit { commit, .. } => serde_json::from_value(commit).unwrap(),
         other => panic!("expected RoomCommit, got {other:?}"),
     };
@@ -334,8 +342,11 @@ async fn adversarial_relay_enforces_ip_limits_malformed_frames_active_ttl_and_cs
 }
 
 #[test]
-fn signed_portable_release_verification_detects_tampering_and_unexpected_executables() {
-    use crate::verify::{sign_portable_directory, verify_signed_portable_release};
+fn signed_portable_release_verification_detects_tampering_rollback_and_unexpected_executables() {
+    use crate::verify::{
+        sign_portable_directory, verify_signed_portable_release,
+        verify_signed_portable_release_with_policy, ReleaseVerifyPolicy,
+    };
     use cocoon_core::signing::generate_release_signing_key;
 
     let tmp = std::env::temp_dir().join(format!("cocoon-release-test-{}", now_ms()));
@@ -348,24 +359,52 @@ fn signed_portable_release_verification_detects_tampering_and_unexpected_executa
     let (seed_b64, pub_b64, key_id) = generate_release_signing_key().unwrap();
     let (_other_seed, other_pub_b64, _) = generate_release_signing_key().unwrap();
 
-    // 1. Offline sign & verify with independent public key -> PASS
-    sign_portable_directory(&tmp, &seed_b64, "4.0.0", "test-target", now_ms()).unwrap();
-    let rep = verify_signed_portable_release(&tmp, &pub_b64).unwrap();
+    // 1. Offline sign & verify with independent public key + explicit version/target/floor policy -> PASS
+    let built_ms = now_ms();
+    sign_portable_directory(&tmp, &seed_b64, "4.0.0", "x86_64-windows", built_ms).unwrap();
+    let policy = ReleaseVerifyPolicy {
+        expected_version: Some("4.0.0"),
+        expected_target: Some("x86_64-windows"),
+        min_built_at_ms: built_ms,
+    };
+    let rep = verify_signed_portable_release_with_policy(&tmp, &pub_b64, &policy).unwrap();
     assert!(rep.signed_authentic);
     assert_eq!(rep.verified_files, 3);
     assert_eq!(rep.signing_key_id.as_deref(), Some(key_id.as_str()));
 
-    // 2. Wrong independent public key -> FAIL CLOSED
+    // 2. Anti-rollback floor rejection (older validly signed release MUST fail!)
+    let rollback_policy = ReleaseVerifyPolicy {
+        expected_version: Some("4.0.0"),
+        expected_target: Some("x86_64-windows"),
+        min_built_at_ms: built_ms + 1,
+    };
+    assert!(verify_signed_portable_release_with_policy(&tmp, &pub_b64, &rollback_policy).is_err());
+
+    // 3. Target mismatch & version mismatch MUST fail!
+    let wrong_target = ReleaseVerifyPolicy {
+        expected_version: Some("4.0.0"),
+        expected_target: Some("aarch64-macos"),
+        min_built_at_ms: 0,
+    };
+    assert!(verify_signed_portable_release_with_policy(&tmp, &pub_b64, &wrong_target).is_err());
+    let wrong_ver = ReleaseVerifyPolicy {
+        expected_version: Some("4.1.0"),
+        expected_target: Some("x86_64-windows"),
+        min_built_at_ms: 0,
+    };
+    assert!(verify_signed_portable_release_with_policy(&tmp, &pub_b64, &wrong_ver).is_err());
+
+    // 4. Wrong independent public key -> FAIL CLOSED
     assert!(verify_signed_portable_release(&tmp, &other_pub_b64).is_err());
 
-    // 3. Inject unexpected unsigned executable script into bundle -> FAIL CLOSED
+    // 5. Inject unexpected unsigned executable script into bundle -> FAIL CLOSED
     let rogue_js = client_dir.join("injected.js");
     std::fs::write(&rogue_js, b"evil()").unwrap();
     let err = verify_signed_portable_release(&tmp, &pub_b64).unwrap_err();
     assert!(err.contains("unexpected unsigned executable"), "got: {err}");
     std::fs::remove_file(&rogue_js).unwrap();
 
-    // 4. Modify packaged file content -> FAIL CLOSED
+    // 6. Modify packaged file content -> FAIL CLOSED
     std::fs::write(client_dir.join("index.html"), b"<html>tampered</html>").unwrap();
     assert!(verify_signed_portable_release(&tmp, &pub_b64).is_err());
 

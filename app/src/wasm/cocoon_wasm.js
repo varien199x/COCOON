@@ -203,7 +203,8 @@ export class WasmRoom {
         }
     }
     /**
-     * Applies an incoming signed `RoomCommit` JSON and returns the updated `RoomSnapshot` JSON.
+     * Decrypts and applies an incoming `SealedRoomCommit` JSON and returns the updated `RoomSnapshot` JSON.
+     * Automatically wipes active file transfer keys on any membership removal, leave, or termination.
      * @param {string} commit_json
      * @param {number} now_ms
      * @returns {string}
@@ -288,6 +289,36 @@ export class WasmRoom {
             return this;
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * Creates a sealed-sender, ML-DSA-87 signed `EpochConfirm` envelope attesting our current
+     * epoch transcript hash and room safety fingerprint.
+     * @param {number} now_ms
+     * @returns {string}
+     */
+    create_epoch_confirm_json(now_ms) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            wasm.wasmroom_create_epoch_confirm_json(retptr, this.__wbg_ptr, now_ms);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+            var ptr1 = r0;
+            var len1 = r1;
+            if (r3) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(r2);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export5(deferred2_0, deferred2_1, 1);
         }
     }
     /**
@@ -849,7 +880,7 @@ export class WasmRoom {
         }
     }
     /**
-     * Returns creation metadata (initial invite capability token, auth token, initial commit, snapshot).
+     * Returns creation metadata (initial invite capability token, auth token, snapshot).
      * @returns {string}
      */
     take_creation_bundle_json() {
@@ -877,7 +908,7 @@ export class WasmRoom {
         }
     }
     /**
-     * Host explicitly terminates the room, wipes all secrets, and returns signed termination commit JSON.
+     * Host explicitly terminates the room, wipes all secrets, and returns sealed termination commit JSON.
      * @param {number} now_ms
      * @returns {string}
      */

@@ -57,20 +57,50 @@ describe('COCOON v4 Rust/WASM Production Engine & Adversarial Regressions', () =
     };
     expect(JSON.stringify(joinBundle.sealed_join_blob)).not.toContain('Alice');
 
-    // Host unwraps & admits Alice; explicitly roundtrip commit through JS JSON.parse -> JSON.stringify!
+    // Host unwraps & admits Alice; verify SealedRoomCommit conceals ALL sensitive metadata on wire!
     const pkgJson = host.unwrap_join_request_json(JSON.stringify(joinBundle.sealed_join_blob), now + 20);
-    const commitObj = JSON.parse(host.admit_member_json(pkgJson, created.invite_id_hex, now + 30)) as {
-      roster: Array<{ key_id: number }>;
+    const commitRaw = host.admit_member_json(pkgJson, created.invite_id_hex, now + 30);
+    expect(commitRaw).not.toContain('WASM Test Room');
+    expect(commitRaw).not.toContain('Host');
+    expect(commitRaw).not.toContain('Alice');
+    expect(commitRaw).not.toContain(created.snapshot.local_member_id);
+    expect(commitRaw).not.toContain(joinBundle.member_id);
+    expect(commitRaw).not.toContain('roster');
+    const commitObj = JSON.parse(commitRaw) as {
+      v: number;
+      epoch: number;
+      key_wraps: Array<{ recipient_tag_b64: string }>;
+      sealed_commit_ct_b64: string;
     };
-    for (const m of commitObj.roster) {
-      expect(Number.isSafeInteger(m.key_id)).toBe(true);
-    }
+    expect(commitObj.key_wraps.length).toBe(1);
+    expect(typeof commitObj.sealed_commit_ct_b64).toBe('string');
     const commitRoundtripped = JSON.stringify(commitObj);
 
-    // Alice completes join from the JS-roundtripped commit JSON
+    // Concurrent joiner safety: a second PendingJoin MUST NOT be consumed if Alice's commit arrives first
+    const pendingBob = new WasmPendingJoin(created.invite_fragment_token, 'Bob', now + 35);
+    expect(() => pendingBob.complete_join(commitRoundtripped, now + 36)).toThrow();
+
+    // Alice completes join from the JS-roundtripped sealed commit JSON
     const alice = pending.complete_join(commitRoundtripped, now + 40);
     pending.free();
     expect(host.room_safety_fingerprint()).toBe(alice.room_safety_fingerprint());
+
+    // Bob's pending join is STILL valid and joins cleanly on Epoch 3!
+    const bobBundle = JSON.parse(pendingBob.join_bundle_json()) as {
+      sealed_join_blob: Record<string, unknown>;
+      member_id: string;
+    };
+    const bobPkgJson = host.unwrap_join_request_json(JSON.stringify(bobBundle.sealed_join_blob), now + 41);
+    const commitE3 = host.admit_member_json(bobPkgJson, created.invite_id_hex, now + 42);
+    alice.apply_commit_json(commitE3, now + 43);
+    const bob = pendingBob.complete_join(commitE3, now + 43);
+    pendingBob.free();
+
+    // Authenticated EpochConfirm updates confirmed_member_ids
+    const confHost = host.create_epoch_confirm_json(now + 44);
+    alice.decrypt_envelope_verified_json(confHost, now + 45);
+    const aliceSnapConf = JSON.parse(alice.snapshot_json()) as { confirmed_member_ids: string[] };
+    expect(aliceSnapConf.confirmed_member_ids).toContain(created.snapshot.local_member_id);
 
     // Host encrypts padded message -> JS JSON roundtrip -> Alice decrypts
     const envObj = JSON.parse(
@@ -93,7 +123,7 @@ describe('COCOON v4 Rust/WASM Production Engine & Adversarial Regressions', () =
     expect(dec.kind).toBe('text');
     expect(dec.text).toBe('Hello from Rust WASM');
 
-    // Alice rotates her ephemeral prekey via signed PrekeyUpdate; Host sequences epoch 3 cleanly
+    // Alice rotates her ephemeral prekey via signed PrekeyUpdate; Host sequences epoch 4 cleanly
     const prekeyUpd = alice.rotate_local_prekey_json(now + 65);
     const verUpd = JSON.parse(host.decrypt_envelope_verified_json(prekeyUpd, now + 66)) as {
       sender_member_id: string;
@@ -106,11 +136,23 @@ describe('COCOON v4 Rust/WASM Production Engine & Adversarial Regressions', () =
       epoch: number;
       needs_prekey_rotation: boolean;
     };
-    expect(alicePostRekey.epoch).toBe(3);
+    bob.apply_commit_json(rekeyCommit, now + 68);
+    expect(alicePostRekey.epoch).toBe(4);
     expect(alicePostRekey.needs_prekey_rotation).toBe(false);
 
-    // Host removes Alice -> Epoch 4 -> Alice cannot decrypt post-removal ciphertext
-    const commitE4 = JSON.stringify(JSON.parse(host.remove_member_json(joinBundle.member_id, now + 70)));
+    // Non-host transfer exclusion: Bob starts an active outbound transfer, then Host removes Alice ->
+    // Bob's apply_commit_json MUST immediately wipe Bob's active outbound transfer keys!
+    const bobOffer = JSON.parse(
+      bob.start_file_offer_json('secret.bin', 'application/octet-stream', 1024, 65536, now + 69),
+    ) as { transfer_id: string };
+    const commitE5 = JSON.stringify(JSON.parse(host.remove_member_json(joinBundle.member_id, now + 70)));
+    expect(commitE5).not.toContain('Alice');
+    expect(commitE5).not.toContain(joinBundle.member_id);
+    bob.apply_commit_json(commitE5, now + 71);
+    expect(() =>
+      bob.encrypt_file_chunk_json(bobOffer.transfer_id, 0, new Uint8Array(1024)),
+    ).toThrow();
+
     const postEnv = host.encrypt_payload_json(
       JSON.stringify({
         kind: 'text',
@@ -122,12 +164,14 @@ describe('COCOON v4 Rust/WASM Production Engine & Adversarial Regressions', () =
       now + 80,
     );
     expect(() => alice.decrypt_envelope_json(postEnv, now + 90)).toThrow();
-    expect(() => alice.apply_commit_json(commitE4, now + 95)).toThrow(/removed/i);
+    expect(() => alice.apply_commit_json(commitE5, now + 95)).toThrow(/removed/i);
 
     host.leave_and_wipe();
     host.free();
     alice.leave_and_wipe();
     alice.free();
+    bob.leave_and_wipe();
+    bob.free();
   });
 
   it('distinguishes same-device demo, local-only loopback, and cross-device relays clearly', () => {

@@ -1,6 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import type { ReachabilityInfo } from '../engine/transport';
-import { AlertIcon, CheckIcon, CloseIcon, CopyIcon, ShareLinkIcon } from './Icons';
+import {
+  AlertIcon,
+  CheckIcon,
+  CloseIcon,
+  CopyIcon,
+  ShareLinkIcon,
+  ShieldCheckIcon,
+} from './Icons';
 
 interface InviteModalProps {
   roomName: string;
@@ -26,6 +33,14 @@ export function InviteModal({
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [copied, setCopied] = useState<'url' | 'code' | null>(null);
 
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
   // Lazy-load `qrcode` only when the user actually opens the Invite modal
   useEffect(() => {
     let cancelled = false;
@@ -35,7 +50,7 @@ export function InviteModal({
         mod.default.toDataURL(inviteUrl, {
           width: 210,
           margin: 2,
-          color: { dark: '#080B10', light: '#FFFFFF' },
+          color: { dark: '#080b10', light: '#ffffff' },
         }),
       )
       .then((url) => {
@@ -62,69 +77,77 @@ export function InviteModal({
   const isLocalWarning = reachability.kind !== 'network';
 
   return (
-    <div
-      className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Share room invitation"
-      onClick={onClose}
-    >
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-        <div className="panel-row">
-          <h3>Invite to {roomName}</h3>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close invite">
-            <CloseIcon size={15} />
-          </button>
-        </div>
-
-        <div className={`callout ${isLocalWarning ? 'warn' : 'info'}`}>
-          {isLocalWarning && <AlertIcon size={15} />}
-          <span>{reachability.inviteNotice}</span>
-        </div>
-
-        <div className="qr-box">
-          {qrDataUrl ? (
-            <img src={qrDataUrl} alt="Room invitation QR code" />
-          ) : (
-            <span className="muted-text">Preparing QR code…</span>
-          )}
-          <span className="badge info">
-            {singleUse ? 'SINGLE-USE' : 'ROOM INVITE'} · EXPIRES IN {countdown}
-          </span>
-        </div>
-
-        <div className="btn-group">
+    <div className="scrim" onClick={onClose}>
+      <section
+        className="dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="invite-dlg-title"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <header>
+          <h2 className="h2" id="invite-dlg-title">
+            Invite to {roomName}
+          </h2>
           <button
             type="button"
-            className="btn btn-primary flex-1"
+            className="btn btn--icon btn--quiet"
+            onClick={onClose}
+            aria-label="Close"
+          >
+            <CloseIcon />
+          </button>
+        </header>
+
+        <p className={`callout${isLocalWarning ? ' callout--warn' : ''}`}>
+          {isLocalWarning ? <AlertIcon /> : <ShieldCheckIcon />}
+          <span>{reachability.inviteNotice}</span>
+        </p>
+
+        <div className="qr">
+          {qrDataUrl ? (
+            <img src={qrDataUrl} alt="QR code for the room invite" />
+          ) : (
+            <span className="sm quiet">Preparing QR code…</span>
+          )}
+          <p className="data muted">
+            {singleUse ? 'Single-use invite' : 'Room invite'} · expires in {countdown}
+          </p>
+        </div>
+
+        <footer className="pair">
+          <button
+            type="button"
+            className="btn btn--primary btn--lg span"
             onClick={() => void copyText('url', inviteUrl)}
           >
-            {copied === 'url' ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+            {copied === 'url' ? <CheckIcon /> : <CopyIcon />}
             {copied === 'url' ? 'Link copied' : 'Copy invite link'}
           </button>
           <button
             type="button"
-            className="btn"
+            className="btn btn--lg"
             onClick={() => void copyText('code', inviteToken)}
           >
-            {copied === 'code' ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
-            Copy code
-          </button>
-        </div>
-
-        <div className="btn-group">
-          <button type="button" className="btn flex-1" onClick={onMintSingleUse}>
-            Create single-use link
+            {copied === 'code' ? <CheckIcon /> : <CopyIcon />}
+            {copied === 'code' ? 'Code copied' : 'Copy code'}
           </button>
           <button
             type="button"
-            className="btn"
+            className="btn btn--lg"
             onClick={() => window.open(inviteUrl, '_blank', 'noopener,noreferrer')}
           >
-            <ShareLinkIcon size={14} /> Open 2nd tab
+            <ShareLinkIcon /> Open 2nd tab
           </button>
-        </div>
-      </div>
+          <button
+            type="button"
+            className="btn btn--lg span"
+            onClick={onMintSingleUse}
+          >
+            Create single-use link
+          </button>
+        </footer>
+      </section>
     </div>
   );
 }

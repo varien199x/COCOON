@@ -1,5 +1,5 @@
 ﻿import React, { Suspense, lazy, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { LockIcon } from './components/Icons';
+import { CocoonArchMark } from './components/Icons';
 import { LandingView } from './components/LandingView';
 import {
   readTourCompleted,
@@ -7,7 +7,6 @@ import {
   type TourStep,
 } from './components/TourTooltip';
 import { RoomSessionController } from './engine/session';
-import type { SafetyNumber } from './engine/wasm';
 
 const RoomView = lazy(() =>
   import('./components/RoomView').then((m) => ({ default: m.RoomView })),
@@ -22,6 +21,9 @@ const ArchiveModal = lazy(() =>
   import('./components/ArchiveModal').then((m) => ({ default: m.ArchiveModal })),
 );
 
+type InternalTourState = TourStep | 'waiting-for-room' | null;
+type SidePanel = 'none' | 'people' | 'advanced';
+
 export default function App() {
   const controllerRef = useRef<RoomSessionController | null>(null);
   if (!controllerRef.current) {
@@ -32,12 +34,8 @@ export default function App() {
 
   const [inviteOpen, setInviteOpen] = useState(false);
   const [archiveMode, setArchiveMode] = useState<'export' | 'view' | null>(null);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [selectedPeerSafety, setSelectedPeerSafety] = useState<{
-    name: string;
-    safety: SafetyNumber;
-  } | null>(null);
-  const [tourStep, setTourStep] = useState<TourStep | null>(() =>
+  const [sidePanel, setSidePanel] = useState<SidePanel>('none');
+  const [tourState, setTourState] = useState<InternalTourState>(() =>
     readTourCompleted() ? null : 1,
   );
 
@@ -52,55 +50,70 @@ export default function App() {
   }, [controller]);
 
   useEffect(() => {
-    if (state.phase === 'active' && tourStep === 1) {
-      setTourStep(state.room?.is_host ? 2 : 3);
+    if (state.phase === 'active' && (tourState === 1 || tourState === 'waiting-for-room')) {
+      setTourState(state.room?.is_host ? 2 : 3);
     }
-  }, [state.phase, state.room?.is_host, tourStep]);
+  }, [state.phase, state.room?.is_host, tourState]);
 
   const dismissTour = () => {
-    setTourStep(null);
+    setTourState(null);
     writeTourCompleted(true);
   };
 
   const replayTour = () => {
     writeTourCompleted(false);
-    if (state.phase === 'idle') setTourStep(1);
-    else setTourStep(state.room?.is_host ? 2 : 3);
+    if (state.phase === 'idle') setTourState(1);
+    else setTourState(state.room?.is_host ? 2 : 3);
   };
 
   if (state.phase === 'locked') {
     return (
-      <main className="landing-shell">
-        <section className="landing-card" aria-label="Session locked">
-          <div className="brand-header">
-            <h1 className="hero-title">
-              <LockIcon size={20} /> Session locked
-            </h1>
-            <p className="brand-tagline">
-              {state.lockReason ?? 'Transports disconnected and local keys cleared from memory.'}
+      <div className="app">
+        <header className="top">
+          <a
+            className="brand"
+            href="#top"
+            onClick={(e) => {
+              e.preventDefault();
+              controller.leaveRoom(false);
+            }}
+          >
+            <CocoonArchMark />
+            <span className="wordmark">Cocoon</span>
+          </a>
+          <span className="sm quiet">{state.reachability.label}</span>
+        </header>
+        <hr className="rule" />
+        <main className="landing" aria-label="Session locked">
+          <div className="stack">
+            <h1 className="title">Session locked</h1>
+            <p className="lead">
+              {state.lockReason ??
+                "Keys and messages were cleared from this computer's memory."}
             </p>
           </div>
-          <div className="stack">
+          <div>
             <button
               type="button"
-              className="btn btn-primary btn-lg btn-block"
+              className="btn btn--primary btn--lg"
               onClick={() => controller.leaveRoom(false)}
             >
               Return to COCOON
             </button>
           </div>
-        </section>
-      </main>
+        </main>
+      </div>
     );
   }
 
   if (state.phase === 'idle') {
     return (
-      <>
+      <div className="app">
         <LandingView
           state={state}
-          showCreateTour={tourStep === 1}
+          showCreateTour={tourState === 1}
           onDismissTour={dismissTour}
+          onAdvanceTour={() => setTourState('waiting-for-room')}
           onReplayTour={replayTour}
           onOpenArchiveViewer={() => setArchiveMode('view')}
           onCreateRoom={(opts) => controller.createRoom(opts)}
@@ -119,7 +132,7 @@ export default function App() {
             />
           </Suspense>
         )}
-      </>
+      </div>
     );
   }
 
@@ -131,75 +144,89 @@ export default function App() {
       ? `${Math.floor(countdownSec / 3600)}h ${Math.floor((countdownSec % 3600) / 60)}m`
       : `${Math.floor(countdownSec / 60)}m`;
 
-  return (
-    <div className="room-shell">
-      <div className="workspace-body">
-        <Suspense fallback={<section className="chat-column"><div className="message-stream" /></section>}>
-          <RoomView
-            state={state}
-            tourStep={tourStep}
-            advancedOpen={advancedOpen}
-            onDismissTour={dismissTour}
-            onAdvanceTour={() => setTourStep(3)}
-            onReplayTour={replayTour}
-            onOpenInvite={() => {
-              setInviteOpen(true);
-              if (tourStep === 2) setTourStep(3);
-            }}
-            onSaveArchive={() => setArchiveMode('export')}
-            onToggleAdvanced={() => setAdvancedOpen((v) => !v)}
-            onSendMessage={(text, att) => controller.sendMessage(text, att)}
-            onOfferFile={(file) => controller.offerFile(file)}
-            onAcceptFile={(id) => {
-              void controller.acceptFileOffer(id);
-            }}
-            onDeclineFile={(id) => controller.declineFileOffer(id)}
-            onCancelFile={(id) => controller.cancelFileTransfer(id)}
-            onSaveTransfer={(id) => controller.saveCompletedTransfer(id)}
-            onLockSession={() => {
-              setInviteOpen(false);
-              setAdvancedOpen(false);
-              setArchiveMode(null);
-              setSelectedPeerSafety(null);
-              controller.lockSession();
-            }}
-            onRenameSelf={(name) => controller.renameSelf(name)}
-            onApprovePending={(item) => controller.approvePending(item)}
-            onDenyPending={(id) => controller.denyPending(id)}
-            onRemoveMember={(member) => controller.removeMember(member)}
-            onVerifyMember={(member) => {
-              const safety = controller.safetyNumberWith(member.member_id);
-              if (safety) {
-                setSelectedPeerSafety({ name: member.display_name, safety });
-                setAdvancedOpen(true);
-              }
-            }}
-            onLeave={(terminateIfHost) => {
-              setInviteOpen(false);
-              setAdvancedOpen(false);
-              setSelectedPeerSafety(null);
-              controller.leaveRoom(terminateIfHost);
-            }}
-            onTrackObjectUrl={(url) => controller.trackObjectUrl(url)}
-            onRevokeObjectUrl={(url) => controller.revokeObjectUrl(url)}
-          />
-        </Suspense>
+  const activeTourStep: TourStep | null =
+    tourState === 2 || tourState === 3 ? tourState : null;
 
-        {advancedOpen && (
-          <Suspense fallback={<aside className="drawer"><div className="drawer-body">Loading inspector…</div></aside>}>
-            <SecurityDrawer
-              state={state}
-              selectedPeerSafety={selectedPeerSafety}
-              onClose={() => setAdvancedOpen(false)}
-              onRekeyRoom={() => controller.rekeyRoom()}
-              onResetRelayPin={() => controller.resetRelayPin()}
-              onChangePrivacyMode={(mode) => controller.setPrivacyMode(mode)}
-              onImportSneakernet={(raw) => controller.importSneakernet(raw)}
-              onClearWireTap={() => controller.clearWireTap()}
-            />
-          </Suspense>
-        )}
-      </div>
+  const advancedDrawer =
+    sidePanel === 'advanced' ? (
+      <Suspense
+        fallback={
+          <aside className="side">
+            <div className="side-body">
+              <p className="hint">Loading inspector…</p>
+            </div>
+          </aside>
+        }
+      >
+        <SecurityDrawer
+          state={state}
+          onClose={() => setSidePanel('none')}
+          onRekeyRoom={() => controller.rekeyRoom()}
+          onResetRelayPin={() => controller.resetRelayPin()}
+          onChangePrivacyMode={(mode) => controller.setPrivacyMode(mode)}
+          onImportSneakernet={(raw) => controller.importSneakernet(raw)}
+          onClearWireTap={() => controller.clearWireTap()}
+        />
+      </Suspense>
+    ) : null;
+
+  return (
+    <div className="app">
+      <Suspense
+        fallback={
+          <div className="room">
+            <main className="feed" />
+          </div>
+        }
+      >
+        <RoomView
+          state={state}
+          tourStep={activeTourStep}
+          peopleOpen={sidePanel === 'people'}
+          advancedOpen={sidePanel === 'advanced'}
+          advancedDrawer={advancedDrawer}
+          onDismissTour={dismissTour}
+          onAdvanceTour={() => setTourState(3)}
+          onReplayTour={replayTour}
+          onOpenInvite={() => {
+            setInviteOpen(true);
+            if (tourState === 2) setTourState(3);
+          }}
+          onSaveArchive={() => setArchiveMode('export')}
+          onTogglePeople={() =>
+            setSidePanel((cur) => (cur === 'people' ? 'none' : 'people'))
+          }
+          onToggleAdvanced={() =>
+            setSidePanel((cur) => (cur === 'advanced' ? 'none' : 'advanced'))
+          }
+          onSendMessage={(text, att) => controller.sendMessage(text, att)}
+          onOfferFile={(file) => controller.offerFile(file)}
+          onAcceptFile={(id) => {
+            void controller.acceptFileOffer(id);
+          }}
+          onDeclineFile={(id) => controller.declineFileOffer(id)}
+          onCancelFile={(id) => controller.cancelFileTransfer(id)}
+          onSaveTransfer={(id) => controller.saveCompletedTransfer(id)}
+          onLockSession={() => {
+            setInviteOpen(false);
+            setSidePanel('none');
+            setArchiveMode(null);
+            controller.lockSession();
+          }}
+          onRenameSelf={(name) => controller.renameSelf(name)}
+          onApprovePending={(item) => controller.approvePending(item)}
+          onDenyPending={(id) => controller.denyPending(id)}
+          onRemoveMember={(member) => controller.removeMember(member)}
+          onGetSafetyNumber={(memberId) => controller.safetyNumberWith(memberId)}
+          onLeave={(terminateIfHost) => {
+            setInviteOpen(false);
+            setSidePanel('none');
+            controller.leaveRoom(terminateIfHost);
+          }}
+          onTrackObjectUrl={(url) => controller.trackObjectUrl(url)}
+          onRevokeObjectUrl={(url) => controller.revokeObjectUrl(url)}
+        />
+      </Suspense>
 
       {inviteOpen && state.room && (
         <Suspense fallback={null}>

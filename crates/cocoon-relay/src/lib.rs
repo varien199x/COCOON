@@ -219,7 +219,7 @@ async fn root_or_static_handler(
     let Some(ref static_root) = ctx.static_dir else {
         let mut resp = (
             StatusCode::OK,
-            "COCOON v4 zero-knowledge Rust relay — connect via WebSocket (/ws)\n",
+            "COCOON v4 content-blind Rust relay — connect via WebSocket (/ws)\n",
         )
             .into_response();
         apply_security_headers(resp.headers_mut(), true);

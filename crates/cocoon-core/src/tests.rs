@@ -233,7 +233,7 @@ fn disposable_room_lifecycle_exclusion_no_history_and_expiration() {
     // Mint a single-use invite for Alice
     let single_inv = host.create_invite(true, 120_000, now + 200).unwrap();
     let (alice_pending, _alice_pkg, alice_sealed_join) =
-        RoomSession::prepare_join(&single_inv, Some("Alice"), now + 300).unwrap();
+        RoomSession::prepare_join(&single_inv, Some("CanaryAlice-801"), now + 300).unwrap();
     let unwrapped_alice_pkg = host.unwrap_join_request(&alice_sealed_join, now + 400).unwrap();
     let commit_e2 = host
         .add_member(&unwrapped_alice_pkg, Some(&single_inv.invite_id_hex()), now + 500)
@@ -257,7 +257,7 @@ fn disposable_room_lifecycle_exclusion_no_history_and_expiration() {
 
     // Bob joins via multi-use initial invite (Epoch 3)
     let (bob_pending, _bob_pkg, bob_sealed_join) =
-        RoomSession::prepare_join(&decoded_cap, Some("Bob"), now + 700).unwrap();
+        RoomSession::prepare_join(&decoded_cap, Some("CanaryBob-901"), now + 700).unwrap();
     let unwrapped_bob_pkg = host.unwrap_join_request(&bob_sealed_join, now + 750).unwrap();
     let commit_e3 = host
         .add_member(&unwrapped_bob_pkg, Some(&decoded_cap.invite_id_hex()), now + 800)
@@ -298,13 +298,21 @@ fn disposable_room_lifecycle_exclusion_no_history_and_expiration() {
         .remove_member(alice.local_member_id(), now + 1_000)
         .unwrap();
     assert_eq!(commit_e4.epoch, 4);
-    assert!(
-        commit_e4
-            .key_wraps
-            .iter()
-            .all(|w| w.recipient_member_id != alice.local_member_id()),
-        "removed member must NOT receive a key wrap in Epoch 4"
+    assert_eq!(
+        commit_e4.key_wraps.len(),
+        1,
+        "only remaining non-host member (Bob) should receive a sealed key wrap in Epoch 4"
     );
+    // Wire SealedRoomCommit MUST conceal all sensitive room/membership metadata
+    let e4_wire = serde_json::to_string(&commit_e4).unwrap();
+    assert!(!e4_wire.contains("Incident Bridge"));
+    assert!(!e4_wire.contains("CanaryAlice-801"));
+    assert!(!e4_wire.contains("Alice-Updated"));
+    assert!(!e4_wire.contains("CanaryBob-901"));
+    assert!(!e4_wire.contains(&host.room_id_hex()));
+    assert!(!e4_wire.contains(host.local_member_id()));
+    assert!(!e4_wire.contains(alice.local_member_id()));
+    assert!(!e4_wire.contains(bob.local_member_id()));
 
     // Bob applies Epoch 4 cleanly
     bob.apply_commit(&commit_e4, now + 1_050).unwrap();
@@ -359,10 +367,23 @@ fn disposable_room_lifecycle_exclusion_no_history_and_expiration() {
     assert!(bob.snapshot().terminated);
 
     // Explicit host termination also works before expiration
-    let (mut host2, _, _) =
+    let (mut host2, _, inv2) =
         RoomSession::create("Temp", Some("H"), ttl, false, now).unwrap();
+    // 2-party removal regression: removing the sole non-host member leaves key_wraps empty
+    let (p_guest, _, blob_g) = RoomSession::prepare_join(&inv2, Some("Guest"), now + 100).unwrap();
+    let g_pkg = host2.unwrap_join_request(&blob_g, now + 110).unwrap();
+    let c_join = host2.add_member(&g_pkg, Some(&inv2.invite_id_hex()), now + 120).unwrap();
+    let mut guest = p_guest.complete_join(&c_join, now + 130).unwrap();
+    let c_rm2 = host2.remove_member(guest.local_member_id(), now + 200).unwrap();
+    assert!(c_rm2.key_wraps.is_empty());
+    assert!(matches!(
+        guest.apply_commit(&c_rm2, now + 210),
+        Err(CocoonError::Unauthorized(_))
+    ));
+    assert!(guest.snapshot().terminated);
+
     let term_commit = host2.terminate_room(now + 500).unwrap();
-    assert_eq!(term_commit.epoch, 2);
+    assert_eq!(term_commit.epoch, 4);
     assert!(host2.snapshot().terminated);
 }
 
@@ -566,7 +587,7 @@ fn adversarial_parser_fuzzing_and_post_compromise_recovery_invariants() {
     use crate::attestation::inspect_sev_snp_report;
     use crate::mesh::MeshPacket;
     use crate::padding::unpad_plaintext;
-    use crate::room::RoomCommit;
+    use crate::room::{RoomCommit, SealedRoomCommit};
 
     // 1. Deterministic fuzz corpus across all wire parsers: must NEVER panic
     let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -585,6 +606,7 @@ fn adversarial_parser_fuzzing_and_post_compromise_recovery_invariants() {
         let s = String::from_utf8_lossy(&bytes);
         let _ = InviteCapability::decode_fragment_token(&s);
         let _ = serde_json::from_str::<RoomCommit>(&s);
+        let _ = serde_json::from_str::<SealedRoomCommit>(&s);
         let _ = serde_json::from_str::<MeshPacket>(&s);
         if case % 25 == 0 {
             let mut dec = SlipDecoder::default();
@@ -817,62 +839,171 @@ fn malicious_group_member_impersonation_rename_forgery_and_chain_corruption_reje
 }
 
 #[test]
-fn malicious_relay_forks_unauthenticated_welcome_and_illegal_rekey_mutations_rejected() {
-    use crate::room::CommitAction;
+fn malicious_relay_forks_unauthenticated_welcome_and_sealed_commit_tampering_rejected() {
+    use crate::room::SealedRoomCommit;
 
     let now = 1_750_000_000_000u64;
-    let (mut alice, _c1, inv) = RoomSession::create("SecureRoom", Some("Alice"), 3_600_000, false, now).unwrap();
+    let (mut alice, _c1, inv) =
+        RoomSession::create("CANARY-ROOM-TITLE-99", Some("CANARY-HOST-NAME"), 3_600_000, false, now)
+            .unwrap();
 
-    // 1. Malicious relay strips or forges welcome_auth_b64 on Welcome commit -> joiner MUST reject!
-    let (pending_bob_bad, _pkg_b1, blob_b1) = RoomSession::prepare_join(&inv, Some("Bob"), now + 10).unwrap();
+    // 1. Tampering with SealedRoomCommit ciphertext, outer metadata, or key wraps MUST fail
+    let (pending_bob_bad, _pkg_b1, blob_b1) =
+        RoomSession::prepare_join(&inv, Some("CANARY-BOB-NAME"), now + 10).unwrap();
     let verified_b1 = alice.unwrap_join_request(&blob_b1, now + 11).unwrap();
-    let mut commit2 = alice.add_member(&verified_b1, Some(&inv.invite_id_hex()), now + 12).unwrap();
-    assert!(commit2.welcome_auth_b64.is_some());
+    let commit2_bad = alice
+        .add_member(&verified_b1, Some(&inv.invite_id_hex()), now + 12)
+        .unwrap();
 
-    let mut forged_welcome = commit2.clone();
-    forged_welcome.welcome_auth_b64 = Some(b64_encode(&[0u8; 48]));
-    assert_eq!(
-        pending_bob_bad.complete_join(&forged_welcome, now + 13).err(),
-        Some(CocoonError::KeyConfirmationFailed)
-    );
+    // Zero sensitive metadata leaks in SealedRoomCommit wire JSON!
+    let c2_wire = serde_json::to_string(&commit2_bad).unwrap();
+    for canary in [
+        "CANARY-ROOM-TITLE-99",
+        "CANARY-HOST-NAME",
+        "CANARY-BOB-NAME",
+        &alice.room_id_hex(),
+        alice.local_member_id(),
+        pending_bob_bad.identity.member_id(),
+        "add_member",
+    ] {
+        assert!(!c2_wire.contains(canary), "SealedRoomCommit leaked canary: {canary}");
+    }
 
-    // Valid join succeeds with authentic welcome_auth_b64
-    let (pending_bob, _pkg_b, blob_b) = RoomSession::prepare_join(&inv, Some("Bob"), now + 20).unwrap();
-    let verified_b = alice.unwrap_join_request(&blob_b, now + 21).unwrap();
-    commit2 = alice.add_member(&verified_b, Some(&inv.invite_id_hex()), now + 22).unwrap();
-    let mut bob = pending_bob.complete_join(&commit2, now + 23).unwrap();
+    // Tampered outer expires_at_ms breaks AEAD AAD -> MUST reject
+    let mut forged_exp = commit2_bad.clone();
+    forged_exp.expires_at_ms += 1000;
+    assert!(pending_bob_bad.matches_commit(&forged_exp));
+    assert!(pending_bob_bad.complete_join(&forged_exp, now + 13).is_err());
 
-    // 2. Host equivocation / relay-induced fork detection (two different commits for same epoch):
-    // Clone-free equivocation test: capture valid commit3, then simulate a conflicting signed commit
-    // at epoch 3 (already observed by Bob) -> Bob MUST detect ForkDetected (never silently diverge)!
-    let (pending_c, _pkg_c, blob_c) = RoomSession::prepare_join(&inv, Some("Charlie"), now + 30).unwrap();
-    let verified_c = alice.unwrap_join_request(&blob_c, now + 31).unwrap();
-    let commit_c = alice.add_member(&verified_c, Some(&inv.invite_id_hex()), now + 32).unwrap();
-    bob.apply_commit(&commit_c, now + 33).unwrap();
-    let mut charlie = pending_c.complete_join(&commit_c, now + 34).unwrap();
+    // 2. Valid join + concurrent joiner matches_commit isolation
+    let (pending_bob, _pkg_b, blob_b) =
+        RoomSession::prepare_join(&inv, Some("Bob-Real"), now + 20).unwrap();
+    let (pending_carol, _pkg_c, blob_c) =
+        RoomSession::prepare_join(&inv, Some("Carol-Real"), now + 21).unwrap();
 
-    // Replay of identical commit_c -> StaleEpoch (not fork); conflicting epoch-4 commits -> ForkDetected!
+    let verified_b = alice.unwrap_join_request(&blob_b, now + 22).unwrap();
+    let commit_b = alice
+        .add_member(&verified_b, Some(&inv.invite_id_hex()), now + 23)
+        .unwrap();
+    // Carol's pending join MUST recognize commit_b does NOT target Carol!
+    assert!(pending_bob.matches_commit(&commit_b));
+    assert!(!pending_carol.matches_commit(&commit_b));
+    let mut bob = pending_bob.complete_join(&commit_b, now + 24).unwrap();
+
+    let verified_c = alice.unwrap_join_request(&blob_c, now + 25).unwrap();
+    let commit_c = alice
+        .add_member(&verified_c, Some(&inv.invite_id_hex()), now + 26)
+        .unwrap();
+    assert!(pending_carol.matches_commit(&commit_c));
+    bob.apply_commit(&commit_c, now + 27).unwrap();
+    let mut charlie = pending_carol.complete_join(&commit_c, now + 28).unwrap();
+
+    // 3. Authenticated EpochConfirm: honest peers confirm matching transcript & safety fingerprint
+    let confirm_a = alice.create_epoch_confirm(now + 29).unwrap();
+    let confirm_b = bob.create_epoch_confirm(now + 29).unwrap();
+    let confirm_c = charlie.create_epoch_confirm(now + 29).unwrap();
+    bob.decrypt_message_verified(&confirm_a, now + 30).unwrap();
+    bob.decrypt_message_verified(&confirm_c, now + 30).unwrap();
+    alice.decrypt_message_verified(&confirm_b, now + 30).unwrap();
+    assert_eq!(bob.snapshot().confirmed_member_ids.len(), 3);
+
+    // Malicious conflicting EpochConfirm (simulated relay-partitioned peer claiming wrong transcript)
+    // MUST trigger ForkDetected immediately!
+    let bad_confirm = charlie
+        .encrypt_message(
+            &RoomAppPayload::EpochConfirm {
+                epoch: charlie.epoch(),
+                transcript_hash_hex: "00".repeat(48),
+                roster_fingerprint: charlie.room_safety_fingerprint(),
+            },
+            now + 31,
+        )
+        .unwrap();
+    assert!(matches!(
+        bob.decrypt_message_verified(&bad_confirm, now + 32),
+        Err(CocoonError::ForkDetected(_))
+    ));
+
+    // Replay of identical commit_c -> StaleEpoch
     assert!(matches!(
         bob.apply_commit(&commit_c, now + 35),
         Err(CocoonError::StaleEpoch { .. })
     ));
 
-    let commit4 = alice.rekey_room(now + 40).unwrap();
-    charlie.apply_commit(&commit4, now + 41).unwrap();
-    bob.apply_commit(&commit4, now + 41).unwrap();
+    // 4. Malicious relay injects bogus wrap-less / wrong-wrap commit at epoch + 1 ->
+    // MUST NOT wipe Bob's healthy state (anti-DoS)!
+    let bogus_commit = SealedRoomCommit {
+        v: PROTOCOL_VERSION,
+        room_routing_token: bob.routing_token().to_string(),
+        epoch: bob.epoch() + 1,
+        expires_at_ms: bob.snapshot().expires_at_ms,
+        key_wraps: vec![commit_c.key_wraps[0].clone()],
+        commit_nonce_b64: commit_c.commit_nonce_b64.clone(),
+        sealed_commit_ct_b64: commit_c.sealed_commit_ct_b64.clone(),
+        notice_nonce_b64: commit_c.notice_nonce_b64.clone(),
+        sealed_notice_b64: commit_c.sealed_notice_b64.clone(),
+    };
+    assert!(bob.apply_commit(&bogus_commit, now + 36).is_err());
+    assert!(!bob.snapshot().terminated, "bogus relay commit must NOT DoS/wipe Bob");
 
-    // 3. Non-host tries to mutate room expiration, host_member_id, or Create action -> REJECTED!
-    let mut bad_ttl = commit4.clone();
+    // 5. Healthy Epoch rekey + tampered outer TTL / version rejection
+    let commit_rekey = alice.rekey_room(now + 40).unwrap();
+    let mut bad_ttl = commit_rekey.clone();
     bad_ttl.expires_at_ms += 999_999;
-    assert!(charlie.apply_commit(&bad_ttl, now + 45).is_err());
+    assert!(charlie.apply_commit(&bad_ttl, now + 41).is_err());
+    let mut bad_ver = commit_rekey.clone();
+    bad_ver.v = 3;
+    assert!(charlie.apply_commit(&bad_ver, now + 41).is_err());
 
-    let mut bad_host = commit4.clone();
-    bad_host.host_member_id = bob.local_member_id().to_string();
-    assert!(charlie.apply_commit(&bad_host, now + 45).is_err());
+    charlie.apply_commit(&commit_rekey, now + 42).unwrap();
+    bob.apply_commit(&commit_rekey, now + 42).unwrap();
 
-    let mut bad_action = commit4.clone();
-    bad_action.action = CommitAction::Create;
-    assert!(charlie.apply_commit(&bad_action, now + 45).is_err());
+    // 6. Sealed Terminate commit hides metadata on wire and wipes remaining members cleanly
+    let term_sealed = alice.terminate_room(now + 50).unwrap();
+    let term_wire = serde_json::to_string(&term_sealed).unwrap();
+    assert!(!term_wire.contains("CANARY-ROOM-TITLE-99"));
+    assert!(!term_wire.contains(&alice.room_id_hex()));
+    assert!(!term_wire.contains("terminate"));
+    bob.apply_commit(&term_sealed, now + 51).unwrap();
+    assert!(bob.snapshot().terminated);
+}
+
+#[test]
+fn deterministic_interoperability_kat_vectors() {
+    use crate::room::{derive_room_routing_token, derive_wrap_recipient_tag};
+
+    let room_id = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc,
+        0xfe,
+    ];
+    let invite_id = [0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44];
+    let invite_secret = [0x5a; 32];
+    let expires_at_ms = 1_800_000_000_000u64;
+
+    let cap = InviteCapability {
+        room_id,
+        invite_id,
+        invite_secret,
+        single_use: true,
+        expires_at_ms,
+    };
+
+    let frag = cap.encode_fragment_token();
+    assert_eq!(frag.len(), 88);
+    let roundtrip = InviteCapability::decode_fragment_token(&format!("https://example.invalid/#room={frag}")).unwrap();
+    assert_eq!(roundtrip, cap);
+
+    let rt = derive_room_routing_token(&room_id);
+    assert_eq!(rt.len(), 64);
+    assert_eq!(rt, cap.room_routing_token());
+
+    let inv_auth = cap.invite_auth_token();
+    assert_eq!(inv_auth.len(), 64);
+
+    let tag_e2 = derive_wrap_recipient_tag(&room_id, 2, "member-kat-1", 42);
+    let tag_e3 = derive_wrap_recipient_tag(&room_id, 3, "member-kat-1", 42);
+    assert_ne!(tag_e2, tag_e3, "recipient tags must rotate every epoch");
+    assert_eq!(b64_decode(&tag_e2).unwrap().len(), 16);
 }
 
 #[test]

@@ -8,18 +8,20 @@ on:
 jobs:
   rust-wasm-and-web:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust + wasm32 target
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain + wasm32 target
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.94.1"
           targets: wasm32-unknown-unknown
 
-      - name: Install wasm-bindgen-cli
+      - name: Install pinned wasm-bindgen-cli
         run: cargo install --locked wasm-bindgen-cli --version 0.2.130
 
-      - name: Test Rust cryptographic core & live zero-knowledge relay
+      - name: Test Rust cryptographic core & content-blind relay
         run: cargo test --workspace --locked
 
       - name: Build release WASM module & single-binary relay
@@ -31,9 +33,9 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: "22"
 
-      - name: Install, build, test, and package portable release
+      - name: Install, build, test, audit, and package portable release
         run: |
           npm --prefix app ci
           npm --prefix app run build
@@ -41,3 +43,32 @@ jobs:
           npm --prefix app audit --omit=dev
           node scripts/package-portable.mjs
           (cd dist-portable && sha256sum -c SHA256SUMS.txt)
+          ./dist-portable/cocoon-relay --verify-only --bundle-dir dist-portable
+
+  formal-verification-proverif:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build pinned ProVerif 2.05 (headless native)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ocaml ocaml-findlib
+          curl -fsSL https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz -o /tmp/proverif2.05.tar.gz
+          echo "4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4  /tmp/proverif2.05.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/proverif2.05.tar.gz -C /tmp
+          (cd /tmp/proverif2.05 && ./build -nointeract native)
+          sudo cp /tmp/proverif2.05/proverif /usr/local/bin/proverif
+          proverif -help | head -n 2
+
+      - name: Execute ProVerif model and assert all security + reachability queries
+        run: |
+          timeout 180 proverif docs/formal/cocoon_v4.pv | tee proverif-ci-output.txt
+          node scripts/check-proverif-output.mjs proverif-ci-output.txt docs/formal/proverif-output.txt
+
+      - name: Upload ProVerif verification artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: proverif-2.05-verification-output
+          path: proverif-ci-output.txt

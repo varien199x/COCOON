@@ -19,8 +19,8 @@ use cocoon_core::attestation::{
 };
 use cocoon_core::identity::SignedKeyPackage;
 use cocoon_core::room::{
-    InviteCapability, PendingRoomJoin, RoomAppPayload, RoomCommit, RoomMessageEnvelope,
-    RoomSession, SealedInviteBlob,
+    CommitAction, InviteCapability, PendingRoomJoin, RoomAppPayload, RoomMessageEnvelope,
+    RoomSession, SealedInviteBlob, SealedRoomCommit,
 };
 use cocoon_core::transfer::{
     sanitize_filename, EncryptedFileChunk, FileTransferReceiver, FileTransferSender,
@@ -115,7 +115,6 @@ pub fn verify_relay_attestation_json(
 #[derive(Serialize)]
 struct CreatedRoomResult {
     snapshot: cocoon_core::room::RoomSnapshot,
-    commit: RoomCommit,
     invite_fragment_token: String,
     invite_id_hex: String,
     invite_auth_token: String,
@@ -143,7 +142,6 @@ pub struct WasmRoom {
     inner: RoomSession,
     initial_invite_fragment: Option<String>,
     initial_invite_auth: Option<String>,
-    initial_commit_json: Option<String>,
     senders: HashMap<String, FileTransferSender>,
     receivers: HashMap<String, FileTransferReceiver>,
 }
@@ -159,7 +157,7 @@ impl WasmRoom {
         require_approval: bool,
         now_ms: f64,
     ) -> Result<WasmRoom, JsValue> {
-        let (session, commit, invite) = RoomSession::create(
+        let (session, _commit, invite) = RoomSession::create(
             room_name,
             display_name.as_deref().filter(|s| !s.trim().is_empty()),
             ttl_ms.max(60_000.0) as u64,
@@ -170,27 +168,23 @@ impl WasmRoom {
 
         let invite_fragment = invite.encode_fragment_token();
         let invite_auth = invite.invite_auth_token();
-        let commit_json = to_json(&commit)?;
         Ok(WasmRoom {
             inner: session,
             initial_invite_fragment: Some(invite_fragment),
             initial_invite_auth: Some(invite_auth),
-            initial_commit_json: Some(commit_json),
             senders: HashMap::new(),
             receivers: HashMap::new(),
         })
     }
 
-    /// Returns creation metadata (initial invite capability token, auth token, initial commit, snapshot).
+    /// Returns creation metadata (initial invite capability token, auth token, snapshot).
     pub fn take_creation_bundle_json(&mut self) -> Result<String, JsValue> {
         let snap = self.inner.snapshot();
-        let frag = self.initial_invite_fragment.take().unwrap_or_default();
-        let auth = self.initial_invite_auth.take().unwrap_or_default();
-        let commit_str = self
-            .initial_commit_json
+        let frag = self
+            .initial_invite_fragment
             .take()
             .ok_or_else(|| to_js_err("creation bundle already taken or joined room"))?;
-        let commit: RoomCommit = serde_json::from_str(&commit_str).map_err(to_js_err)?;
+        let auth = self.initial_invite_auth.take().unwrap_or_default();
         let invite_id_hex = if !frag.is_empty() {
             InviteCapability::decode_fragment_token(&frag)
                 .map(|c| c.invite_id_hex())
@@ -206,7 +200,6 @@ impl WasmRoom {
             invite_id_hex,
             invite_auth_token: auth,
             snapshot: snap,
-            commit,
         })
     }
 
@@ -308,7 +301,17 @@ impl WasmRoom {
         to_json(&env)
     }
 
-    /// Host explicitly terminates the room, wipes all secrets, and returns signed termination commit JSON.
+    /// Creates a sealed-sender, ML-DSA-87 signed `EpochConfirm` envelope attesting our current
+    /// epoch transcript hash and room safety fingerprint.
+    pub fn create_epoch_confirm_json(&mut self, now_ms: f64) -> Result<String, JsValue> {
+        let env = self
+            .inner
+            .create_epoch_confirm(now_ms.max(0.0) as u64)
+            .map_err(to_js_err)?;
+        to_json(&env)
+    }
+
+    /// Host explicitly terminates the room, wipes all secrets, and returns sealed termination commit JSON.
     pub fn terminate_room_json(&mut self, now_ms: f64) -> Result<String, JsValue> {
         let commit = self
             .inner
@@ -318,21 +321,29 @@ impl WasmRoom {
         to_json(&commit)
     }
 
-    /// Applies an incoming signed `RoomCommit` JSON and returns the updated `RoomSnapshot` JSON.
+    /// Decrypts and applies an incoming `SealedRoomCommit` JSON and returns the updated `RoomSnapshot` JSON.
+    /// Automatically wipes active file transfer keys on any membership removal, leave, or termination.
     pub fn apply_commit_json(&mut self, commit_json: &str, now_ms: f64) -> Result<String, JsValue> {
-        let commit: RoomCommit = serde_json::from_str(commit_json).map_err(to_js_err)?;
-        let should_wipe_transfers = matches!(
-            commit.action,
-            cocoon_core::room::CommitAction::RemoveMember { .. }
-                | cocoon_core::room::CommitAction::Terminate
-        );
-        self.inner
-            .apply_commit(&commit, now_ms.max(0.0) as u64)
-            .map_err(to_js_err)?;
-        if should_wipe_transfers {
-            self.wipe_transfers();
+        let sealed: SealedRoomCommit = serde_json::from_str(commit_json).map_err(to_js_err)?;
+        match self.inner.apply_commit(&sealed, now_ms.max(0.0) as u64) {
+            Ok(action) => {
+                if matches!(
+                    action,
+                    CommitAction::RemoveMember { .. }
+                        | CommitAction::Leave { .. }
+                        | CommitAction::Terminate
+                ) {
+                    self.wipe_transfers();
+                }
+                self.snapshot_json()
+            }
+            Err(err) => {
+                if self.inner.snapshot().terminated {
+                    self.wipe_transfers();
+                }
+                Err(to_js_err(err))
+            }
         }
-        self.snapshot_json()
     }
 
     /// Encrypts a `RoomAppPayload` JSON into a sealed-sender, ML-DSA-87 signed `RoomMessageEnvelope` JSON.
@@ -668,19 +679,27 @@ impl WasmPendingJoin {
     }
 
     pub fn complete_join(&mut self, commit_json: &str, now_ms: f64) -> Result<WasmRoom, JsValue> {
+        let sealed: SealedRoomCommit = serde_json::from_str(commit_json).map_err(to_js_err)?;
+        let pending_ref = self
+            .inner
+            .as_ref()
+            .ok_or_else(|| to_js_err("pending join already consumed"))?;
+        // Concurrent-join safety: do NOT consume PendingRoomJoin if this sealed commit targets
+        // a different participant (no matching anonymous recipient tag).
+        if !pending_ref.matches_commit(&sealed) {
+            return Err(to_js_err("sealed commit does not target this pending joiner"));
+        }
         let pending = self
             .inner
             .take()
             .ok_or_else(|| to_js_err("pending join already consumed"))?;
-        let commit: RoomCommit = serde_json::from_str(commit_json).map_err(to_js_err)?;
         let session = pending
-            .complete_join(&commit, now_ms.max(0.0) as u64)
+            .complete_join(&sealed, now_ms.max(0.0) as u64)
             .map_err(to_js_err)?;
         Ok(WasmRoom {
             inner: session,
             initial_invite_fragment: None,
             initial_invite_auth: None,
-            initial_commit_json: None,
             senders: HashMap::new(),
             receivers: HashMap::new(),
         })

@@ -20,6 +20,7 @@ export const wasmroom_apply_commit_json: (a: number, b: number, c: number, d: nu
 export const wasmroom_cancel_file_transfer: (a: number, b: number, c: number) => void;
 export const wasmroom_check_expiration: (a: number, b: number) => number;
 export const wasmroom_create: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
+export const wasmroom_create_epoch_confirm_json: (a: number, b: number, c: number) => void;
 export const wasmroom_decrypt_envelope_json: (a: number, b: number, c: number, d: number, e: number) => void;
 export const wasmroom_decrypt_envelope_verified_json: (a: number, b: number, c: number, d: number, e: number) => void;
 export const wasmroom_decrypt_file_chunk_bytes: (a: number, b: number, c: number, d: number) => void;
