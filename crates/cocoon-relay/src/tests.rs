@@ -731,3 +731,164 @@ async fn red_team_dos_cswsh_subscribe_hijack_and_kicked_member_revocation_blocke
 
     relay.shutdown().await;
 }
+
+#[tokio::test]
+async fn p0_egress_amplification_subscribe_atomicity_and_dual_ip_rate_limit() {
+    use crate::state::{generate_reconnect_token, ip_rate_key, RelayState};
+    use std::net::IpAddr;
+
+    // 1. A-3: generate_reconnect_token produces valid high-entropy 64-char hex, never all-zeros
+    let tok1 = generate_reconnect_token().unwrap();
+    let tok2 = generate_reconnect_token().unwrap();
+    assert_eq!(tok1.len(), 64);
+    assert_ne!(tok1, "0".repeat(64));
+    assert_ne!(tok1, tok2);
+
+    // 2. A-4: IPv6 /64 prefix grouping collapses rotating /128 addresses under one aggregate bucket
+    let v6_a: IpAddr = "2001:db8:abcd:1234::1".parse().unwrap();
+    let v6_b: IpAddr = "2001:db8:abcd:1234::ffff".parse().unwrap();
+    let v6_c: IpAddr = "2001:db8:abcd:9999::1".parse().unwrap();
+    assert_eq!(ip_rate_key(v6_a), ip_rate_key(v6_b));
+    assert_ne!(ip_rate_key(v6_a), ip_rate_key(v6_c));
+
+    let mut unit_cfg = RelayConfig::default();
+    unit_cfg.ip_rate_per_sec = 2.0;
+    unit_cfg.ip_rate_burst = 2.0;
+    let mut unit_state = RelayState::new(unit_cfg);
+    assert!(unit_state.allow_ip_frame(v6_a, false, 10.0));
+    assert!(unit_state.allow_ip_frame(v6_b, false, 10.0)); // same /64 consumes 2nd burst token
+    assert!(
+        !unit_state.allow_ip_frame(v6_b, false, 10.0),
+        "3rd frame across rotating IPv6 /128 in same /64 must be rate-limited"
+    );
+
+    // 3. A-2 + A-1 live relay test: SubscribeRoom capacity check does not corrupt grant on reject,
+    // and per-room aggregate egress ceiling throttles broadcast amplification floods
+    let mut cfg = RelayConfig::default();
+    cfg.max_room_members = 2;
+    cfg.max_room_egress_bytes_per_sec = 4 * 1024; // tight 4 KiB/s ceiling to trigger A-1 cleanly
+    let relay = start_relay_server(RelayServerOptions {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        static_dir: None,
+        tee_report_path: None,
+        config: cfg,
+        sweep_interval_ms: 500,
+    })
+    .await
+    .unwrap();
+
+    let (ws_h, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (mut h_tx, mut h_rx) = ws_h.split();
+    let _ = next_server_frame(&mut h_rx).await;
+
+    let rt = "7".repeat(64);
+    let inv = "8".repeat(64);
+    let exp = now_ms() + 600_000;
+    send_client_frame(
+        &mut h_tx,
+        &ClientFrame::CreateRoom {
+            routing_token: rt.clone(),
+            expires_at_ms: exp,
+            invite_auth_token: inv.clone(),
+            invite_single_use: false,
+            invite_expires_at_ms: exp,
+        },
+    )
+    .await;
+    let _ = next_server_frame(&mut h_rx).await; // RoomReady
+
+    // Guest A joins (occupies slot 2/2)
+    let (ws_a, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (mut a_tx, mut a_rx) = ws_a.split();
+    let _ = next_server_frame(&mut a_rx).await;
+    send_client_frame(
+        &mut a_tx,
+        &ClientFrame::JoinRequest {
+            routing_token: rt.clone(),
+            invite_auth_token: inv.clone(),
+            sealed_join_blob: to_raw_value(&serde_json::json!({ "g": "a" })).unwrap(),
+        },
+    )
+    .await;
+    let a_token = match next_server_frame(&mut a_rx).await {
+        ServerFrame::RoomReady {
+            reconnect_token: Some(t),
+            ..
+        } => t,
+        other => panic!("expected RoomReady, got {other:?}"),
+    };
+    let _ = next_server_frame(&mut a_rx).await; // SlotCount
+
+    // Guest A disconnects cleanly, Guest B fills slot 2/2, then Guest A attempts SubscribeRoom
+    // while room is FULL -> MUST reject with room_full WITHOUT corrupting B or A's grant!
+    drop(a_tx);
+    drop(a_rx);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let (ws_b, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (mut b_tx, mut b_rx) = ws_b.split();
+    let _ = next_server_frame(&mut b_rx).await;
+    send_client_frame(
+        &mut b_tx,
+        &ClientFrame::JoinRequest {
+            routing_token: rt.clone(),
+            invite_auth_token: inv,
+            sealed_join_blob: to_raw_value(&serde_json::json!({ "g": "b" })).unwrap(),
+        },
+    )
+    .await;
+    let _ = next_server_frame(&mut b_rx).await; // RoomReady
+    let _ = next_server_frame(&mut b_rx).await; // SlotCount
+
+    let (ws_a2, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (mut a2_tx, mut a2_rx) = ws_a2.split();
+    let _ = next_server_frame(&mut a2_rx).await;
+    send_client_frame(
+        &mut a2_tx,
+        &ClientFrame::SubscribeRoom {
+            routing_token: rt.clone(),
+            reconnect_token: a_token,
+        },
+    )
+    .await;
+    match next_server_frame(&mut a2_rx).await {
+        ServerFrame::Err { code, .. } => assert_eq!(code, "room_full"),
+        other => panic!("expected room_full, got {other:?}"),
+    }
+
+    // Now test A-1: Host sends oversized broadcast burst exceeding 4 KiB/s room egress ceiling
+    let big_blob = to_raw_value(&serde_json::json!({ "pad": "x".repeat(3_000) })).unwrap();
+    send_client_frame(
+        &mut h_tx,
+        &ClientFrame::RoomMsg {
+            routing_token: rt.clone(),
+            envelope: big_blob.clone(),
+        },
+    )
+    .await;
+    // 2nd 3 KiB message in same second pushes room egress > 4 KiB/s -> throttled!
+    send_client_frame(
+        &mut h_tx,
+        &ClientFrame::RoomMsg {
+            routing_token: rt,
+            envelope: big_blob,
+        },
+    )
+    .await;
+
+    let mut saw_throttle = false;
+    for _ in 0..8 {
+        if let ServerFrame::Err { code, .. } = next_server_frame(&mut h_rx).await {
+            if code == "room_egress_throttled" {
+                saw_throttle = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_throttle, "room broadcast amplification flood must trip room_egress_throttled");
+    let metrics = relay.metrics().await;
+    assert!(metrics.room_egress_bytes >= 3_000);
+    assert!(metrics.room_egress_throttles >= 1);
+
+    relay.shutdown().await;
+}

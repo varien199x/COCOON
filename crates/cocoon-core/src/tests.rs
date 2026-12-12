@@ -1214,3 +1214,125 @@ fn signed_release_manifest_ml_dsa87_verification_and_path_traversal_rejection() 
     assert!(validate_manifest_path("client/./index.html").is_err());
     assert!(validate_manifest_path("client/assets/index.js").is_ok());
 }
+
+#[test]
+fn b1_transcript_injectivity_b3_commit_dag_replay_and_c1_panic_freedom() {
+    use crate::archive::{open_archive, EncryptedArchive};
+    use crate::padding::unpad_plaintext;
+    use crate::primitives::TranscriptBuilder;
+    use crate::transfer::{EncryptedFileChunk, FileTransferReceiver};
+    use std::collections::HashSet;
+
+    // B-1: Length-prefixed TranscriptBuilder injectivity across shifted-boundary tuples
+    let mut digests = HashSet::new();
+    let payloads: &[&[u8]] = &[b"", b"a", b"ab", b"b", b"\x00", b"\x00\x00", b"cocoon"];
+    for &a in payloads {
+        for &b in payloads {
+            for &c in payloads {
+                let mut tb = TranscriptBuilder::new(b"cocoon/v4/hybrid-kem-combiner");
+                tb.push_bytes(a).push_bytes(b).push_bytes(c);
+                let h = tb.hash_sha384();
+                assert!(
+                    digests.insert(h),
+                    "TranscriptBuilder framing collision for ({a:?}, {b:?}, {c:?})"
+                );
+            }
+        }
+    }
+    assert_eq!(digests.len(), payloads.len().pow(3));
+
+    // B-3: Adversarial commit-DAG replay & interleaved stale-epoch state-machine verification
+    let now = 1_797_100_000_000u64;
+    let (mut host, _init, inv) =
+        RoomSession::create("DAG Test", Some("Host"), 3_600_000, false, now).unwrap();
+    let (bob_pending, _bob_kp, bob_blob) =
+        RoomSession::prepare_join(&inv, Some("Bob"), now + 1).unwrap();
+    let bob_pkg = host.unwrap_join_request(&bob_blob, now + 2).unwrap();
+    let commit_e2 = host.add_member(&bob_pkg, None, now + 3).unwrap();
+    let mut bob = bob_pending.complete_join(&commit_e2, now + 4).unwrap();
+
+    // Advance to epoch 3 and epoch 4
+    let commit_e3 = host.rekey_room(now + 10).unwrap();
+    bob.apply_commit(&commit_e3, now + 11).unwrap();
+    let commit_e4 = host.rekey_room(now + 20).unwrap();
+    bob.apply_commit(&commit_e4, now + 21).unwrap();
+    let hash_e4 = bob.snapshot().transcript_hash_hex.clone();
+
+    // Malicious relay replays valid stale epoch-2 & epoch-3 commits interleaved with epoch-4 traffic
+    assert!(bob.apply_commit(&commit_e2, now + 22).is_err());
+    assert!(bob.apply_commit(&commit_e3, now + 23).is_err());
+    assert!(bob.apply_commit(&commit_e4, now + 24).is_err()); // duplicate current epoch
+    assert_eq!(bob.epoch(), 4, "replayed commits must never rewind epoch");
+    assert_eq!(
+        bob.snapshot().transcript_hash_hex,
+        hash_e4,
+        "replayed commits must never mutate transcript hash"
+    );
+
+    // Skipping an epoch (epoch 6 while Bob is at epoch 4) fails closed without mutating state
+    let _commit_e5 = host.rekey_room(now + 30).unwrap();
+    let commit_e6 = host.rekey_room(now + 40).unwrap();
+    assert!(bob.apply_commit(&commit_e6, now + 41).is_err());
+    assert_eq!(bob.epoch(), 4);
+
+    // C-1: Panic-freedom fuzz sweep across untrusted parsers & boundary chunk indices
+    let malformed_inputs = [
+        "",
+        "{}",
+        "null",
+        "[]",
+        "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+        "#room=AAAA",
+        "https://example.invalid/#room=!!!invalid-base64!!!",
+        "{\"format\":\"cocoon-archive-v4\",\"v\":4}",
+    ];
+    for sample in malformed_inputs {
+        let _ = InviteCapability::decode_fragment_token(sample);
+        if let Ok(arch) = serde_json::from_str::<EncryptedArchive>(sample) {
+            let _ = open_archive(&arch, "password123");
+        }
+    }
+    for len in [0usize, 1, 2, 3, 4, 7, 15, 32] {
+        let zeros = vec![0u8; len];
+        let ones = vec![0xffu8; len];
+        let _ = unpad_plaintext(&zeros);
+        let _ = unpad_plaintext(&ones);
+    }
+
+    // Boundary FileTransferReceiver indices (0, u64::MAX, empty ciphertext) must return Err, never panic
+    let room_id = [0x42u8; 16];
+    let key = [0x99u8; 32];
+    assert!(FileTransferReceiver::new(
+        "t1".into(),
+        room_id,
+        1,
+        "sender".into(),
+        "empty.bin",
+        0,
+        65536,
+        0,
+        key
+    )
+    .is_err());
+    let mut rx = FileTransferReceiver::new(
+        "t1".into(),
+        room_id,
+        1,
+        "sender".into(),
+        "test.bin",
+        1024,
+        65536,
+        1,
+        key,
+    )
+    .unwrap();
+    let bad_chunk_max = EncryptedFileChunk {
+        v: PROTOCOL_VERSION,
+        transfer_id: "t1".into(),
+        chunk_index: u64::MAX,
+        is_final: true,
+        nonce_b64: b64_encode(&[0u8; 24]),
+        ct_b64: b64_encode(&[0u8; 32]),
+    };
+    assert!(rx.decrypt_chunk(&bad_chunk_max).is_err());
+}

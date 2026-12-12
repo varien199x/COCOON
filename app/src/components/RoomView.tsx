@@ -7,6 +7,7 @@ import {
 } from '../engine/session';
 import type { RoomAttachment, RoomMemberPublic, SafetyNumber } from '../engine/wasm';
 import {
+  AlertIcon,
   CloseIcon,
   CocoonArchMark,
   DownloadIcon,
@@ -59,6 +60,21 @@ function isSafeExternalUrl(raw: string): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+function inspectExternalUrl(raw: string): { isHomograph: boolean; asciiHost: string } {
+  if (raw.toLowerCase().startsWith('magnet:')) {
+    return { isHomograph: false, asciiHost: '' };
+  }
+  try {
+    const parsed = new URL(raw);
+    const asciiHost = parsed.hostname;
+    const isHomograph =
+      asciiHost.toLowerCase().includes('xn--') || /[^\x20-\x7E]/.test(raw);
+    return { isHomograph, asciiHost };
+  } catch {
+    return { isHomograph: false, asciiHost: '' };
   }
 }
 
@@ -813,54 +829,66 @@ export function RoomView(props: RoomViewProps) {
         {props.advancedOpen && props.advancedDrawer}
       </div>
 
-      {confirmExternalUrl && (
-        <div className="scrim" onClick={() => setConfirmExternalUrl(null)}>
-          <section
-            className="dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="ext-link-dlg-title"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <header>
-              <h2 className="h2" id="ext-link-dlg-title">
-                Open this link outside COCOON?
-              </h2>
-              <button
-                type="button"
-                className="btn btn--icon btn--quiet"
-                onClick={() => setConfirmExternalUrl(null)}
-                aria-label="Close"
-              >
-                <CloseIcon />
-              </button>
-            </header>
-            <p className="box data">{confirmExternalUrl}</p>
-            <p className="muted">
-              External links and BitTorrent magnet links are outside COCOON&apos;s encryption and
-              privacy boundary. Nothing is opened or fetched until you confirm.
-            </p>
-            <footer>
-              <button
-                type="button"
-                className="btn btn--lg"
-                onClick={() => setConfirmExternalUrl(null)}
-              >
-                Cancel
-              </button>
-              <a
-                href={confirmExternalUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="btn btn--primary btn--lg"
-                onClick={() => setConfirmExternalUrl(null)}
-              >
-                Open externally
-              </a>
-            </footer>
-          </section>
-        </div>
-      )}
+      {confirmExternalUrl && (() => {
+        const urlInfo = inspectExternalUrl(confirmExternalUrl);
+        return (
+          <div className="scrim" onClick={() => setConfirmExternalUrl(null)}>
+            <section
+              className="dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="ext-link-dlg-title"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <header>
+                <h2 className="h2" id="ext-link-dlg-title">
+                  Open this link outside COCOON?
+                </h2>
+                <button
+                  type="button"
+                  className="btn btn--icon btn--quiet"
+                  onClick={() => setConfirmExternalUrl(null)}
+                  aria-label="Close"
+                >
+                  <CloseIcon />
+                </button>
+              </header>
+              {urlInfo.isHomograph && (
+                <p className="callout callout--warn" role="alert">
+                  <AlertIcon />
+                  <span>
+                    Punycode / internationalized domain detected ({urlInfo.asciiHost}). Visually
+                    similar non-ASCII characters can spoof trusted websites.
+                  </span>
+                </p>
+              )}
+              <p className="box data">{confirmExternalUrl}</p>
+              <p className="muted">
+                External links and BitTorrent magnet links are outside COCOON&apos;s encryption and
+                privacy boundary. Nothing is opened or fetched until you confirm.
+              </p>
+              <footer>
+                <button
+                  type="button"
+                  className="btn btn--lg"
+                  onClick={() => setConfirmExternalUrl(null)}
+                >
+                  Cancel
+                </button>
+                <a
+                  href={confirmExternalUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn btn--primary btn--lg"
+                  onClick={() => setConfirmExternalUrl(null)}
+                >
+                  Open externally
+                </a>
+              </footer>
+            </section>
+          </div>
+        );
+      })()}
     </>
   );
 }

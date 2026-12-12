@@ -453,15 +453,17 @@ async fn handle_socket(socket: WebSocket, client_ip: std::net::IpAddr, ctx: Arc<
                         let now_s = now_ms() as f64 / 1000.0;
                         match ClientFrame::parse_json(&text) {
                             Ok(parsed) => {
-                                let allowed = match &parsed {
-                                    ClientFrame::RoomChunk { .. } => chunk_bucket.allow(
+                                let is_chunk = matches!(&parsed, ClientFrame::RoomChunk { .. });
+                                let allowed_conn = if is_chunk {
+                                    chunk_bucket.allow(
                                         DEFAULT_CHUNK_RATE_PER_SEC,
                                         DEFAULT_CHUNK_RATE_BURST,
                                         now_s,
-                                    ),
-                                    _ => chat_bucket.allow(rate_per_sec, rate_burst, now_s),
+                                    )
+                                } else {
+                                    chat_bucket.allow(rate_per_sec, rate_burst, now_s)
                                 };
-                                if !allowed {
+                                if !allowed_conn {
                                     let _ = tx.try_send(
                                         serde_json::to_string(&ServerFrame::Err {
                                             code: "rate_limited".into(),
@@ -472,6 +474,16 @@ async fn handle_socket(socket: WebSocket, client_ip: std::net::IpAddr, ctx: Arc<
                                     continue;
                                 }
                                 let mut guard = ctx.state.lock().await;
+                                if !guard.allow_ip_frame(client_ip, is_chunk, now_s) {
+                                    let _ = tx.try_send(
+                                        serde_json::to_string(&ServerFrame::Err {
+                                            code: "rate_limited".into(),
+                                            error: "source aggregate rate limit exceeded".into(),
+                                        })
+                                        .unwrap_or_default(),
+                                    );
+                                    continue;
+                                }
                                 guard.handle_frame(&conn_id, parsed, now_ms());
                             }
                             Err(_) => {

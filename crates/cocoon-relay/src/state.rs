@@ -17,10 +17,16 @@ pub const DEFAULT_MAX_GLOBAL_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_MAX_ROOM_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub const DEFAULT_EMPTY_ROOM_IDLE_MS: u64 = 10 * 60 * 1000;
 pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 120 * 1000;
+pub const DEFAULT_MAX_ROOM_EGRESS_BYTES_PER_SEC: usize = 24 * 1024 * 1024;
+pub const DEFAULT_ROOM_EGRESS_HYSTERESIS_MS: u64 = 5_000;
 pub const DEFAULT_RATE_PER_SEC: f64 = 30.0;
 pub const DEFAULT_RATE_BURST: f64 = 60.0;
+pub const DEFAULT_IP_RATE_PER_SEC: f64 = 120.0;
+pub const DEFAULT_IP_RATE_BURST: f64 = 240.0;
 pub const DEFAULT_CHUNK_RATE_PER_SEC: f64 = 400.0;
 pub const DEFAULT_CHUNK_RATE_BURST: f64 = 128.0;
+pub const DEFAULT_IP_CHUNK_RATE_PER_SEC: f64 = 800.0;
+pub const DEFAULT_IP_CHUNK_RATE_BURST: f64 = 256.0;
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -47,8 +53,11 @@ pub struct RelayConfig {
     pub max_global_queue_bytes: usize,
     pub empty_room_idle_ms: u64,
     pub idle_timeout_ms: u64,
+    pub max_room_egress_bytes_per_sec: usize,
     pub rate_per_sec: f64,
     pub rate_burst: f64,
+    pub ip_rate_per_sec: f64,
+    pub ip_rate_burst: f64,
     pub allowed_origins: Vec<String>,
     /// Only trust X-Forwarded-For / X-Real-IP when peer socket is loopback (e.g. Caddy on VPS).
     /// Disabled by default so directly exposed relays never trust spoofed proxy headers.
@@ -68,8 +77,11 @@ impl Default for RelayConfig {
             max_global_queue_bytes: DEFAULT_MAX_GLOBAL_QUEUE_BYTES,
             empty_room_idle_ms: DEFAULT_EMPTY_ROOM_IDLE_MS,
             idle_timeout_ms: DEFAULT_IDLE_TIMEOUT_MS,
+            max_room_egress_bytes_per_sec: DEFAULT_MAX_ROOM_EGRESS_BYTES_PER_SEC,
             rate_per_sec: DEFAULT_RATE_PER_SEC,
             rate_burst: DEFAULT_RATE_BURST,
+            ip_rate_per_sec: DEFAULT_IP_RATE_PER_SEC,
+            ip_rate_burst: DEFAULT_IP_RATE_BURST,
             allowed_origins: Vec::new(),
             trust_loopback_proxy: false,
         }
@@ -307,12 +319,15 @@ pub struct OpaqueRoom {
     pub members: HashSet<String>,
     pub invites: HashMap<String, InviteSlot>,
     pub reconnect_tokens: HashMap<String, ReconnectGrant>,
+    egress_window_start_ms: u64,
+    egress_window_bytes: usize,
+    throttled_until_ms: u64,
     queued: VecDeque<QueuedCiphertext>,
     queued_bytes: usize,
 }
 
 impl OpaqueRoom {
-    fn new(host_conn_id: String, creator_ip: Option<IpAddr>, expires_at_ms: u64) -> Self {
+    fn new(host_conn_id: String, creator_ip: Option<IpAddr>, expires_at_ms: u64, now: u64) -> Self {
         let mut members = HashSet::new();
         members.insert(host_conn_id.clone());
         Self {
@@ -323,16 +338,54 @@ impl OpaqueRoom {
             members,
             invites: HashMap::new(),
             reconnect_tokens: HashMap::new(),
+            egress_window_start_ms: now,
+            egress_window_bytes: 0,
+            throttled_until_ms: 0,
             queued: VecDeque::new(),
             queued_bytes: 0,
         }
     }
+
+    /// Sliding-window per-room aggregate egress budget with 10x hysteresis demotion
+    /// to prevent single rogue members from turning 64-peer rooms into broadcast amplifiers.
+    fn try_consume_egress(&mut self, bytes: usize, ceiling_bytes_per_sec: usize, now: u64) -> bool {
+        if now.saturating_sub(self.egress_window_start_ms) >= 1_000 {
+            self.egress_window_start_ms = now;
+            self.egress_window_bytes = 0;
+        }
+        let effective_ceiling = if now < self.throttled_until_ms {
+            (ceiling_bytes_per_sec / 10).max(64 * 1024)
+        } else {
+            ceiling_bytes_per_sec
+        };
+        if self.egress_window_bytes.saturating_add(bytes) > effective_ceiling {
+            self.throttled_until_ms = now.saturating_add(DEFAULT_ROOM_EGRESS_HYSTERESIS_MS);
+            return false;
+        }
+        self.egress_window_bytes = self.egress_window_bytes.saturating_add(bytes);
+        true
+    }
 }
 
-fn generate_reconnect_token() -> String {
+/// Fail-closed CSPRNG token minting — NEVER falls back to predictable zeros.
+pub fn generate_reconnect_token() -> Result<String, &'static str> {
     cocoon_core::primitives::random_bytes::<32>()
         .map(hex::encode)
-        .unwrap_or_else(|_| "0".repeat(64))
+        .map_err(|_| "cryptographic entropy unavailable")
+}
+
+/// Groups IPv4 by exact host address and IPv6 by /64 prefix for aggregate rate-limiting.
+pub fn ip_rate_key(ip: IpAddr) -> [u8; 8] {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            [0, 0, 0, 0, o[0], o[1], o[2], o[3]]
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.octets();
+            [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]
+        }
+    }
 }
 
 pub struct TokenBucket {
@@ -369,6 +422,8 @@ pub struct RelayMetrics {
     pub relayed_commits: u64,
     pub relayed_messages: u64,
     pub relayed_chunks: u64,
+    pub room_egress_bytes: u64,
+    pub room_egress_throttles: u64,
     pub chunk_backpressure_drops: u64,
     pub expired_rooms_purged: u64,
     pub rejected_frames: u64,
@@ -379,6 +434,8 @@ pub struct RelayState {
     connections: HashMap<String, mpsc::Sender<String>>,
     ip_counts: HashMap<IpAddr, usize>,
     ip_room_counts: HashMap<IpAddr, usize>,
+    ip_chat_buckets: HashMap<[u8; 8], TokenBucket>,
+    ip_chunk_buckets: HashMap<[u8; 8], TokenBucket>,
     conn_ips: HashMap<String, IpAddr>,
     conn_rooms: HashMap<String, HashSet<String>>,
     rooms: HashMap<String, OpaqueRoom>,
@@ -393,11 +450,34 @@ impl RelayState {
             connections: HashMap::new(),
             ip_counts: HashMap::new(),
             ip_room_counts: HashMap::new(),
+            ip_chat_buckets: HashMap::new(),
+            ip_chunk_buckets: HashMap::new(),
             conn_ips: HashMap::new(),
             conn_rooms: HashMap::new(),
             rooms: HashMap::new(),
             total_queued_bytes: 0,
             metrics: RelayMetrics::default(),
+        }
+    }
+
+    /// Dual-key aggregate rate check per IPv4 address / IPv6 /64 prefix so opening 32 sockets
+    /// from one source cannot multiply relay rate budgets 32x.
+    pub fn allow_ip_frame(&mut self, ip: IpAddr, is_chunk: bool, now_s: f64) -> bool {
+        let key = ip_rate_key(ip);
+        if is_chunk {
+            let bucket = self
+                .ip_chunk_buckets
+                .entry(key)
+                .or_insert_with(|| TokenBucket::new(DEFAULT_IP_CHUNK_RATE_BURST, now_s));
+            bucket.allow(DEFAULT_IP_CHUNK_RATE_PER_SEC, DEFAULT_IP_CHUNK_RATE_BURST, now_s)
+        } else {
+            let rate = self.config.ip_rate_per_sec;
+            let burst = self.config.ip_rate_burst;
+            let bucket = self
+                .ip_chat_buckets
+                .entry(key)
+                .or_insert_with(|| TokenBucket::new(burst, now_s));
+            bucket.allow(rate, burst, now_s)
         }
     }
 
@@ -504,6 +584,10 @@ impl RelayState {
                     self.reject(conn_id, "capacity", "relay room capacity reached");
                     return;
                 }
+                let Ok(reconnect_token) = generate_reconnect_token() else {
+                    self.reject(conn_id, "rng_error", "cryptographic entropy unavailable");
+                    return;
+                };
                 let creator_ip = self.conn_ips.get(conn_id).copied();
                 if let Some(ip) = creator_ip {
                     let count = self.ip_room_counts.get(&ip).copied().unwrap_or(0);
@@ -514,8 +598,7 @@ impl RelayState {
                     self.ip_room_counts.insert(ip, count + 1);
                 }
 
-                let reconnect_token = generate_reconnect_token();
-                let mut room = OpaqueRoom::new(conn_id.to_string(), creator_ip, expires_at_ms);
+                let mut room = OpaqueRoom::new(conn_id.to_string(), creator_ip, expires_at_ms, now);
                 room.reconnect_tokens.insert(
                     reconnect_token.clone(),
                     ReconnectGrant {
@@ -620,11 +703,14 @@ impl RelayState {
                     self.reject(conn_id, "invite_used", "single-use invitation already consumed");
                     return;
                 }
+                let Ok(reconnect_token) = generate_reconnect_token() else {
+                    self.reject(conn_id, "rng_error", "cryptographic entropy unavailable");
+                    return;
+                };
                 if inv.single_use {
                     inv.consumed = true;
                 }
 
-                let reconnect_token = generate_reconnect_token();
                 room.members.insert(conn_id.to_string());
                 room.empty_since_ms = None;
                 room.reconnect_tokens.insert(
@@ -696,22 +782,36 @@ impl RelayState {
                     self.reject(conn_id, "expired", "room has expired");
                     return;
                 }
-                let Some(grant) = room.reconnect_tokens.get_mut(&reconnect_token) else {
+                // Validate capacity BEFORE mutating grant / host_conn_id / members
+                let Some((old_conn_id, is_host)) = room
+                    .reconnect_tokens
+                    .get(&reconnect_token)
+                    .map(|g| (g.conn_id.clone(), g.is_host))
+                else {
                     self.reject(conn_id, "forbidden", "invalid or revoked reconnect capability");
                     return;
                 };
-                let old_conn_id = grant.conn_id.clone();
-                let is_host = grant.is_host;
+                let would_displace = old_conn_id != conn_id && room.members.contains(&old_conn_id);
+                let would_add = !room.members.contains(conn_id);
+                let projected_len = room
+                    .members
+                    .len()
+                    .saturating_sub(usize::from(would_displace))
+                    .saturating_add(usize::from(would_add));
+                if projected_len > self.config.max_room_members {
+                    self.reject(conn_id, "room_full", "room participant cap reached");
+                    return;
+                }
+
+                // Now commit mutations atomically
                 if old_conn_id != conn_id {
                     room.members.remove(&old_conn_id);
-                    grant.conn_id = conn_id.to_string();
+                    if let Some(grant) = room.reconnect_tokens.get_mut(&reconnect_token) {
+                        grant.conn_id = conn_id.to_string();
+                    }
                 }
                 if is_host {
                     room.host_conn_id = conn_id.to_string();
-                }
-                if room.members.len() >= self.config.max_room_members && !room.members.contains(conn_id) {
-                    self.reject(conn_id, "room_full", "room participant cap reached");
-                    return;
                 }
                 room.members.insert(conn_id.to_string());
                 room.empty_since_ms = None;
@@ -723,6 +823,11 @@ impl RelayState {
                     .filter(|q| q.expires_at_ms > now)
                     .map(|q| q.frame_json.clone())
                     .collect();
+                if would_displace {
+                    if let Some(old_set) = self.conn_rooms.get_mut(&old_conn_id) {
+                        old_set.remove(&routing_token);
+                    }
+                }
                 if let Some(set) = self.conn_rooms.get_mut(conn_id) {
                     set.insert(routing_token.clone());
                 }
@@ -852,6 +957,20 @@ impl RelayState {
                 if recipients.is_empty() {
                     self.enqueue_for_room(&routing_token, &fwd, exp);
                 } else if let Ok(json) = serde_json::to_string(&fwd) {
+                    let fanout_bytes = json.len().saturating_mul(recipients.len());
+                    let allowed = self.rooms.get_mut(&routing_token).is_some_and(|r| {
+                        r.try_consume_egress(
+                            fanout_bytes,
+                            self.config.max_room_egress_bytes_per_sec,
+                            now,
+                        )
+                    });
+                    if !allowed {
+                        self.metrics.room_egress_throttles += 1;
+                        self.reject(conn_id, "room_egress_throttled", "room bandwidth ceiling exceeded");
+                        return;
+                    }
+                    self.metrics.room_egress_bytes += fanout_bytes as u64;
                     for cid in recipients {
                         self.send_raw(&cid, &json);
                     }
@@ -896,14 +1015,28 @@ impl RelayState {
                     return;
                 }
                 let fwd = ServerFrame::RoomChunk {
-                    routing_token,
+                    routing_token: routing_token.clone(),
                     from_conn_id: conn_id.to_string(),
                     transfer_id,
                     chunk_index,
                     chunk,
                 };
                 if let Ok(json) = serde_json::to_string(&fwd) {
+                    let fanout_bytes = json.len().saturating_mul(recipients.len());
+                    let allowed = self.rooms.get_mut(&routing_token).is_some_and(|r| {
+                        r.try_consume_egress(
+                            fanout_bytes,
+                            self.config.max_room_egress_bytes_per_sec,
+                            now,
+                        )
+                    });
+                    if !allowed {
+                        self.metrics.room_egress_throttles += 1;
+                        self.metrics.chunk_backpressure_drops += recipients.len() as u64;
+                        return;
+                    }
                     self.metrics.relayed_chunks += 1;
+                    self.metrics.room_egress_bytes += fanout_bytes as u64;
                     for cid in recipients {
                         if let Some(tx) = self.connections.get(&cid) {
                             if tx.try_send(json.clone()).is_err() {
@@ -1017,6 +1150,13 @@ impl RelayState {
         }
         self.metrics.total_queued_bytes = self.total_queued_bytes;
         self.metrics.active_rooms = self.rooms.len();
+        // Bound IP rate-bucket map size so rotating scanners cannot leak memory
+        if self.ip_chat_buckets.len() > 4096 {
+            self.ip_chat_buckets.clear();
+        }
+        if self.ip_chunk_buckets.len() > 4096 {
+            self.ip_chunk_buckets.clear();
+        }
         count
     }
 

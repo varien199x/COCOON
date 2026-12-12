@@ -51,6 +51,18 @@ function sanitizeDownloadName(raw: string): string {
   return clean;
 }
 
+function assessPassphrase(p: string): { cls: string; label: string } {
+  if (p.length < 8) return { cls: 'state--err', label: 'Too short (minimum 8 characters)' };
+  const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^a-zA-Z0-9]/].filter((re) => re.test(p)).length;
+  if (p.length >= 16 && classes >= 3) {
+    return { cls: 'state--ok', label: 'Strong passphrase' };
+  }
+  if (p.length >= 12 && classes >= 2) {
+    return { cls: 'state--wait', label: 'Fair — 16+ characters or recovery secret recommended' };
+  }
+  return { cls: 'state--err', label: 'Weak — vulnerable to offline dictionary cracking; use 16+ chars or recovery secret' };
+}
+
 function downloadAttachment(att: RoomAttachment) {
   try {
     const bin = atob(att.data_b64);
@@ -265,9 +277,17 @@ export function ArchiveModal({
                   className="input"
                   value={passphrase}
                   onChange={(e) => setPassphrase(e.target.value)}
-                  placeholder="At least 8 characters"
+                  placeholder="At least 8 characters (16+ recommended)"
                   autoFocus
                 />
+                {passphrase.length > 0 && (() => {
+                  const s = assessPassphrase(passphrase);
+                  return (
+                    <p className="status">
+                      <span className={`state ${s.cls}`}>{s.label}</span>
+                    </p>
+                  );
+                })()}
               </div>
             ) : (
               <div className="field">
