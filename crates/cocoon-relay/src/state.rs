@@ -18,6 +18,7 @@ pub const DEFAULT_MAX_ROOM_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub const DEFAULT_EMPTY_ROOM_IDLE_MS: u64 = 10 * 60 * 1000;
 pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 120 * 1000;
 pub const DEFAULT_MAX_ROOM_EGRESS_BYTES_PER_SEC: usize = 24 * 1024 * 1024;
+pub const DEFAULT_MAX_ROOM_EGRESS_ABS_BYTES_PER_SEC: usize = 256 * 1024 * 1024;
 pub const DEFAULT_ROOM_EGRESS_HYSTERESIS_MS: u64 = 5_000;
 pub const DEFAULT_RATE_PER_SEC: f64 = 30.0;
 pub const DEFAULT_RATE_BURST: f64 = 60.0;
@@ -54,6 +55,9 @@ pub struct RelayConfig {
     pub empty_room_idle_ms: u64,
     pub idle_timeout_ms: u64,
     pub max_room_egress_bytes_per_sec: usize,
+    /// Absolute room egress ceiling regardless of fan-out scaling. Prevents the
+    /// per-recipient scale factor from licensing gigabit-class floods in max-size rooms.
+    pub max_room_egress_abs_bytes_per_sec: usize,
     pub rate_per_sec: f64,
     pub rate_burst: f64,
     pub ip_rate_per_sec: f64,
@@ -78,6 +82,7 @@ impl Default for RelayConfig {
             empty_room_idle_ms: DEFAULT_EMPTY_ROOM_IDLE_MS,
             idle_timeout_ms: DEFAULT_IDLE_TIMEOUT_MS,
             max_room_egress_bytes_per_sec: DEFAULT_MAX_ROOM_EGRESS_BYTES_PER_SEC,
+            max_room_egress_abs_bytes_per_sec: DEFAULT_MAX_ROOM_EGRESS_ABS_BYTES_PER_SEC,
             rate_per_sec: DEFAULT_RATE_PER_SEC,
             rate_burst: DEFAULT_RATE_BURST,
             ip_rate_per_sec: DEFAULT_IP_RATE_PER_SEC,
@@ -479,6 +484,46 @@ impl RelayState {
                 .or_insert_with(|| TokenBucket::new(burst, now_s));
             bucket.allow(rate, burst, now_s)
         }
+    }
+
+    /// Charges true wire fan-out bytes (`json_len * recipients_len`) against the room's
+    /// sliding-window egress budget.
+    ///
+    /// Single accounting path for EVERY broadcast frame type (`room_msg`, `room_chunk`,
+    /// `room_commit`) so no variant silently bypasses the ceiling. The ceiling scales with
+    /// recipient count so legitimate 256 KiB Drop chunks fanned to 63 peers aren't penalized
+    /// by a 1:1 ceiling, while clamping to `max_room_egress_abs_bytes_per_sec` so max-size
+    /// rooms cannot amplify unbounded bandwidth.
+    pub fn charge_broadcast_egress(
+        &mut self,
+        routing_token: &str,
+        json_len: usize,
+        recipients_len: usize,
+        now: u64,
+    ) -> bool {
+        if recipients_len == 0 {
+            return true;
+        }
+        let fanout_bytes = json_len.saturating_mul(recipients_len);
+        let scaled = self
+            .config
+            .max_room_egress_bytes_per_sec
+            .saturating_mul(recipients_len);
+        let ceiling = scaled.min(self.config.max_room_egress_abs_bytes_per_sec);
+        let allowed = self
+            .rooms
+            .get_mut(routing_token)
+            .is_some_and(|r| r.try_consume_egress(fanout_bytes, ceiling, now));
+        if allowed {
+            self.metrics.room_egress_bytes = self
+                .metrics
+                .room_egress_bytes
+                .saturating_add(fanout_bytes as u64);
+        } else {
+            self.metrics.room_egress_throttles =
+                self.metrics.room_egress_throttles.saturating_add(1);
+        }
+        allowed
     }
 
     pub fn try_register_conn(
@@ -886,10 +931,20 @@ impl RelayState {
                     commit,
                 };
                 self.metrics.relayed_commits += 1;
-                if let Ok(json) = serde_json::to_string(&fwd) {
-                    for cid in recipients {
-                        self.send_raw(&cid, &json);
-                    }
+                let Ok(json) = serde_json::to_string(&fwd) else {
+                    return;
+                };
+                // Gate BEFORE fan-out so rogue members spamming oversized commits cannot get
+                // free 64x amplification. Host-initiated `terminate` always proceeds so a rogue
+                // member cannot lock the Host out of shutting down a flooded room.
+                if !(terminate && is_host_conn)
+                    && !self.charge_broadcast_egress(&routing_token, json.len(), recipients.len(), now)
+                {
+                    self.reject(conn_id, "room_egress_throttled", "room bandwidth ceiling exceeded");
+                    return;
+                }
+                for cid in recipients {
+                    self.send_raw(&cid, &json);
                 }
                 if terminate && is_host_conn {
                     self.purge_room(&routing_token);
@@ -957,20 +1012,10 @@ impl RelayState {
                 if recipients.is_empty() {
                     self.enqueue_for_room(&routing_token, &fwd, exp);
                 } else if let Ok(json) = serde_json::to_string(&fwd) {
-                    let fanout_bytes = json.len().saturating_mul(recipients.len());
-                    let allowed = self.rooms.get_mut(&routing_token).is_some_and(|r| {
-                        r.try_consume_egress(
-                            fanout_bytes,
-                            self.config.max_room_egress_bytes_per_sec,
-                            now,
-                        )
-                    });
-                    if !allowed {
-                        self.metrics.room_egress_throttles += 1;
+                    if !self.charge_broadcast_egress(&routing_token, json.len(), recipients.len(), now) {
                         self.reject(conn_id, "room_egress_throttled", "room bandwidth ceiling exceeded");
                         return;
                     }
-                    self.metrics.room_egress_bytes += fanout_bytes as u64;
                     for cid in recipients {
                         self.send_raw(&cid, &json);
                     }
@@ -1022,21 +1067,16 @@ impl RelayState {
                     chunk,
                 };
                 if let Ok(json) = serde_json::to_string(&fwd) {
-                    let fanout_bytes = json.len().saturating_mul(recipients.len());
-                    let allowed = self.rooms.get_mut(&routing_token).is_some_and(|r| {
-                        r.try_consume_egress(
-                            fanout_bytes,
-                            self.config.max_room_egress_bytes_per_sec,
-                            now,
-                        )
-                    });
-                    if !allowed {
-                        self.metrics.room_egress_throttles += 1;
+                    if !self.charge_broadcast_egress(&routing_token, json.len(), recipients.len(), now) {
+                        self.reject(
+                            conn_id,
+                            "room_egress_throttled",
+                            "room bandwidth ceiling exceeded; retry pending",
+                        );
                         self.metrics.chunk_backpressure_drops += recipients.len() as u64;
                         return;
                     }
                     self.metrics.relayed_chunks += 1;
-                    self.metrics.room_egress_bytes += fanout_bytes as u64;
                     for cid in recipients {
                         if let Some(tx) = self.connections.get(&cid) {
                             if tx.try_send(json.clone()).is_err() {
@@ -1150,7 +1190,12 @@ impl RelayState {
         }
         self.metrics.total_queued_bytes = self.total_queued_bytes;
         self.metrics.active_rooms = self.rooms.len();
-        // Bound IP rate-bucket map size so rotating scanners cannot leak memory
+        // Age out idle IP rate buckets (>60s) first so legitimate/active penalty state
+        // survives scanner bursts instead of resetting via a flush-all race.
+        let now_s = now as f64 / 1000.0;
+        let idle_cutoff = now_s - 60.0;
+        self.ip_chat_buckets.retain(|_, b| b.last_sec >= idle_cutoff);
+        self.ip_chunk_buckets.retain(|_, b| b.last_sec >= idle_cutoff);
         if self.ip_chat_buckets.len() > 4096 {
             self.ip_chat_buckets.clear();
         }

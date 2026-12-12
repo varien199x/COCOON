@@ -892,3 +892,147 @@ async fn p0_egress_amplification_subscribe_atomicity_and_dual_ip_rate_limit() {
 
     relay.shutdown().await;
 }
+
+#[test]
+fn p0b_egress_ceiling_scales_with_fanout_but_is_abs_capped() {
+    use crate::state::RelayState;
+    use tokio::sync::mpsc;
+
+    let mut state = RelayState::new(RelayConfig::default());
+    let (tx, _rx) = mpsc::channel::<String>(16);
+    let ip = std::net::IpAddr::from([127, 0, 0, 1]);
+    state.try_register_conn("host-1".into(), ip, tx).unwrap();
+
+    let rt = "9".repeat(64);
+    let now = now_ms();
+    state.handle_frame(
+        "host-1",
+        ClientFrame::CreateRoom {
+            routing_token: rt.clone(),
+            expires_at_ms: now + 600_000,
+            invite_auth_token: "a".repeat(64),
+            invite_single_use: false,
+            invite_expires_at_ms: now + 600_000,
+        },
+        now,
+    );
+
+    // 256 KiB chunk fanned to 63 peers = 15.75 MiB (< 256 MiB/s abs cap): allowed
+    assert!(state.charge_broadcast_egress(&rt, 256 * 1024, 63, now));
+    assert_eq!(state.metrics.room_egress_bytes, (256 * 1024 * 63) as u64);
+
+    // Single-recipient room at 256 KiB: still allowed (well under 24 MiB/s base)
+    assert!(state.charge_broadcast_egress(&rt, 256 * 1024, 1, now));
+
+    // Hammer > 256 MiB true fan-out in one 1s window across 63 peers -> hits absolute cap
+    let mut throttled = false;
+    for _ in 0..20 {
+        if !state.charge_broadcast_egress(&rt, 256 * 1024, 63, now) {
+            throttled = true;
+            break;
+        }
+    }
+    assert!(throttled, "scaled fan-out must still hit max_room_egress_abs_bytes_per_sec");
+    assert!(state.metrics.room_egress_throttles >= 1);
+}
+
+#[tokio::test]
+async fn p0b_commit_flood_throttled_like_msg_and_preserves_room() {
+    let mut cfg = RelayConfig::default();
+    cfg.max_room_egress_bytes_per_sec = 4 * 1024;
+    let relay = start_relay_server(RelayServerOptions {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        static_dir: None,
+        tee_report_path: None,
+        config: cfg,
+        sweep_interval_ms: 500,
+    })
+    .await
+    .unwrap();
+
+    let (ws_h, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (mut h_tx, mut h_rx) = ws_h.split();
+    let _ = next_server_frame(&mut h_rx).await;
+
+    let rt = "c".repeat(64);
+    let inv = "d".repeat(64);
+    let exp = now_ms() + 600_000;
+    send_client_frame(
+        &mut h_tx,
+        &ClientFrame::CreateRoom {
+            routing_token: rt.clone(),
+            expires_at_ms: exp,
+            invite_auth_token: inv.clone(),
+            invite_single_use: false,
+            invite_expires_at_ms: exp,
+        },
+    )
+    .await;
+    let _ = next_server_frame(&mut h_rx).await;
+
+    // Join 1 guest so RoomCommit fans out
+    let (ws_g, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (mut g_tx, mut g_rx) = ws_g.split();
+    let _ = next_server_frame(&mut g_rx).await;
+    send_client_frame(
+        &mut g_tx,
+        &ClientFrame::JoinRequest {
+            routing_token: rt.clone(),
+            invite_auth_token: inv,
+            sealed_join_blob: to_raw_value(&serde_json::json!({ "g": 1 })).unwrap(),
+        },
+    )
+    .await;
+    let _ = next_server_frame(&mut g_rx).await; // RoomReady
+    let _ = next_server_frame(&mut g_rx).await; // SlotCount
+
+    // Spam oversized (~3 KiB) RoomCommit frames from guest (non-terminating) -> throttled
+    let padded_commit = to_raw_value(&serde_json::json!({ "pad": "z".repeat(3_000) })).unwrap();
+    send_client_frame(
+        &mut g_tx,
+        &ClientFrame::RoomCommit {
+            routing_token: rt.clone(),
+            commit: padded_commit.clone(),
+            target_conn_id: None,
+            terminate: false,
+            revoke_conn_id: None,
+        },
+    )
+    .await;
+    send_client_frame(
+        &mut g_tx,
+        &ClientFrame::RoomCommit {
+            routing_token: rt.clone(),
+            commit: padded_commit,
+            target_conn_id: None,
+            terminate: false,
+            revoke_conn_id: None,
+        },
+    )
+    .await;
+
+    match next_server_frame(&mut g_rx).await {
+        ServerFrame::Err { code, .. } => assert_eq!(code, "room_egress_throttled"),
+        other => panic!("expected room_egress_throttled on RoomCommit flood, got {other:?}"),
+    }
+    let metrics = relay.metrics().await;
+    assert_eq!(metrics.active_rooms, 1, "throttled non-terminate commit must preserve room");
+    assert!(metrics.room_egress_throttles >= 1);
+
+    // Host can still terminate the room even while egress is throttled
+    send_client_frame(
+        &mut h_tx,
+        &ClientFrame::RoomCommit {
+            routing_token: rt,
+            commit: to_raw_value(&serde_json::json!({ "term": true })).unwrap(),
+            target_conn_id: None,
+            terminate: true,
+            revoke_conn_id: None,
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(relay.metrics().await.active_rooms, 0);
+
+    relay.shutdown().await;
+}

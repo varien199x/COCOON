@@ -1225,6 +1225,8 @@ export class RoomSessionController {
         if (this.state.phase === 'joining') {
           this.cleanupHandles();
           this.patch({ phase: 'idle', lastError: error });
+        } else if (code === 'room_egress_throttled') {
+          this.pushSystem('Room bandwidth ceiling hit — retrying shortly.', 'warn');
         } else if (code !== 'rate_limited') {
           this.pushSystem(error, 'warn');
         }
