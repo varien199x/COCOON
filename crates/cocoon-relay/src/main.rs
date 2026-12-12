@@ -1,43 +1,13 @@
 use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
-use cocoon_relay::state::RelayConfig;
+use cocoon_core::signing::generate_release_signing_key;
+use cocoon_relay::state::{now_ms, RelayConfig};
+use cocoon_relay::verify::{
+    sign_portable_directory, verify_checksums_only, verify_signed_portable_release,
+};
 use cocoon_relay::{start_relay_server, RelayServerOptions};
-use sha2::{Digest, Sha256};
-
-fn verify_portable_checksums(base_dir: &Path) -> Result<usize, String> {
-    let manifest = base_dir.join("SHA256SUMS.txt");
-    let raw = std::fs::read_to_string(&manifest)
-        .map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
-    let mut verified = 0usize;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some((expected_hex, rel)) = trimmed.split_once("  ") else {
-            return Err(format!("malformed checksum line: {trimmed}"));
-        };
-        if rel.contains("..") || rel.starts_with('/') || rel.starts_with('\\') {
-            return Err(format!("unsafe path in SHA256SUMS.txt: {rel}"));
-        }
-        let target = base_dir.join(rel);
-        let bytes = std::fs::read(&target)
-            .map_err(|e| format!("missing packaged file {rel}: {e}"))?;
-        let actual_hex = hex::encode(Sha256::digest(&bytes));
-        if !actual_hex.eq_ignore_ascii_case(expected_hex) {
-            return Err(format!(
-                "SHA-256 mismatch on {rel} (expected {expected_hex}, got {actual_hex})"
-            ));
-        }
-        verified += 1;
-    }
-    if verified == 0 {
-        return Err("SHA256SUMS.txt contained no file entries".into());
-    }
-    Ok(verified)
-}
 
 fn pick_available_port(host: IpAddr, preferred: u16, auto_fallback: bool) -> u16 {
     if StdTcpListener::bind(SocketAddr::from((host, preferred))).is_ok() {
@@ -57,9 +27,7 @@ fn pick_available_port(host: IpAddr, preferred: u16, auto_fallback: bool) -> u16
 
 fn open_system_browser(url: &str) {
     #[cfg(target_os = "windows")]
-    let _ = Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .spawn();
+    let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
 
     #[cfg(target_os = "macos")]
     let _ = Command::new("open").arg(url).spawn();
@@ -68,27 +36,147 @@ fn open_system_browser(url: &str) {
     let _ = Command::new("xdg-open").arg(url).spawn();
 }
 
+fn arg_value(args: &[String], flag: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+fn read_key_material(path_or_b64: &str) -> Result<String, String> {
+    let p = PathBuf::from(path_or_b64);
+    if p.is_file() {
+        std::fs::read_to_string(&p)
+            .map(|s| s.trim().to_string())
+            .map_err(|e| format!("cannot read key file {}: {e}", p.display()))
+    } else {
+        Ok(path_or_b64.trim().to_string())
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+
+    // Offline release keygen: cocoon-relay --keygen-release <seed.key> <pub.key>
+    if let Some(pos) = args.iter().position(|a| a == "--keygen-release") {
+        let (Some(seed_out), Some(pub_out)) = (args.get(pos + 1), args.get(pos + 2)) else {
+            eprintln!("Usage: cocoon-relay --keygen-release <seed_out_path> <pub_out_path>");
+            std::process::exit(2);
+        };
+        match generate_release_signing_key() {
+            Ok((seed_b64, pub_b64, key_id)) => {
+                if let Err(e) = std::fs::write(seed_out, format!("{seed_b64}\n")) {
+                    eprintln!("Failed writing signing seed: {e}");
+                    std::process::exit(2);
+                }
+                if let Err(e) = std::fs::write(pub_out, format!("{pub_b64}\n")) {
+                    eprintln!("Failed writing public verification key: {e}");
+                    std::process::exit(2);
+                }
+                println!("[cocoon] Generated offline ML-DSA-87 release signing keypair (key_id={key_id}).");
+                println!("  Private seed (keep OFFLINE): {seed_out}");
+                println!("  Public verification key    : {pub_out}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("Keygen failed: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    // Offline release signing: cocoon-relay --sign-release <bundle_dir> <seed.key> [target]
+    if let Some(pos) = args.iter().position(|a| a == "--sign-release") {
+        let (Some(dir), Some(seed_arg)) = (args.get(pos + 1), args.get(pos + 2)) else {
+            eprintln!("Usage: cocoon-relay --sign-release <bundle_dir> <seed_path_or_b64> [target]");
+            std::process::exit(2);
+        };
+        let target = args
+            .get(pos + 3)
+            .cloned()
+            .unwrap_or_else(|| format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS));
+        let seed_b64 = match read_key_material(seed_arg) {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        };
+        match sign_portable_directory(
+            &PathBuf::from(dir),
+            &seed_b64,
+            env!("CARGO_PKG_VERSION"),
+            &target,
+            now_ms(),
+        ) {
+            Ok(signed) => {
+                println!(
+                    "[cocoon] Signed RELEASE-MANIFEST.sig.json ({} files, key_id={}, target={}).",
+                    signed.manifest.files.len(),
+                    signed.manifest.signing_key_id,
+                    signed.manifest.target
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("[cocoon] Signing failed: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
+
     let verify_flag = args.iter().any(|a| a == "--verify");
+    let verify_key_arg = arg_value(&args, "--verify-key")
+        .or_else(|| std::env::var("COCOON_RELEASE_PUBKEY_B64").ok())
+        .filter(|s| !s.trim().is_empty());
+    let verify_only = args.iter().any(|a| a == "--verify-only");
     let open_flag = args.iter().any(|a| a == "--open")
         || std::env::var("COCOON_OPEN_BROWSER").ok().as_deref() == Some("1");
     let no_browser = args.iter().any(|a| a == "--no-browser")
         || std::env::var("COCOON_NO_BROWSER").ok().as_deref() == Some("1");
     let network_flag = args.iter().any(|a| a == "--network");
 
-    if verify_flag {
-        let base_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("."));
-        match verify_portable_checksums(&base_dir) {
-            Ok(n) => println!("[cocoon] Integrity check passed ({n} packaged files verified against SHA256SUMS.txt)."),
+    if verify_flag || verify_key_arg.is_some() || verify_only {
+        let base_dir = arg_value(&args, "--bundle-dir")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(PathBuf::from))
+                    .unwrap_or_else(|| PathBuf::from("."))
+            });
+
+        let result = if let Some(ref key_src) = verify_key_arg {
+            match read_key_material(key_src) {
+                Ok(pub_b64) => verify_signed_portable_release(&base_dir, &pub_b64),
+                Err(e) => Err(e),
+            }
+        } else {
+            verify_checksums_only(&base_dir)
+        };
+
+        match result {
+            Ok(rep) if rep.signed_authentic => {
+                println!(
+                    "[cocoon] AUTHENTIC RELEASE VERIFIED (ML-DSA-87 key_id={}, {} files checked, zero unexpected executables).",
+                    rep.signing_key_id.unwrap_or_default(),
+                    rep.verified_files
+                );
+            }
+            Ok(rep) => {
+                println!(
+                    "[cocoon] Checksum check passed ({} files verified against SHA256SUMS.txt; supply --verify-key <pub.key> to verify ML-DSA-87 release authenticity).",
+                    rep.verified_files
+                );
+            }
             Err(err) => {
                 eprintln!("[cocoon] INTEGRITY CHECK FAILED: {err}");
                 std::process::exit(2);
             }
+        }
+        if verify_only {
+            return;
         }
     }
 
@@ -138,6 +226,8 @@ async fn main() {
 
     let mut config = RelayConfig::default();
     config.allowed_origins = allowed_origins;
+    config.trust_loopback_proxy =
+        std::env::var("COCOON_TRUST_LOOPBACK_PROXY").ok().as_deref() == Some("1");
 
     let opts = RelayServerOptions {
         bind_addr: SocketAddr::from((host, port)),

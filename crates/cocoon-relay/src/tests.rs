@@ -332,3 +332,42 @@ async fn adversarial_relay_enforces_ip_limits_malformed_frames_active_ttl_and_cs
 
     relay.shutdown().await;
 }
+
+#[test]
+fn signed_portable_release_verification_detects_tampering_and_unexpected_executables() {
+    use crate::verify::{sign_portable_directory, verify_signed_portable_release};
+    use cocoon_core::signing::generate_release_signing_key;
+
+    let tmp = std::env::temp_dir().join(format!("cocoon-release-test-{}", now_ms()));
+    let client_dir = tmp.join("client");
+    std::fs::create_dir_all(&client_dir).unwrap();
+    std::fs::write(tmp.join("cocoon-relay.exe"), b"fake-binary-bytes").unwrap();
+    std::fs::write(client_dir.join("index.html"), b"<html>ok</html>").unwrap();
+    std::fs::write(client_dir.join("app.js"), b"console.log('ok')").unwrap();
+
+    let (seed_b64, pub_b64, key_id) = generate_release_signing_key().unwrap();
+    let (_other_seed, other_pub_b64, _) = generate_release_signing_key().unwrap();
+
+    // 1. Offline sign & verify with independent public key -> PASS
+    sign_portable_directory(&tmp, &seed_b64, "4.0.0", "test-target", now_ms()).unwrap();
+    let rep = verify_signed_portable_release(&tmp, &pub_b64).unwrap();
+    assert!(rep.signed_authentic);
+    assert_eq!(rep.verified_files, 3);
+    assert_eq!(rep.signing_key_id.as_deref(), Some(key_id.as_str()));
+
+    // 2. Wrong independent public key -> FAIL CLOSED
+    assert!(verify_signed_portable_release(&tmp, &other_pub_b64).is_err());
+
+    // 3. Inject unexpected unsigned executable script into bundle -> FAIL CLOSED
+    let rogue_js = client_dir.join("injected.js");
+    std::fs::write(&rogue_js, b"evil()").unwrap();
+    let err = verify_signed_portable_release(&tmp, &pub_b64).unwrap_err();
+    assert!(err.contains("unexpected unsigned executable"), "got: {err}");
+    std::fs::remove_file(&rogue_js).unwrap();
+
+    // 4. Modify packaged file content -> FAIL CLOSED
+    std::fs::write(client_dir.join("index.html"), b"<html>tampered</html>").unwrap();
+    assert!(verify_signed_portable_release(&tmp, &pub_b64).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

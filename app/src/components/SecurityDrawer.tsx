@@ -1,41 +1,25 @@
-import React, { useRef, useState } from 'react';
+import React, { useState } from 'react';
 import type { SessionState } from '../engine/session';
 import type { PrivacyMode } from '../engine/transport';
-import {
-  chunkLoraSlipWasm,
-  WasmLoraBridgeCodec,
-  type AttestationVerification,
-  type SafetyNumber,
-} from '../engine/wasm';
+import type { AttestationVerification, SafetyNumber } from '../engine/wasm';
 import {
   AlertIcon,
-  CheckIcon,
   CloseIcon,
   CpuIcon,
   DownloadIcon,
   PackageIcon,
-  RadioIcon,
   RefreshIcon,
-  ShieldCheckIcon,
   TerminalIcon,
   UploadIcon,
 } from './Icons';
-
-interface SerialPortLike {
-  open(options: { baudRate: number }): Promise<void>;
-  close(): Promise<void>;
-  writable: WritableStream<Uint8Array> | null;
-}
 
 interface SecurityDrawerProps {
   state: SessionState;
   selectedPeerSafety: { name: string; safety: SafetyNumber } | null;
   onClose: () => void;
   onRekeyRoom: () => void;
-  onRunSelfTest: () => void;
   onResetRelayPin: () => void;
   onChangePrivacyMode: (mode: PrivacyMode) => void;
-  onSimulateLora: () => void;
   onImportSneakernet: (raw: string) => void;
   onClearWireTap: () => void;
 }
@@ -59,57 +43,14 @@ function trustBadge(att: AttestationVerification | null): { cls: string; label: 
   if (att.trust_level === 'HARDWARE_REPORT_UNVERIFIED_CHAIN') {
     return { cls: 'badge warn', label: 'HW REPORT (UNVERIFIED)' };
   }
-  return { cls: 'badge info', label: 'SOFTWARE RELAY' };
+  return { cls: 'badge info', label: 'SOFTWARE RELAY (TOFU)' };
 }
 
 export function SecurityDrawer(props: SecurityDrawerProps) {
   const { state } = props;
   const [tab, setTab] = useState<TabKey>('security');
   const [importText, setImportText] = useState('');
-  const [loraConnected, setLoraConnected] = useState(false);
-  const [loraStatus, setLoraStatus] = useState<string | null>(null);
-  const portRef = useRef<SerialPortLike | null>(null);
-  const codecRef = useRef<WasmLoraBridgeCodec | null>(null);
-  const serialSupported = typeof navigator !== 'undefined' && 'serial' in navigator;
   const badge = trustBadge(state.attestation);
-
-  const toggleLoraSerial = async () => {
-    if (portRef.current) {
-      try {
-        await portRef.current.close();
-      } catch {
-        // ignore
-      }
-      portRef.current = null;
-      codecRef.current?.free();
-      codecRef.current = null;
-      setLoraConnected(false);
-      setLoraStatus('USB radio disconnected.');
-      return;
-    }
-    try {
-      const serial = (navigator as unknown as { serial?: { requestPort: () => Promise<SerialPortLike> } }).serial;
-      if (!serial) return;
-      const port = await serial.requestPort();
-      await port.open({ baudRate: 115200 });
-      portRef.current = port;
-      codecRef.current = new WasmLoraBridgeCodec();
-      setLoraConnected(true);
-      setLoraStatus('USB LoRa TNC connected.');
-      if (state.sneakernetExport && port.writable) {
-        const frames = chunkLoraSlipWasm(new TextEncoder().encode(state.sneakernetExport));
-        const writer = port.writable.getWriter();
-        try {
-          for (const f of frames) await writer.write(f);
-        } finally {
-          writer.releaseLock();
-        }
-        setLoraStatus(`Sent ${frames.length} binary 230B LoRa frame(s) over USB Serial.`);
-      }
-    } catch (err) {
-      setLoraStatus(err instanceof Error ? err.message : 'USB LoRa connection cancelled.');
-    }
-  };
 
   const downloadSneakernet = () => {
     if (!state.sneakernetExport) return;
@@ -149,7 +90,7 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
           className={`drawer-tab ${tab === 'network' ? 'active' : ''}`}
           onClick={() => setTab('network')}
         >
-          Transport &amp; Radio
+          Transport
         </button>
         <button
           type="button"
@@ -167,7 +108,7 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
           <>
             <section className="panel-block">
               <div className="panel-row">
-                <span className="eyebrow">Cryptographic State</span>
+                <span className="eyebrow">Production Room Crypto</span>
                 <span className="badge ok">RUST / WASM</span>
               </div>
               {state.protocolInfo && (
@@ -175,6 +116,10 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
                   <div>
                     <span>Suite</span>
                     <code>{state.protocolInfo.suite_id}</code>
+                  </div>
+                  <div>
+                    <span>Room Protocol</span>
+                    <code>Epoch Hybrid KEM + Sealed-Sender ML-DSA-87 + Per-Sender HKDF Chains</code>
                   </div>
                   <div>
                     <span>Epoch</span>
@@ -191,24 +136,11 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
                 </div>
               )}
 
-              <div className="btn-group">
-                {state.room && !state.room.terminated && (
+              {state.room && !state.room.terminated && (
+                <div className="btn-group">
                   <button type="button" className="btn btn-primary" onClick={props.onRekeyRoom}>
-                    <RefreshIcon size={13} /> Rotate Keys
+                    <RefreshIcon size={13} /> {state.room.is_host ? 'Rotate Room Keys' : 'Rotate My Prekey'}
                   </button>
-                )}
-                <button type="button" className="btn" onClick={props.onRunSelfTest}>
-                  <ShieldCheckIcon size={13} /> Run WASM Self-Test
-                </button>
-              </div>
-
-              {state.selfTest && (
-                <div className={`callout ${state.selfTest.ok ? 'ok' : 'err'}`}>
-                  <CheckIcon size={14} />
-                  <span>
-                    Triple Ratchet KAT passed (PQ epoch {state.selfTest.pq_epoch}, padded ciphertext{' '}
-                    {state.selfTest.padded_ct_bytes}B).
-                  </span>
                 </div>
               )}
             </section>
@@ -229,7 +161,7 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
 
             <section className="panel-block">
               <div className="panel-row">
-                <span className="eyebrow">Relay Attestation</span>
+                <span className="eyebrow">Relay Identity &amp; Pinning</span>
                 <span className={badge.cls}>{badge.label}</span>
               </div>
               {state.attestation ? (
@@ -249,7 +181,7 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
                         <code>{state.attestationQuote.platform}</code>
                       </div>
                       <div>
-                        <span>Binary SHA-384</span>
+                        <span>Binary SHA-384 (self-reported)</span>
                         <code>{state.attestationQuote.code_measurement_sha384.slice(0, 24)}…</code>
                       </div>
                     </div>
@@ -285,7 +217,7 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
                   />
                   <span>
                     <strong>Automatic connection</strong>
-                    <small>Direct P2P when possible, relay fallback.</small>
+                    <small>Direct P2P when possible (peers see each other&apos;s IP), relay fallback.</small>
                   </span>
                 </label>
                 <label className="radio-row">
@@ -297,7 +229,7 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
                   />
                   <span>
                     <strong>Hide my IP from other participants</strong>
-                    <small>Relay-only; relay infrastructure can still observe connection metadata.</small>
+                    <small>Relay-only; relay infrastructure can still observe IP, timing, and volume.</small>
                   </span>
                 </label>
               </fieldset>
@@ -305,35 +237,7 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
 
             <section className="panel-block">
               <div className="panel-row">
-                <span className="eyebrow">LoRa / Meshtastic 230B Radio</span>
-                <span className="badge muted">{loraConnected ? 'CONNECTED' : 'OPTIONAL'}</span>
-              </div>
-              <div className="btn-group">
-                <button type="button" className="btn" onClick={props.onSimulateLora}>
-                  <RadioIcon size={13} /> Simulate 230B Hop
-                </button>
-                {serialSupported && (
-                  <button type="button" className="btn" onClick={() => void toggleLoraSerial()}>
-                    <RadioIcon size={13} /> {loraConnected ? 'Disconnect USB' : 'USB Serial TNC'}
-                  </button>
-                )}
-              </div>
-              {loraStatus && <p className="caption">{loraStatus}</p>}
-              {state.lastLoraSim && (
-                <div className="callout ok">
-                  <CheckIcon size={14} />
-                  <span>
-                    {state.lastLoraSim.total_bytes}B → {state.lastLoraSim.chunk_count} frames (max{' '}
-                    {state.lastLoraSim.max_chunk_bytes}B, {state.lastLoraSim.corrupted_frames_dropped}{' '}
-                    corrupt dropped, {state.lastLoraSim.retransmitted_chunks} SACK recovered).
-                  </span>
-                </div>
-              )}
-            </section>
-
-            <section className="panel-block">
-              <div className="panel-row">
-                <span className="eyebrow">Offline .cocoon Transfer</span>
+                <span className="eyebrow">Offline Packet Exchange</span>
                 <PackageIcon size={14} />
               </div>
               {state.sneakernetExport && (

@@ -1,16 +1,12 @@
 import initWasm, {
-  chunk_lora_slip_bytes,
   export_archive_passphrase_json,
   export_archive_recovery_json,
   generate_archive_recovery_secret,
   inspect_invite_token_json,
   open_archive_json,
   protocol_info_json,
-  run_wasm_crypto_selftest_json,
-  simulate_lora_hop_json,
+  sanitize_filename_wasm,
   verify_relay_attestation_json,
-  WasmLoraBridgeCodec,
-  WasmMeshRouter,
   WasmPendingJoin,
   WasmRoom,
 } from '../wasm/cocoon_wasm.js';
@@ -47,6 +43,7 @@ export interface RoomSnapshot {
   transcript_hash_hex: string;
   members: RoomMemberPublic[];
   active_invites: number;
+  needs_prekey_rotation: boolean;
 }
 
 export interface CreatedRoomBundle {
@@ -112,7 +109,80 @@ export type RoomAppPayload =
   | {
       kind: 'delivery_ack';
       msg_id: string;
+    }
+  | {
+      kind: 'file_offer';
+      transfer_id: string;
+      file_name: string;
+      mime: string;
+      total_bytes: number;
+      chunk_size: number;
+      total_chunks: number;
+    }
+  | {
+      kind: 'file_accept';
+      transfer_id: string;
+    }
+  | {
+      kind: 'file_decline';
+      transfer_id: string;
+    }
+  | {
+      kind: 'file_key_grant';
+      transfer_id: string;
+      recipient_member_id: string;
+      recipient_key_id: number;
+      ephemeral_x25519_pub_b64: string;
+      ml_kem_ct_b64: string;
+      nonce_b64: string;
+      wrapped_key_b64: string;
+    }
+  | {
+      kind: 'file_ack';
+      transfer_id: string;
+      next_expected_chunk: number;
+      window_chunks: number;
+    }
+  | {
+      kind: 'file_complete';
+      transfer_id: string;
+      total_bytes: number;
+      total_chunks: number;
+      sha384_hex: string;
+    }
+  | {
+      kind: 'file_cancel';
+      transfer_id: string;
+      reason: string;
+    }
+  | {
+      kind: 'prekey_update';
+      key_id: number;
+      x25519_pub_b64: string;
+      ml_kem_pub_b64: string;
     };
+
+export interface VerifiedRoomMessage {
+  sender_member_id: string;
+  seq: number;
+  epoch: number;
+  payload: RoomAppPayload;
+}
+
+export interface FileOfferBundle {
+  transfer_id: string;
+  file_name: string;
+  mime: string;
+  total_bytes: number;
+  chunk_size: number;
+  total_chunks: number;
+  envelope: Record<string, unknown>;
+}
+
+export interface FileCompleteBundle {
+  sha384_hex: string;
+  envelope: Record<string, unknown>;
+}
 
 export type AttestationTrustLevel =
   | 'SOFTWARE_SELF_SIGNED'
@@ -151,29 +221,24 @@ export interface AttestationVerification {
   kem_digest_hex?: string;
 }
 
-export interface LoraSimulationSummary {
-  total_bytes: number;
-  chunk_count: number;
-  max_chunk_bytes: number;
-  crc_checks_passed: number;
-  corrupted_frames_dropped: number;
-  retransmitted_chunks: number;
-  airtime_estimate_ms: number;
-  byte_exact_match: boolean;
-}
-
-export interface WasmSelfTestResult {
-  ok: boolean;
-  suite_id: string;
-  pq_epoch: number;
-  padded_ct_bytes: number;
-  safety_number_sample: string;
-}
-
 export interface SafetyNumber {
   blocks: string[];
   formatted: string;
   digest_hex: string;
+}
+
+export interface ArchiveMessage {
+  sender_name: string;
+  text: string;
+  sent_at_ms: number;
+  attachment?: RoomAttachment;
+}
+
+export interface ArchivePayload {
+  room_name: string;
+  exported_at_ms: number;
+  participants: string[];
+  messages: ArchiveMessage[];
 }
 
 let wasmInitPromise: Promise<void> | null = null;
@@ -209,33 +274,6 @@ export function verifyRelayAttestationWasm(
   ) as AttestationVerification;
 }
 
-export function simulateLoraHopWasm(payload: Uint8Array): LoraSimulationSummary {
-  return JSON.parse(simulate_lora_hop_json(payload)) as LoraSimulationSummary;
-}
-
-export function chunkLoraSlipWasm(payload: Uint8Array): Uint8Array[] {
-  const arr = chunk_lora_slip_bytes(payload);
-  const out: Uint8Array[] = [];
-  for (let i = 0; i < arr.length; i++) {
-    out.push(arr[i] as Uint8Array);
-  }
-  return out;
-}
-
-export interface ArchiveMessage {
-  sender_name: string;
-  text: string;
-  sent_at_ms: number;
-  attachment?: RoomAttachment;
-}
-
-export interface ArchivePayload {
-  room_name: string;
-  exported_at_ms: number;
-  participants: string[];
-  messages: ArchiveMessage[];
-}
-
 export function generateRecoverySecretWasm(): string {
   return generate_archive_recovery_secret();
 }
@@ -252,8 +290,8 @@ export function openArchiveWasm(archiveJson: string, secret: string): ArchivePay
   return JSON.parse(open_archive_json(archiveJson, secret)) as ArchivePayload;
 }
 
-export function runWasmSelfTest(): WasmSelfTestResult {
-  return JSON.parse(run_wasm_crypto_selftest_json(Date.now())) as WasmSelfTestResult;
+export function sanitizeFilenameWasm(raw: string): string {
+  return sanitize_filename_wasm(raw);
 }
 
-export { WasmLoraBridgeCodec, WasmMeshRouter, WasmPendingJoin, WasmRoom };
+export { WasmPendingJoin, WasmRoom };

@@ -1,7 +1,6 @@
 ﻿import React, { Suspense, lazy, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { InviteModal } from './components/InviteModal';
+import { LockIcon } from './components/Icons';
 import { LandingView } from './components/LandingView';
-import { RoomView } from './components/RoomView';
 import {
   readTourCompleted,
   writeTourCompleted,
@@ -10,6 +9,12 @@ import {
 import { RoomSessionController } from './engine/session';
 import type { SafetyNumber } from './engine/wasm';
 
+const RoomView = lazy(() =>
+  import('./components/RoomView').then((m) => ({ default: m.RoomView })),
+);
+const InviteModal = lazy(() =>
+  import('./components/InviteModal').then((m) => ({ default: m.InviteModal })),
+);
 const SecurityDrawer = lazy(() =>
   import('./components/SecurityDrawer').then((m) => ({ default: m.SecurityDrawer })),
 );
@@ -46,7 +51,6 @@ export default function App() {
     };
   }, [controller]);
 
-  // Naturally advance contextual tour from Step 1 (Create) -> Step 2 (Invite) or Step 3 (Leave)
   useEffect(() => {
     if (state.phase === 'active' && tourStep === 1) {
       setTourStep(state.room?.is_host ? 2 : 3);
@@ -64,6 +68,32 @@ export default function App() {
     else setTourStep(state.room?.is_host ? 2 : 3);
   };
 
+  if (state.phase === 'locked') {
+    return (
+      <main className="landing-shell">
+        <section className="landing-card" aria-label="Session locked">
+          <div className="brand-header">
+            <h1 className="hero-title">
+              <LockIcon size={20} /> Session locked
+            </h1>
+            <p className="brand-tagline">
+              {state.lockReason ?? 'Transports disconnected and local keys cleared from memory.'}
+            </p>
+          </div>
+          <div className="stack">
+            <button
+              type="button"
+              className="btn btn-primary btn-lg btn-block"
+              onClick={() => controller.leaveRoom(false)}
+            >
+              Return to COCOON
+            </button>
+          </div>
+        </section>
+      </main>
+    );
+  }
+
   if (state.phase === 'idle') {
     return (
       <>
@@ -80,7 +110,13 @@ export default function App() {
         />
         {archiveMode === 'view' && (
           <Suspense fallback={null}>
-            <ArchiveModal mode="view" onClose={() => setArchiveMode(null)} />
+            <ArchiveModal
+              mode="view"
+              onStartNewRoomFromArchive={(archive, indices) =>
+                controller.startNewRoomFromArchive(archive, indices)
+              }
+              onClose={() => setArchiveMode(null)}
+            />
           </Suspense>
         )}
       </>
@@ -98,38 +134,56 @@ export default function App() {
   return (
     <div className="room-shell">
       <div className="workspace-body">
-        <RoomView
-          state={state}
-          tourStep={tourStep}
-          advancedOpen={advancedOpen}
-          onDismissTour={dismissTour}
-          onAdvanceTour={() => setTourStep(3)}
-          onReplayTour={replayTour}
-          onOpenInvite={() => {
-            setInviteOpen(true);
-            if (tourStep === 2) setTourStep(3);
-          }}
-          onSaveArchive={() => setArchiveMode('export')}
-          onToggleAdvanced={() => setAdvancedOpen((v) => !v)}
-          onSendMessage={(text, att) => controller.sendMessage(text, att)}
-          onRenameSelf={(name) => controller.renameSelf(name)}
-          onApprovePending={(item) => controller.approvePending(item)}
-          onDenyPending={(id) => controller.denyPending(id)}
-          onRemoveMember={(member) => controller.removeMember(member)}
-          onVerifyMember={(member) => {
-            const safety = controller.safetyNumberWith(member.member_id);
-            if (safety) {
-              setSelectedPeerSafety({ name: member.display_name, safety });
-              setAdvancedOpen(true);
-            }
-          }}
-          onLeave={(terminateIfHost) => {
-            setInviteOpen(false);
-            setAdvancedOpen(false);
-            setSelectedPeerSafety(null);
-            controller.leaveRoom(terminateIfHost);
-          }}
-        />
+        <Suspense fallback={<section className="chat-column"><div className="message-stream" /></section>}>
+          <RoomView
+            state={state}
+            tourStep={tourStep}
+            advancedOpen={advancedOpen}
+            onDismissTour={dismissTour}
+            onAdvanceTour={() => setTourStep(3)}
+            onReplayTour={replayTour}
+            onOpenInvite={() => {
+              setInviteOpen(true);
+              if (tourStep === 2) setTourStep(3);
+            }}
+            onSaveArchive={() => setArchiveMode('export')}
+            onToggleAdvanced={() => setAdvancedOpen((v) => !v)}
+            onSendMessage={(text, att) => controller.sendMessage(text, att)}
+            onOfferFile={(file) => controller.offerFile(file)}
+            onAcceptFile={(id) => {
+              void controller.acceptFileOffer(id);
+            }}
+            onDeclineFile={(id) => controller.declineFileOffer(id)}
+            onCancelFile={(id) => controller.cancelFileTransfer(id)}
+            onSaveTransfer={(id) => controller.saveCompletedTransfer(id)}
+            onLockSession={() => {
+              setInviteOpen(false);
+              setAdvancedOpen(false);
+              setArchiveMode(null);
+              setSelectedPeerSafety(null);
+              controller.lockSession();
+            }}
+            onRenameSelf={(name) => controller.renameSelf(name)}
+            onApprovePending={(item) => controller.approvePending(item)}
+            onDenyPending={(id) => controller.denyPending(id)}
+            onRemoveMember={(member) => controller.removeMember(member)}
+            onVerifyMember={(member) => {
+              const safety = controller.safetyNumberWith(member.member_id);
+              if (safety) {
+                setSelectedPeerSafety({ name: member.display_name, safety });
+                setAdvancedOpen(true);
+              }
+            }}
+            onLeave={(terminateIfHost) => {
+              setInviteOpen(false);
+              setAdvancedOpen(false);
+              setSelectedPeerSafety(null);
+              controller.leaveRoom(terminateIfHost);
+            }}
+            onTrackObjectUrl={(url) => controller.trackObjectUrl(url)}
+            onRevokeObjectUrl={(url) => controller.revokeObjectUrl(url)}
+          />
+        </Suspense>
 
         {advancedOpen && (
           <Suspense fallback={<aside className="drawer"><div className="drawer-body">Loading inspector…</div></aside>}>
@@ -138,10 +192,8 @@ export default function App() {
               selectedPeerSafety={selectedPeerSafety}
               onClose={() => setAdvancedOpen(false)}
               onRekeyRoom={() => controller.rekeyRoom()}
-              onRunSelfTest={() => controller.runSelfTest()}
               onResetRelayPin={() => controller.resetRelayPin()}
               onChangePrivacyMode={(mode) => controller.setPrivacyMode(mode)}
-              onSimulateLora={() => controller.simulateLora()}
               onImportSneakernet={(raw) => controller.importSneakernet(raw)}
               onClearWireTap={() => controller.clearWireTap()}
             />
@@ -150,16 +202,18 @@ export default function App() {
       </div>
 
       {inviteOpen && state.room && (
-        <InviteModal
-          roomName={state.room.room_name}
-          inviteUrl={controller.getInviteUrl()}
-          inviteToken={state.activeInviteToken}
-          singleUse={state.activeInviteSingleUse}
-          countdown={countdownText}
-          reachability={state.reachability}
-          onMintSingleUse={() => controller.mintInvite(true)}
-          onClose={() => setInviteOpen(false)}
-        />
+        <Suspense fallback={null}>
+          <InviteModal
+            roomName={state.room.room_name}
+            inviteUrl={controller.getInviteUrl()}
+            inviteToken={state.activeInviteToken}
+            singleUse={state.activeInviteSingleUse}
+            countdown={countdownText}
+            reachability={state.reachability}
+            onMintSingleUse={() => controller.mintInvite(true)}
+            onClose={() => setInviteOpen(false)}
+          />
+        </Suspense>
       )}
 
       {archiveMode === 'export' && state.room && (

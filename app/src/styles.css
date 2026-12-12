@@ -1025,6 +1025,107 @@ textarea:focus {
   gap: 5px;
 }
 
+.archive-select-list {
+  max-height: 150px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.archive-select-row {
+  font-size: 12.5px;
+}
+
+.chat-column.drop-active {
+  outline: 2px dashed var(--accent);
+  outline-offset: -6px;
+}
+
+.transfers-tray {
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.transfer-card {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.transfer-card.status-complete {
+  border-color: rgba(34, 211, 166, 0.45);
+}
+
+.transfer-card.status-sender-disconnected,
+.transfer-card.status-error {
+  border-color: rgba(255, 90, 103, 0.45);
+}
+
+.transfer-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.transfer-meta strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  word-break: break-all;
+}
+
+.transfer-bar {
+  height: 5px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.transfer-bar-fill {
+  height: 100%;
+  background: var(--accent);
+}
+
+.ext-refs {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ext-ref-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ext-ref-label {
+  font-size: 12px;
+  color: var(--ink-2);
+  word-break: break-all;
+}
+
+.msg-local-ctx {
+  border-style: dashed;
+  opacity: 0.9;
+}
+
 .qr-box {
   display: flex;
   flex-direction: column;

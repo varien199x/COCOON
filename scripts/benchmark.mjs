@@ -1,22 +1,17 @@
 #!/usr/bin/env node
 /**
- * Reproducible COCOON v4 benchmark measuring:
+ * Reproducible COCOON v4 benchmark reporting p50 / p95 / max distributions:
  * - WASM initialization time
- * - Room creation & full cryptographic join latency (ML-DSA-87 + X25519 + ML-KEM-1024)
- * - Triple Ratchet handshake latency
- * - Padded XChaCha20-Poly1305 message encrypt + decrypt roundtrip latency
- * - Live WebSocket message delivery latency through cocoon-relay
- * - Relay cold startup time, idle WorkingSet/Private RAM, and idle CPU
+ * - Cold & warm relay startup latency, idle WorkingSet/Private RAM, and idle CPU
+ * - Local room creation & full authenticated join (ML-DSA-87 + X25519 + ML-KEM-1024 + welcome_auth)
+ * - Sealed-sender ML-DSA-87 signed group message encrypt + verify + decrypt roundtrip
+ * - Localhost loopback WebSocket delivery latency through cocoon-relay
  */
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import initWasm, {
-  run_wasm_crypto_selftest_json,
-  WasmPendingJoin,
-  WasmRoom,
-} from '../app/src/wasm/cocoon_wasm.js';
+import initWasm, { WasmPendingJoin, WasmRoom } from '../app/src/wasm/cocoon_wasm.js';
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const wasmPath = join(rootDir, 'app', 'src', 'wasm', 'cocoon_wasm_bg.wasm');
@@ -30,12 +25,23 @@ const tInit = performance.now();
 await initWasm({ module_or_path: readFileSync(wasmPath) });
 const wasmInitMs = performance.now() - tInit;
 
+function stats(arr) {
+  const s = [...arr].sort((a, b) => a - b);
+  const avg = s.reduce((x, y) => x + y, 0) / Math.max(1, s.length);
+  const pick = (p) => s[Math.min(s.length - 1, Math.floor((s.length - 1) * p))] ?? 0;
+  return {
+    avg: +avg.toFixed(2),
+    p50: +pick(0.5).toFixed(2),
+    p95: +pick(0.95).toFixed(2),
+    max: +(s[s.length - 1] ?? 0).toFixed(2),
+  };
+}
+
 const createMs = [];
 const joinMs = [];
 const msgCryptoMs = [];
-const hsMs = [];
 
-for (let i = 0; i < 10; i++) {
+for (let i = 0; i < 15; i++) {
   const now = Date.now();
   const s1 = performance.now();
   const host = new WasmRoom('Bench', 'Host', 300_000, false, now);
@@ -62,12 +68,8 @@ for (let i = 0; i < 10; i++) {
     }),
     now + 30,
   );
-  guest.decrypt_envelope_json(env, now + 35);
+  guest.decrypt_envelope_verified_json(env, now + 35);
   msgCryptoMs.push(performance.now() - s3);
-
-  const s4 = performance.now();
-  run_wasm_crypto_selftest_json(now);
-  hsMs.push(performance.now() - s4);
 
   host.leave_and_wipe();
   host.free();
@@ -75,29 +77,37 @@ for (let i = 0; i < 10; i++) {
   guest.free();
 }
 
-const port = 18789;
-const tCold = performance.now();
-const child = spawn(relayBin, [], {
-  cwd: existsSync(portableDir) ? portableDir : rootDir,
-  env: { ...process.env, PORT: String(port), COCOON_NO_BROWSER: '1' },
-  stdio: 'ignore',
-});
-
-let coldStartMs = -1;
-while (performance.now() - tCold < 6000) {
-  try {
-    const r = await fetch(`http://127.0.0.1:${port}/health`);
-    if (r.ok) {
-      coldStartMs = performance.now() - tCold;
-      break;
+async function measureRelayStart(port) {
+  const t0 = performance.now();
+  const proc = spawn(relayBin, [], {
+    cwd: existsSync(portableDir) ? portableDir : rootDir,
+    env: { ...process.env, PORT: String(port), COCOON_NO_BROWSER: '1' },
+    stdio: 'ignore',
+  });
+  let startMs = -1;
+  while (performance.now() - t0 < 6000) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/health`);
+      if (r.ok) {
+        startMs = performance.now() - t0;
+        break;
+      }
+    } catch {
+      // retry
     }
-  } catch {
-    // retry until listening
+    await new Promise((r) => setTimeout(r, 10));
   }
-  await new Promise((r) => setTimeout(r, 10));
+  return { proc, startMs };
 }
 
-await new Promise((r) => setTimeout(r, 500));
+// Cold start then warm start
+const first = await measureRelayStart(18789);
+first.proc.kill();
+await new Promise((r) => setTimeout(r, 150));
+
+const second = await measureRelayStart(18790);
+const child = second.proc;
+await new Promise((r) => setTimeout(r, 400));
 
 let relayProc = { wsMiB: null, privMiB: null, cpuSec: null };
 if (process.platform === 'win32' && child.pid) {
@@ -111,10 +121,9 @@ if (process.platform === 'win32' && child.pid) {
   relayProc = JSON.parse(out);
 }
 
-// Measure live end-to-end WS message delivery latency (Node 24 native WebSocket)
 const wsDeliveryMs = [];
-if (typeof globalThis.WebSocket !== 'undefined' && coldStartMs > 0) {
-  const wsUrl = `ws://127.0.0.1:${port}/ws`;
+if (typeof globalThis.WebSocket !== 'undefined' && second.startMs > 0) {
+  const wsUrl = `ws://127.0.0.1:18790/ws`;
   const openWs = () =>
     new Promise((resolveWs, rejectWs) => {
       const ws = new WebSocket(wsUrl);
@@ -164,48 +173,44 @@ if (typeof globalThis.WebSocket !== 'undefined' && coldStartMs > 0) {
     invite_auth_token: jb.invite_auth_token,
     sealed_join_blob: jb.sealed_join_blob,
   });
-  await b.next(); // room_ready
-  await b.next(); // slot_count
-  const jr = await a.next(); // join_request
-  await a.next(); // slot_count
+  await b.next();
+  await b.next();
+  const jr = await a.next();
+  await a.next();
 
-  try {
-    const pkg = host.unwrap_join_request_json(JSON.stringify(jr.sealed_join_blob), Date.now());
-    const commit = JSON.parse(host.admit_member_json(pkg, created.invite_id_hex, Date.now()));
-    a.send({
-      t: 'room_commit',
-      routing_token: created.snapshot.routing_token,
-      commit,
-      terminate: false,
-    });
-    const rc = await b.next();
-    const guest = pending.complete_join(JSON.stringify(rc.commit), Date.now());
-    pending.free();
+  const pkg = host.unwrap_join_request_json(JSON.stringify(jr.sealed_join_blob), Date.now());
+  const commit = JSON.parse(host.admit_member_json(pkg, created.invite_id_hex, Date.now()));
+  a.send({
+    t: 'room_commit',
+    routing_token: created.snapshot.routing_token,
+    commit,
+    terminate: false,
+  });
+  const rc = await b.next();
+  const guest = pending.complete_join(JSON.stringify(rc.commit), Date.now());
+  pending.free();
 
-    for (let i = 0; i < 10; i++) {
-      const t0 = performance.now();
-      const env = JSON.parse(
-        host.encrypt_payload_json(
-          JSON.stringify({
-            kind: 'text',
-            msg_id: `ws-${i}`,
-            text: `live ws payload ${i}`,
-            display_name: 'Host',
-            sent_at_ms: Date.now(),
-          }),
-          Date.now(),
-        ),
-      );
-      a.send({ t: 'room_msg', routing_token: created.snapshot.routing_token, envelope: env });
-      const rx = await b.next();
-      guest.decrypt_envelope_json(JSON.stringify(rx.envelope), Date.now());
-      wsDeliveryMs.push(performance.now() - t0);
-    }
-    guest.leave_and_wipe();
-    guest.free();
-  } catch (err) {
-    console.error('[benchmark] live WS join/delivery error:', String(err));
+  for (let i = 0; i < 15; i++) {
+    const t0 = performance.now();
+    const env = JSON.parse(
+      host.encrypt_payload_json(
+        JSON.stringify({
+          kind: 'text',
+          msg_id: `ws-${i}`,
+          text: `live ws payload ${i}`,
+          display_name: 'Host',
+          sent_at_ms: Date.now(),
+        }),
+        Date.now(),
+      ),
+    );
+    a.send({ t: 'room_msg', routing_token: created.snapshot.routing_token, envelope: env });
+    const rx = await b.next();
+    guest.decrypt_envelope_verified_json(JSON.stringify(rx.envelope), Date.now());
+    wsDeliveryMs.push(performance.now() - t0);
   }
+  guest.leave_and_wipe();
+  guest.free();
   host.leave_and_wipe();
   host.free();
   a.ws.close();
@@ -214,15 +219,19 @@ if (typeof globalThis.WebSocket !== 'undefined' && coldStartMs > 0) {
 
 child.kill();
 
-const avg = (arr) => +(arr.reduce((x, y) => x + y, 0) / Math.max(1, arr.length)).toFixed(2);
-const report = {
-  wasmInitMs: +wasmInitMs.toFixed(2),
-  coldStartMs: +coldStartMs.toFixed(2),
-  relayIdle: relayProc,
-  roomCreateAvgMs: avg(createMs),
-  roomJoinAvgMs: avg(joinMs),
-  tripleRatchetHandshakeAvgMs: avg(hsMs),
-  msgCryptoRoundtripAvgMs: avg(msgCryptoMs),
-  liveWsDeliveryAvgMs: avg(wsDeliveryMs),
-};
-console.log(JSON.stringify(report, null, 2));
+console.log(
+  JSON.stringify(
+    {
+      wasmInitMs: +wasmInitMs.toFixed(2),
+      relayColdStartMs: +first.startMs.toFixed(2),
+      relayWarmStartMs: +second.startMs.toFixed(2),
+      relayIdle: relayProc,
+      roomCreateMs: stats(createMs),
+      roomJoinMs: stats(joinMs),
+      signedGroupMsgRoundtripMs: stats(msgCryptoMs),
+      localhostWsDeliveryMs: stats(wsDeliveryMs),
+    },
+    null,
+    2,
+  ),
+);

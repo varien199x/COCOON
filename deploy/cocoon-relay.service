@@ -13,6 +13,7 @@ WorkingDirectory=/opt/cocoon
 Environment=HOST=127.0.0.1
 Environment=PORT=8787
 Environment=STATIC_DIR=/opt/cocoon/client
+Environment=COCOON_TRUST_LOOPBACK_PROXY=1
 Environment=COCOON_NO_BROWSER=1
 # Set to your public HTTPS origin in production:
 # Environment=COCOON_ALLOWED_ORIGINS=https://cocoon.example.org

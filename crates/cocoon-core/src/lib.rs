@@ -19,15 +19,21 @@
 pub mod archive;
 pub mod attestation;
 pub mod identity;
+#[cfg(feature = "extras")]
 pub mod lora;
+#[cfg(feature = "extras")]
 pub mod mesh;
 pub mod padding;
 pub mod primitives;
+#[cfg(feature = "extras")]
 pub mod ratchet;
 pub mod room;
+pub mod signing;
+pub mod transfer;
+#[cfg(feature = "extras")]
 pub mod vault;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "extras"))]
 mod tests;
 
 use thiserror::Error;
@@ -66,6 +72,9 @@ pub enum CocoonError {
 
     #[error("Stale epoch {got} (current {current})")]
     StaleEpoch { got: u64, current: u64 },
+
+    #[error("Conflicting room history / fork detected: {0}")]
+    ForkDetected(String),
 
     #[error("Out of skip window: requested {seq}, next expected {next_expected} (max skip {max_skip})")]
     OutOfWindow {

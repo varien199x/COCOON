@@ -10,32 +10,22 @@ import initWasm, {
   inspect_invite_token_json,
   open_archive_json,
   protocol_info_json,
-  run_wasm_crypto_selftest_json,
-  simulate_lora_hop_json,
+  sanitize_filename_wasm,
   WasmPendingJoin,
   WasmRoom,
 } from '../wasm/cocoon_wasm.js';
 
-describe('COCOON v4 Rust/WASM Browser Engine & Simplification Regressions', () => {
+describe('COCOON v4 Rust/WASM Production Engine & Adversarial Regressions', () => {
   beforeAll(async () => {
     const wasmBytes = readFileSync(resolve(__dirname, '../wasm/cocoon_wasm_bg.wasm'));
     await initWasm({ module_or_path: wasmBytes });
   });
 
-  it('exposes protocol info and passes full in-WASM Triple Ratchet self-test', () => {
+  it('exposes production protocol info without unexercised research exports', () => {
     const info = JSON.parse(protocol_info_json()) as { version: number; suite_id: string };
     expect(info.version).toBe(4);
     expect(info.suite_id).toContain('ML-KEM-1024');
     expect(info.suite_id).toContain('ML-DSA-87');
-
-    const res = JSON.parse(run_wasm_crypto_selftest_json(Date.now())) as {
-      ok: boolean;
-      pq_epoch: number;
-      padded_ct_bytes: number;
-    };
-    expect(res.ok).toBe(true);
-    expect(res.pq_epoch).toBe(2);
-    expect(res.padded_ct_bytes).toBeGreaterThanOrEqual(256);
   });
 
   it('roundtrips RoomCommit through JavaScript JSON.parse/JSON.stringify losslessly (52-bit key_id regression) and enforces removal exclusion', () => {
@@ -103,8 +93,24 @@ describe('COCOON v4 Rust/WASM Browser Engine & Simplification Regressions', () =
     expect(dec.kind).toBe('text');
     expect(dec.text).toBe('Hello from Rust WASM');
 
-    // Host removes Alice -> Epoch 3 -> Alice cannot decrypt post-removal ciphertext
-    const commitE3 = JSON.stringify(JSON.parse(host.remove_member_json(joinBundle.member_id, now + 70)));
+    // Alice rotates her ephemeral prekey via signed PrekeyUpdate; Host sequences epoch 3 cleanly
+    const prekeyUpd = alice.rotate_local_prekey_json(now + 65);
+    const verUpd = JSON.parse(host.decrypt_envelope_verified_json(prekeyUpd, now + 66)) as {
+      sender_member_id: string;
+      payload: { kind: string };
+    };
+    expect(verUpd.sender_member_id).toBe(joinBundle.member_id);
+    expect(verUpd.payload.kind).toBe('prekey_update');
+    const rekeyCommit = host.rekey_room_json(now + 67);
+    const alicePostRekey = JSON.parse(alice.apply_commit_json(rekeyCommit, now + 68)) as {
+      epoch: number;
+      needs_prekey_rotation: boolean;
+    };
+    expect(alicePostRekey.epoch).toBe(3);
+    expect(alicePostRekey.needs_prekey_rotation).toBe(false);
+
+    // Host removes Alice -> Epoch 4 -> Alice cannot decrypt post-removal ciphertext
+    const commitE4 = JSON.stringify(JSON.parse(host.remove_member_json(joinBundle.member_id, now + 70)));
     const postEnv = host.encrypt_payload_json(
       JSON.stringify({
         kind: 'text',
@@ -116,17 +122,7 @@ describe('COCOON v4 Rust/WASM Browser Engine & Simplification Regressions', () =
       now + 80,
     );
     expect(() => alice.decrypt_envelope_json(postEnv, now + 90)).toThrow();
-    expect(() => alice.apply_commit_json(commitE3, now + 95)).toThrow(/removed/i);
-
-    // LoRa 230B binary simulation inside WASM
-    const sim = JSON.parse(simulate_lora_hop_json(new TextEncoder().encode(commitE3))) as {
-      byte_exact_match: boolean;
-      max_chunk_bytes: number;
-      corrupted_frames_dropped: number;
-    };
-    expect(sim.byte_exact_match).toBe(true);
-    expect(sim.max_chunk_bytes).toBeLessThanOrEqual(230);
-    expect(sim.corrupted_frames_dropped).toBe(1);
+    expect(() => alice.apply_commit_json(commitE4, now + 95)).toThrow(/removed/i);
 
     host.leave_and_wipe();
     host.free();
@@ -175,5 +171,96 @@ describe('COCOON v4 Rust/WASM Browser Engine & Simplification Regressions', () =
     const recArchive = export_archive_recovery_json(JSON.stringify(payload), recovery);
     const recDecoded = JSON.parse(open_archive_json(recArchive, recovery)) as typeof payload;
     expect(recDecoded.messages[0].text).toBe('CONFIDENTIAL-ARCHIVE-WASM-MESSAGE');
+  });
+
+  it('enforces sealed-sender ML-DSA-87 verification and COCOON Drop streaming file transfer inside WASM', () => {
+    const now = Date.now();
+    const alice = new WasmRoom('Drop Room', 'Alice', 3_600_000, false, now);
+    const created = JSON.parse(alice.take_creation_bundle_json());
+
+    const pendingBob = new WasmPendingJoin(created.invite_fragment_token, 'Bob', now + 10);
+    const bundleBob = JSON.parse(pendingBob.join_bundle_json());
+    const unwrapped = alice.unwrap_join_request_json(JSON.stringify(bundleBob.sealed_join_blob), now + 11);
+    const commit2 = alice.admit_member_json(unwrapped, bundleBob.invite_id_hex, now + 12);
+    const bob = pendingBob.complete_join(commit2, now + 13);
+
+    // 1. Sealed-sender envelope hides sender_member_id on wire, verified by ML-DSA-87 on decrypt
+    const envJson = alice.encrypt_payload_json(
+      JSON.stringify({
+        kind: 'text',
+        msg_id: 'sealed-1',
+        text: 'verified-group-sender',
+        display_name: 'Alice',
+        sent_at_ms: now + 20,
+      }),
+      now + 20,
+    );
+    expect(envJson).not.toContain(created.snapshot.local_member_id);
+    const verified = JSON.parse(bob.decrypt_envelope_verified_json(envJson, now + 21));
+    expect(verified.sender_member_id).toBe(created.snapshot.local_member_id);
+    expect(verified.payload.text).toBe('verified-group-sender');
+
+    // 2. Malicious filename sanitization
+    expect(sanitize_filename_wasm('../../etc/passwd')).toBe('passwd');
+    expect(sanitize_filename_wasm('report\u202Egpj.exe')).toBe('reportgpj.exe');
+    expect(sanitize_filename_wasm('CON.txt')).toBe('file_CON.txt');
+
+    // 3. COCOON Drop streaming encrypted file transfer (150 KiB across 3 chunks)
+    const fileBytes = new Uint8Array(150 * 1024);
+    for (let i = 0; i < fileBytes.length; i++) fileBytes[i] = (i * 19 + 7) & 0xff;
+
+    const offer = JSON.parse(
+      alice.start_file_offer_json('../../bundle.bin', 'application/octet-stream', fileBytes.length, 65536, now + 30),
+    );
+    expect(offer.file_name).toBe('bundle.bin');
+    expect(offer.total_chunks).toBe(3);
+
+    const bobSnap = JSON.parse(bob.snapshot_json());
+    const grantEnv = alice.grant_file_key_json(offer.transfer_id, bobSnap.local_member_id, now + 31);
+    const grantVerified = JSON.parse(bob.decrypt_envelope_verified_json(grantEnv, now + 32));
+    expect(grantVerified.payload.kind).toBe('file_key_grant');
+
+    bob.accept_file_key_grant(
+      JSON.stringify(grantVerified.payload),
+      grantVerified.sender_member_id,
+      offer.file_name,
+      offer.total_bytes,
+      offer.chunk_size,
+      offer.total_chunks,
+      now + 33,
+    );
+
+    const recovered = new Uint8Array(fileBytes.length);
+    let offset = 0;
+    for (let idx = 0; idx < offer.total_chunks; idx++) {
+      const slice = fileBytes.subarray(idx * offer.chunk_size, Math.min(fileBytes.length, (idx + 1) * offer.chunk_size));
+      const chunkJson = alice.encrypt_file_chunk_json(offer.transfer_id, idx, slice);
+
+      // Tampering a chunk MUST fail authentication without corrupting receiver state
+      if (idx === 0) {
+        const bad = JSON.parse(chunkJson);
+        bad.ct_b64 = 'AAAA' + bad.ct_b64.slice(4);
+        expect(() => bob.decrypt_file_chunk_bytes(JSON.stringify(bad))).toThrow();
+      }
+
+      const plain = bob.decrypt_file_chunk_bytes(chunkJson);
+      recovered.set(plain, offset);
+      offset += plain.length;
+    }
+
+    const done = JSON.parse(alice.finish_file_send_json(offer.transfer_id, now + 40));
+    expect(bob.verify_file_complete(offer.transfer_id, done.sha384_hex)).toBe(true);
+    expect(recovered).toEqual(fileBytes);
+
+    // 4. Local wipe/lock makes subsequent encryption fail closed
+    alice.leave_and_wipe();
+    expect(() =>
+      alice.encrypt_payload_json(
+        JSON.stringify({ kind: 'delivery_ack', msg_id: 'x' }),
+        now + 50,
+      ),
+    ).toThrow();
+    alice.free();
+    bob.free();
   });
 });

@@ -16,6 +16,8 @@ pub const DEFAULT_MAX_GLOBAL_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_MAX_ROOM_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub const DEFAULT_RATE_PER_SEC: f64 = 30.0;
 pub const DEFAULT_RATE_BURST: f64 = 60.0;
+pub const DEFAULT_CHUNK_RATE_PER_SEC: f64 = 400.0;
+pub const DEFAULT_CHUNK_RATE_BURST: f64 = 128.0;
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -42,6 +44,9 @@ pub struct RelayConfig {
     pub rate_per_sec: f64,
     pub rate_burst: f64,
     pub allowed_origins: Vec<String>,
+    /// Only trust X-Forwarded-For / X-Real-IP when peer socket is loopback (e.g. Caddy on VPS).
+    /// Disabled by default so directly exposed relays never trust spoofed proxy headers.
+    pub trust_loopback_proxy: bool,
 }
 
 impl Default for RelayConfig {
@@ -57,6 +62,7 @@ impl Default for RelayConfig {
             rate_per_sec: DEFAULT_RATE_PER_SEC,
             rate_burst: DEFAULT_RATE_BURST,
             allowed_origins: Vec::new(),
+            trust_loopback_proxy: false,
         }
     }
 }
@@ -102,6 +108,13 @@ pub enum ClientFrame {
     RoomMsg {
         routing_token: String,
         envelope: serde_json::Value,
+    },
+    /// Stream an opaque encrypted file chunk live (NEVER queued in room memory or written to disk).
+    RoomChunk {
+        routing_token: String,
+        transfer_id: String,
+        chunk_index: u64,
+        chunk: serde_json::Value,
     },
     /// Optional opt-in WebRTC P2P signaling scoped strictly within the active room.
     RoomSignal {
@@ -150,6 +163,13 @@ pub enum ServerFrame {
         routing_token: String,
         from_conn_id: String,
         envelope: serde_json::Value,
+    },
+    RoomChunk {
+        routing_token: String,
+        from_conn_id: String,
+        transfer_id: String,
+        chunk_index: u64,
+        chunk: serde_json::Value,
     },
     RoomSignal {
         routing_token: String,
@@ -243,6 +263,8 @@ pub struct RelayMetrics {
     pub total_queued_bytes: usize,
     pub relayed_commits: u64,
     pub relayed_messages: u64,
+    pub relayed_chunks: u64,
+    pub chunk_backpressure_drops: u64,
     pub relayed_mesh_packets: u64,
     pub expired_rooms_purged: u64,
     pub rejected_frames: u64,
@@ -644,6 +666,62 @@ impl RelayState {
                 } else if let Ok(json) = serde_json::to_string(&fwd) {
                     for cid in recipients {
                         self.send_raw(&cid, &json);
+                    }
+                }
+            }
+
+            ClientFrame::RoomChunk {
+                routing_token,
+                transfer_id,
+                chunk_index,
+                chunk,
+            } => {
+                if !is_valid_hex_token(&routing_token, 64)
+                    || transfer_id.is_empty()
+                    || transfer_id.len() > 64
+                {
+                    self.reject(conn_id, "invalid_token", "malformed chunk routing token or transfer_id");
+                    return;
+                }
+                let Some(room) = self.rooms.get(&routing_token) else {
+                    self.reject(conn_id, "not_found", "room not found or expired");
+                    return;
+                };
+                if room.expires_at_ms <= now {
+                    self.purge_room(&routing_token);
+                    self.reject(conn_id, "expired", "room has expired");
+                    return;
+                }
+                if !room.members.contains(conn_id) {
+                    self.reject(conn_id, "forbidden", "connection not subscribed to room");
+                    return;
+                }
+                let recipients: Vec<String> = room
+                    .members
+                    .iter()
+                    .filter(|id| id.as_str() != conn_id)
+                    .cloned()
+                    .collect();
+                if recipients.is_empty() {
+                    // Never accumulate file chunks in relay memory when no recipient is connected
+                    self.metrics.chunk_backpressure_drops += 1;
+                    return;
+                }
+                let fwd = ServerFrame::RoomChunk {
+                    routing_token,
+                    from_conn_id: conn_id.to_string(),
+                    transfer_id,
+                    chunk_index,
+                    chunk,
+                };
+                if let Ok(json) = serde_json::to_string(&fwd) {
+                    self.metrics.relayed_chunks += 1;
+                    for cid in recipients {
+                        if let Some(tx) = self.connections.get(&cid) {
+                            if tx.try_send(json.clone()).is_err() {
+                                self.metrics.chunk_backpressure_drops += 1;
+                            }
+                        }
                     }
                 }
             }

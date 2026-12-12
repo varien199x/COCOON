@@ -713,3 +713,363 @@ fn encrypted_cocoon_archive_argon2id_recovery_zero_cleartext_and_dos_bounds() {
         Some(CocoonError::AeadFailure)
     );
 }
+
+#[test]
+fn malicious_group_member_impersonation_rename_forgery_and_chain_corruption_rejected() {
+    let now = 1_750_000_000_000u64;
+    let (mut alice, _c1, inv) = RoomSession::create("Ops", Some("Alice"), 3_600_000, false, now).unwrap();
+
+    // Admit Bob (epoch 2) and malicious Eve (epoch 3)
+    let (pending_bob, _pkg_b, blob_b) = RoomSession::prepare_join(&inv, Some("Bob"), now + 10).unwrap();
+    let verified_b = alice.unwrap_join_request(&blob_b, now + 11).unwrap();
+    let commit2 = alice.add_member(&verified_b, Some(&inv.invite_id_hex()), now + 12).unwrap();
+    let mut bob = pending_bob.complete_join(&commit2, now + 13).unwrap();
+
+    let (pending_eve, _pkg_e, blob_e) = RoomSession::prepare_join(&inv, Some("Eve"), now + 20).unwrap();
+    let verified_e = alice.unwrap_join_request(&blob_e, now + 21).unwrap();
+    let commit3 = alice.add_member(&verified_e, Some(&inv.invite_id_hex()), now + 22).unwrap();
+    bob.apply_commit(&commit3, now + 23).unwrap();
+    let mut eve = pending_eve.complete_join(&commit3, now + 24).unwrap();
+
+    // Verify sealed-sender envelope does NOT leak sender_member_id in cleartext JSON
+    let real_alice_env = alice
+        .encrypt_message(
+            &RoomAppPayload::Text {
+                msg_id: "real-a-0".into(),
+                text: "authentic alice message".into(),
+                display_name: "Alice".into(),
+                sent_at_ms: now + 30,
+                attachment: None,
+            },
+            now + 30,
+        )
+        .unwrap();
+    let wire_json = serde_json::to_string(&real_alice_env).unwrap();
+    assert!(!wire_json.contains(alice.local_member_id()));
+
+    // Attack 1: Malicious authorized member Eve sends an envelope and tries to tamper with ciphertext
+    // or substitute Alice's sender identity — MUST be rejected BEFORE advancing Alice's receive chain!
+    let mut forged = eve
+        .encrypt_message(
+            &RoomAppPayload::Rename {
+                display_name: "HACKED-ALICE".into(),
+                sent_at_ms: now + 31,
+            },
+            now + 31,
+        )
+        .unwrap();
+    // Flip a byte in sealed_header so AEAD fails, and also test Eve's authentic Rename cannot rename Alice
+    let mut hdr_bytes = b64_decode(&forged.sealed_header_b64).unwrap();
+    hdr_bytes[0] ^= 0xAA;
+    forged.sealed_header_b64 = b64_encode(&hdr_bytes);
+    assert_eq!(
+        bob.decrypt_message_verified(&forged, now + 32).err(),
+        Some(CocoonError::AeadFailure)
+    );
+
+    // Attack 2: Eve sends a valid signed Rename from Eve -> Bob updates ONLY Eve's name, never Alice's
+    let eve_rename = eve.set_local_display_name("FakeAlice", now + 33).unwrap();
+    let dec_rename = bob.decrypt_message_verified(&eve_rename, now + 34).unwrap();
+    assert_eq!(dec_rename.sender_member_id, eve.local_member_id());
+    let bob_snap = bob.snapshot();
+    assert_eq!(
+        bob_snap
+            .members
+            .iter()
+            .find(|m| m.member_id == alice.local_member_id())
+            .unwrap()
+            .display_name,
+        "Alice"
+    );
+
+    // Attack 3: Eve crafts a raw envelope claiming sender_member_id = Alice with Eve's own ML-DSA-87 signature
+    // (or corrupted body) -> Bob MUST reject signature BEFORE touching Alice's SenderChain!
+    let mut tampered_alice = real_alice_env.clone();
+    let mut ct_bytes = b64_decode(&tampered_alice.ct_b64).unwrap();
+    ct_bytes[0] ^= 0x55;
+    tampered_alice.ct_b64 = b64_encode(&ct_bytes);
+    assert!(bob.decrypt_message_verified(&tampered_alice, now + 35).is_err());
+
+    // Alice's real seq=0 message MUST still decrypt cleanly on Bob (receive chain was NOT corrupted!)
+    let ok_alice = bob.decrypt_message_verified(&real_alice_env, now + 36).unwrap();
+    assert_eq!(ok_alice.sender_member_id, alice.local_member_id());
+    assert_eq!(ok_alice.seq, 0);
+    match ok_alice.payload {
+        RoomAppPayload::Text { text, .. } => assert_eq!(text, "authentic alice message"),
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    // Recipient prekey rotation without epoch contention: Bob sends signed PrekeyUpdate,
+    // Host Alice sequences epoch 4 rekey wrapping to Bob's new prekey, Bob promotes & zeroizes old prekey!
+    assert!(bob.snapshot().needs_prekey_rotation);
+    let pk_update = bob.rotate_local_prekey(now + 40).unwrap();
+    let v_upd = alice.decrypt_message_verified(&pk_update, now + 41).unwrap();
+    assert_eq!(v_upd.sender_member_id, bob.local_member_id());
+    let commit4 = alice.rekey_room(now + 42).unwrap();
+    bob.apply_commit(&commit4, now + 43).unwrap();
+    eve.apply_commit(&commit4, now + 43).unwrap();
+    assert!(!bob.snapshot().needs_prekey_rotation);
+    assert_eq!(alice.epoch(), 4);
+    assert_eq!(bob.epoch(), 4);
+
+    // Non-host Bob CANNOT unilaterally sequence epoch commits (prevents split-brain rekey storms)
+    assert!(matches!(bob.rekey_room(now + 44), Err(CocoonError::Unauthorized(_))));
+}
+
+#[test]
+fn malicious_relay_forks_unauthenticated_welcome_and_illegal_rekey_mutations_rejected() {
+    use crate::room::CommitAction;
+
+    let now = 1_750_000_000_000u64;
+    let (mut alice, _c1, inv) = RoomSession::create("SecureRoom", Some("Alice"), 3_600_000, false, now).unwrap();
+
+    // 1. Malicious relay strips or forges welcome_auth_b64 on Welcome commit -> joiner MUST reject!
+    let (pending_bob_bad, _pkg_b1, blob_b1) = RoomSession::prepare_join(&inv, Some("Bob"), now + 10).unwrap();
+    let verified_b1 = alice.unwrap_join_request(&blob_b1, now + 11).unwrap();
+    let mut commit2 = alice.add_member(&verified_b1, Some(&inv.invite_id_hex()), now + 12).unwrap();
+    assert!(commit2.welcome_auth_b64.is_some());
+
+    let mut forged_welcome = commit2.clone();
+    forged_welcome.welcome_auth_b64 = Some(b64_encode(&[0u8; 48]));
+    assert_eq!(
+        pending_bob_bad.complete_join(&forged_welcome, now + 13).err(),
+        Some(CocoonError::KeyConfirmationFailed)
+    );
+
+    // Valid join succeeds with authentic welcome_auth_b64
+    let (pending_bob, _pkg_b, blob_b) = RoomSession::prepare_join(&inv, Some("Bob"), now + 20).unwrap();
+    let verified_b = alice.unwrap_join_request(&blob_b, now + 21).unwrap();
+    commit2 = alice.add_member(&verified_b, Some(&inv.invite_id_hex()), now + 22).unwrap();
+    let mut bob = pending_bob.complete_join(&commit2, now + 23).unwrap();
+
+    // 2. Host equivocation / relay-induced fork detection (two different commits for same epoch):
+    // Clone-free equivocation test: capture valid commit3, then simulate a conflicting signed commit
+    // at epoch 3 (already observed by Bob) -> Bob MUST detect ForkDetected (never silently diverge)!
+    let (pending_c, _pkg_c, blob_c) = RoomSession::prepare_join(&inv, Some("Charlie"), now + 30).unwrap();
+    let verified_c = alice.unwrap_join_request(&blob_c, now + 31).unwrap();
+    let commit_c = alice.add_member(&verified_c, Some(&inv.invite_id_hex()), now + 32).unwrap();
+    bob.apply_commit(&commit_c, now + 33).unwrap();
+    let mut charlie = pending_c.complete_join(&commit_c, now + 34).unwrap();
+
+    // Replay of identical commit_c -> StaleEpoch (not fork); conflicting epoch-4 commits -> ForkDetected!
+    assert!(matches!(
+        bob.apply_commit(&commit_c, now + 35),
+        Err(CocoonError::StaleEpoch { .. })
+    ));
+
+    let commit4 = alice.rekey_room(now + 40).unwrap();
+    charlie.apply_commit(&commit4, now + 41).unwrap();
+    bob.apply_commit(&commit4, now + 41).unwrap();
+
+    // 3. Non-host tries to mutate room expiration, host_member_id, or Create action -> REJECTED!
+    let mut bad_ttl = commit4.clone();
+    bad_ttl.expires_at_ms += 999_999;
+    assert!(charlie.apply_commit(&bad_ttl, now + 45).is_err());
+
+    let mut bad_host = commit4.clone();
+    bad_host.host_member_id = bob.local_member_id().to_string();
+    assert!(charlie.apply_commit(&bad_host, now + 45).is_err());
+
+    let mut bad_action = commit4.clone();
+    bad_action.action = CommitAction::Create;
+    assert!(charlie.apply_commit(&bad_action, now + 45).is_err());
+}
+
+#[test]
+fn cocoon_drop_streaming_file_transfer_adversarial_and_filename_sanitization() {
+    use crate::transfer::{
+        sanitize_filename, FileTransferReceiver, FileTransferSender, DEFAULT_DROP_CHUNK_BYTES,
+    };
+
+    // 1. Malicious filename sanitization
+    assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
+    assert_eq!(sanitize_filename("C:\\Windows\\System32\\cmd.exe"), "cmd.exe");
+    assert_eq!(sanitize_filename("invoice\u{202E}gpj.exe"), "invoicegpj.exe");
+    assert_eq!(sanitize_filename("CON.txt"), "file_CON.txt");
+    assert_eq!(sanitize_filename("   ...  "), "cocoon-file.bin");
+    assert_eq!(sanitize_filename("bad\0name\n.pdf"), "badname.pdf");
+
+    // 2. Authenticated hybrid-KEM FileKeyGrant + bounded streaming transfer (256 KiB across 4 chunks)
+    let now = 1_750_000_000_000u64;
+    let (mut alice, _c1, inv) = RoomSession::create("Drop", Some("Alice"), 3_600_000, false, now).unwrap();
+    let (pending_bob, _pkg_b, blob_b) = RoomSession::prepare_join(&inv, Some("Bob"), now + 10).unwrap();
+    let verified_b = alice.unwrap_join_request(&blob_b, now + 11).unwrap();
+    let commit2 = alice.add_member(&verified_b, Some(&inv.invite_id_hex()), now + 12).unwrap();
+    let mut bob = pending_bob.complete_join(&commit2, now + 13).unwrap();
+
+    let (pending_eve, _pkg_e, blob_e) = RoomSession::prepare_join(&inv, Some("Eve"), now + 15).unwrap();
+    let verified_e = alice.unwrap_join_request(&blob_e, now + 16).unwrap();
+    let commit3 = alice.add_member(&verified_e, Some(&inv.invite_id_hex()), now + 17).unwrap();
+    bob.apply_commit(&commit3, now + 18).unwrap();
+    let mut eve = pending_eve.complete_join(&commit3, now + 19).unwrap();
+
+    let file_data: Vec<u8> = (0..(DEFAULT_DROP_CHUNK_BYTES * 3 + 1337))
+        .map(|i| ((i * 31) ^ (i >> 5)) as u8)
+        .collect();
+
+    let mut sender = FileTransferSender::new(
+        *alice.room_id(),
+        alice.epoch(),
+        alice.local_member_id().to_string(),
+        "../../secret-report.pdf",
+        "application/pdf",
+        file_data.len() as u64,
+        DEFAULT_DROP_CHUNK_BYTES,
+    )
+    .unwrap();
+    assert_eq!(sender.file_name, "secret-report.pdf");
+    assert_eq!(sender.total_chunks, 4);
+
+    // Grant transfer key ONLY to Bob (Eve cannot unwrap!)
+    let grant = alice
+        .wrap_transfer_key_for_member(
+            &sender.transfer_id,
+            bob.local_member_id(),
+            sender.transfer_key().unwrap(),
+            now + 25,
+        )
+        .unwrap();
+    assert!(eve
+        .unwrap_transfer_key(&grant, alice.local_member_id(), now + 26)
+        .is_err());
+
+    let (tid, bob_key) = bob
+        .unwrap_transfer_key(&grant, alice.local_member_id(), now + 26)
+        .unwrap();
+    assert_eq!(tid, sender.transfer_id);
+
+    let mut receiver = FileTransferReceiver::new(
+        sender.transfer_id.clone(),
+        *bob.room_id(),
+        bob.epoch(),
+        alice.local_member_id().to_string(),
+        &sender.file_name,
+        sender.total_bytes,
+        sender.chunk_size,
+        sender.total_chunks,
+        *bob_key,
+    )
+    .unwrap();
+
+    let mut chunks = Vec::new();
+    for (idx, slice) in file_data.chunks(DEFAULT_DROP_CHUNK_BYTES).enumerate() {
+        chunks.push(sender.encrypt_next_chunk(idx as u64, slice).unwrap());
+    }
+    let digest = sender.finish_digest_hex().unwrap();
+
+    // Adversarial checks: out-of-order rejected, tampered chunk rejected, premature completion rejected
+    assert!(receiver.decrypt_chunk(&chunks[1]).is_err());
+    let mut bad_c0 = chunks[0].clone();
+    let mut raw_ct = b64_decode(&bad_c0.ct_b64).unwrap();
+    raw_ct[0] ^= 0xFF;
+    bad_c0.ct_b64 = b64_encode(&raw_ct);
+    assert_eq!(receiver.decrypt_chunk(&bad_c0).err(), Some(CocoonError::AeadFailure));
+
+    // Stream all chunks in order, verifying replay rejection on chunk 0
+    let mut recovered = Vec::with_capacity(file_data.len());
+    for (idx, ch) in chunks.iter().enumerate() {
+        let pt = receiver.decrypt_chunk(ch).unwrap();
+        recovered.extend_from_slice(&pt);
+        if idx == 0 {
+            assert!(matches!(
+                receiver.decrypt_chunk(ch),
+                Err(CocoonError::ReplayDetected(_))
+            ));
+            // Truncated transfer completion MUST fail
+            assert!(receiver.verify_completion(&digest).is_err());
+        }
+    }
+    assert_eq!(recovered, file_data);
+    receiver.verify_completion(&digest).unwrap();
+
+    // Removed member cannot receive new transfer key grants
+    let commit_rm = alice.remove_member(eve.local_member_id(), now + 50).unwrap();
+    bob.apply_commit(&commit_rm, now + 51).unwrap();
+    assert!(alice
+        .wrap_transfer_key_for_member("new-xfer", eve.local_member_id(), &[7u8; 32], now + 52)
+        .is_err());
+}
+
+#[test]
+fn signed_release_manifest_ml_dsa87_verification_and_path_traversal_rejection() {
+    use crate::signing::{
+        generate_release_signing_key, sign_release_manifest, validate_manifest_path,
+        verify_release_manifest, ManifestFileEntry, ReleaseManifest, RELEASE_MANIFEST_FORMAT,
+    };
+
+    let (seed_b64, pub_b64, key_id) = generate_release_signing_key().unwrap();
+    let (_other_seed, other_pub_b64, _) = generate_release_signing_key().unwrap();
+
+    let manifest = ReleaseManifest {
+        format: RELEASE_MANIFEST_FORMAT.into(),
+        v: PROTOCOL_VERSION,
+        version: "4.0.0".into(),
+        target: "x86_64-pc-windows-gnu".into(),
+        built_at_ms: 1_750_000_000_000,
+        signing_key_id: key_id,
+        files: vec![
+            ManifestFileEntry {
+                path: "cocoon-relay.exe".into(),
+                sha256_hex: "a".repeat(64),
+                size_bytes: 1_045_504,
+                executable: true,
+            },
+            ManifestFileEntry {
+                path: "client/index.html".into(),
+                sha256_hex: "b".repeat(64),
+                size_bytes: 760,
+                executable: false,
+            },
+        ],
+    };
+
+    let signed = sign_release_manifest(manifest, &seed_b64).unwrap();
+    verify_release_manifest(&signed, &pub_b64).unwrap();
+
+    // Anti-rollback floor check (rejects older validly signed release)
+    assert!(matches!(
+        crate::signing::verify_release_manifest_with_floor(&signed, &pub_b64, 1_760_000_000_000),
+        Err(CocoonError::DowngradeOrVersionMismatch(_))
+    ));
+
+    // Case-insensitive cross-platform path collision MUST be rejected
+    let collision_manifest = ReleaseManifest {
+        format: RELEASE_MANIFEST_FORMAT.into(),
+        v: PROTOCOL_VERSION,
+        version: "4.0.0".into(),
+        target: "test".into(),
+        built_at_ms: 1_750_000_000_000,
+        signing_key_id: String::new(),
+        files: vec![
+            ManifestFileEntry {
+                path: "client/Index.html".into(),
+                sha256_hex: "a".repeat(64),
+                size_bytes: 10,
+                executable: false,
+            },
+            ManifestFileEntry {
+                path: "client/index.html".into(),
+                sha256_hex: "b".repeat(64),
+                size_bytes: 10,
+                executable: false,
+            },
+        ],
+    };
+    assert!(sign_release_manifest(collision_manifest, &seed_b64).is_err());
+
+    // Wrong independent public key MUST fail
+    assert!(verify_release_manifest(&signed, &other_pub_b64).is_err());
+
+    // Tampered file hash MUST fail
+    let mut tampered = signed.clone();
+    tampered.manifest.files[0].sha256_hex = "c".repeat(64);
+    assert!(verify_release_manifest(&tampered, &pub_b64).is_err());
+
+    // Path traversal / absolute / backslash / drive paths MUST be rejected
+    assert!(validate_manifest_path("../evil.exe").is_err());
+    assert!(validate_manifest_path("/etc/passwd").is_err());
+    assert!(validate_manifest_path("client\\index.html").is_err());
+    assert!(validate_manifest_path("C:/evil.exe").is_err());
+    assert!(validate_manifest_path("client/./index.html").is_err());
+    assert!(validate_manifest_path("client/assets/index.js").is_ok());
+}

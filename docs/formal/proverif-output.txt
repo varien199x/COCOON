@@ -1,0 +1,402 @@
+Process 0 (that is, the initial process):
+{1}new host_sk_a: skey;
+{2}new room_id_a: bitstring;
+{3}new invite_id_a: bitstring;
+{4}new invite_secret_a: bitstring;
+{5}new host_sk_b: skey;
+{6}new room_id_b: bitstring;
+{7}new invite_id_b: bitstring;
+{8}new invite_secret_b: bitstring;
+(
+    {9}out(c_invite_2p, (room_id_a,invite_id_a,invite_secret_a))
+) | (
+    {10}let host_sk: skey = host_sk_a in
+    {11}let room_id: bitstring = room_id_a in
+    {12}let invite_id: bitstring = invite_id_a in
+    {13}let invite_secret: bitstring = invite_secret_a in
+    {14}let host_pk: pkey = pk(host_sk) in
+    {15}let inv_key: key = hkdf(invite_secret,(DOM_INVITE_KEY,room_id,invite_id)) in
+    {16}new init_chain: bitstring;
+    {17}let th1: bitstring = hash((room_id,host_pk)) in
+    {18}in(c_relay, sealed_join: bitstring);
+    {19}let (bob_pk: pkey,bob_kem_pk: kem_pk,pkg_sig: bitstring) = aead_dec(sealed_join,(room_id,invite_id),inv_key) in
+    {20}if (verify(pkg_sig,(room_id,bob_pk,bob_kem_pk),bob_pk) = true) then
+    {21}new fresh_e2: bitstring;
+    {22}let epoch_secret2: key = hkdf((init_chain,fresh_e2),(DOM_EPOCH,th1)) in
+    {23}new kem_r2: bitstring;
+    {24}let ct2: bitstring = kem_encap(bob_kem_pk,kem_r2) in
+    {25}let wrap_k2: key = kem_ss(bob_kem_pk,kem_r2) in
+    {26}let wrapped_e2: bitstring = aead_enc((epoch_secret2,room_id),(room_id,bob_pk),wrap_k2) in
+    {27}let commit2_body: bitstring = (room_id,th1,host_pk,bob_pk,bob_kem_pk,ct2,wrapped_e2) in
+    {28}let th2: bitstring = hash(commit2_body) in
+    {29}let welcome_auth: bitstring = hmac(inv_key,(DOM_WELCOME_AUTH,room_id,invite_id,th2)) in
+    {30}let commit2_sig: bitstring = sign(commit2_body,host_sk) in
+    {31}event HostAdmitted(bob_pk,room_id,th2);
+    {32}out(c_relay, (commit2_body,welcome_auth,commit2_sig));
+    {33}let meta_k2: key = hkdf((epoch_secret2,th2),DOM_META_KEY) in
+    {34}let next_chain2: key = hkdf((epoch_secret2,th2),DOM_NEXT_CHAIN) in
+    {35}let host_chain2: key = hkdf((epoch_secret2,th2),(DOM_SENDER_CHAIN,host_pk)) in
+    {36}let msg_k2: key = hkdf((host_chain2,th2),DOM_MSG_KEY) in
+    {37}let body_ct: bitstring = aead_enc(msg_epoch2_fs,(room_id,th2,host_pk),msg_k2) in
+    {38}let msg_sig: bitstring = sign((room_id,th2,host_pk,body_ct),host_sk) in
+    {39}let sealed_hdr: bitstring = aead_enc((host_pk,msg_sig),(room_id,th2,body_ct),meta_k2) in
+    {40}event SenderSentMsg(host_pk,th2,msg_epoch2_fs);
+    {41}out(c_relay, (sealed_hdr,body_ct));
+    {42}phase 1;
+    {43}out(c_relay, (next_chain2,meta_k2))
+) | (
+    {44}in(c_invite_2p, (room_id_1: bitstring,invite_id_1: bitstring,invite_secret_1: bitstring));
+    {45}let inv_key_1: key = hkdf(invite_secret_1,(DOM_INVITE_KEY,room_id_1,invite_id_1)) in
+    {46}new bob_sk: skey;
+    {47}new bob_kem_sk: kem_sk;
+    {48}let bob_pk_1: pkey = pk(bob_sk) in
+    {49}let bob_kem_pk_1: kem_pk = kem_pub(bob_kem_sk) in
+    {50}let pkg_sig_1: bitstring = sign((room_id_1,bob_pk_1,bob_kem_pk_1),bob_sk) in
+    {51}let sealed_join_1: bitstring = aead_enc((bob_pk_1,bob_kem_pk_1,pkg_sig_1),(room_id_1,invite_id_1),inv_key_1) in
+    {52}out(c_relay, sealed_join_1);
+    {53}in(c_relay, (commit2_body_1: bitstring,welcome_auth_1: bitstring,commit2_sig_1: bitstring));
+    {54}let (=room_id_1,th1_1: bitstring,host_pk_1: pkey,=bob_pk_1,=bob_kem_pk_1,ct2_1: bitstring,wrapped_e2_1: bitstring) = commit2_body_1 in
+    {55}let th2_1: bitstring = hash(commit2_body_1) in
+    {56}if (verify(commit2_sig_1,commit2_body_1,host_pk_1) = true) then
+    {57}if (welcome_auth_1 = hmac(inv_key_1,(DOM_WELCOME_AUTH,room_id_1,invite_id_1,th2_1))) then
+    {58}let wrap_k2_1: key = kem_decap(ct2_1,bob_kem_sk) in
+    {59}let (epoch_secret2_1: key,=room_id_1) = aead_dec(wrapped_e2_1,(room_id_1,bob_pk_1),wrap_k2_1) in
+    {60}event JoinerAccepted(host_pk_1,bob_pk_1,room_id_1,th2_1);
+    {61}let meta_k2_1: key = hkdf((epoch_secret2_1,th2_1),DOM_META_KEY) in
+    {62}let host_chain2_1: key = hkdf((epoch_secret2_1,th2_1),(DOM_SENDER_CHAIN,host_pk_1)) in
+    {63}let msg_k2_1: key = hkdf((host_chain2_1,th2_1),DOM_MSG_KEY) in
+    {64}in(c_relay, (sealed_hdr_1: bitstring,body_ct_1: bitstring));
+    {65}let (sender_pk: pkey,msg_sig_1: bitstring) = aead_dec(sealed_hdr_1,(room_id_1,th2_1,body_ct_1),meta_k2_1) in
+    {66}if (sender_pk = host_pk_1) then
+    {67}if (verify(msg_sig_1,(room_id_1,th2_1,sender_pk,body_ct_1),sender_pk) = true) then
+    {68}let pt: bitstring = aead_dec(body_ct_1,(room_id_1,th2_1,sender_pk),msg_k2_1) in
+    {69}event RecvAuthMsg(sender_pk,th2_1,pt)
+) | (
+    {70}out(c_invite_3p, (room_id_b,invite_id_b,invite_secret_b))
+) | (
+    {71}let host_sk_1: skey = host_sk_b in
+    {72}let room_id_2: bitstring = room_id_b in
+    {73}let invite_id_2: bitstring = invite_id_b in
+    {74}let invite_secret_2: bitstring = invite_secret_b in
+    {75}let host_pk_2: pkey = pk(host_sk_1) in
+    {76}let inv_key_2: key = hkdf(invite_secret_2,(DOM_INVITE_KEY,room_id_2,invite_id_2)) in
+    {77}new init_chain_1: bitstring;
+    {78}let th1_2: bitstring = hash((room_id_2,host_pk_2)) in
+    {79}in(c_relay, sealed_join_2: bitstring);
+    {80}let (bob_pk_2: pkey,bob_kem_pk_2: kem_pk,pkg_sig_2: bitstring) = aead_dec(sealed_join_2,(room_id_2,invite_id_2),inv_key_2) in
+    {81}if (verify(pkg_sig_2,(room_id_2,bob_pk_2,bob_kem_pk_2),bob_pk_2) = true) then
+    {82}new fresh_e2_1: bitstring;
+    {83}let epoch_secret2_2: key = hkdf((init_chain_1,fresh_e2_1),(DOM_EPOCH,th1_2)) in
+    {84}new kem_r2_1: bitstring;
+    {85}let ct2_2: bitstring = kem_encap(bob_kem_pk_2,kem_r2_1) in
+    {86}let wrap_k2_2: key = kem_ss(bob_kem_pk_2,kem_r2_1) in
+    {87}let wrapped_e2_2: bitstring = aead_enc((epoch_secret2_2,room_id_2),(room_id_2,bob_pk_2),wrap_k2_2) in
+    {88}let commit2_body_2: bitstring = (room_id_2,th1_2,host_pk_2,bob_pk_2,bob_kem_pk_2,ct2_2,wrapped_e2_2) in
+    {89}let th2_2: bitstring = hash(commit2_body_2) in
+    {90}let welcome_auth_2: bitstring = hmac(inv_key_2,(DOM_WELCOME_AUTH,room_id_2,invite_id_2,th2_2)) in
+    {91}let commit2_sig_2: bitstring = sign(commit2_body_2,host_sk_1) in
+    {92}event HostAdmitted(bob_pk_2,room_id_2,th2_2);
+    {93}out(c_relay, (commit2_body_2,welcome_auth_2,commit2_sig_2));
+    {94}let meta_k2_2: key = hkdf((epoch_secret2_2,th2_2),DOM_META_KEY) in
+    {95}let next_chain2_1: key = hkdf((epoch_secret2_2,th2_2),DOM_NEXT_CHAIN) in
+    {96}out(c_relay, (epoch_secret2_2,meta_k2_2,next_chain2_1,room_id_2));
+    {97}let host_chain2_2: key = hkdf((epoch_secret2_2,th2_2),(DOM_SENDER_CHAIN,host_pk_2)) in
+    {98}let msg_k2_2: key = hkdf((host_chain2_2,th2_2),DOM_MSG_KEY) in
+    {99}let body_ct_2: bitstring = aead_enc(msg_insider_auth,(room_id_2,th2_2,host_pk_2),msg_k2_2) in
+    {100}let msg_sig_2: bitstring = sign((room_id_2,th2_2,host_pk_2,body_ct_2),host_sk_1) in
+    {101}let sealed_hdr_2: bitstring = aead_enc((host_pk_2,msg_sig_2),(room_id_2,th2_2,body_ct_2),meta_k2_2) in
+    {102}event SenderSentMsg(host_pk_2,th2_2,msg_insider_auth);
+    {103}out(c_relay, (sealed_hdr_2,body_ct_2));
+    {104}new transfer_id: bitstring;
+    {105}new transfer_key: key;
+    {106}new kem_rd: bitstring;
+    {107}let drop_ct_kem: bitstring = kem_encap(bob_kem_pk_2,kem_rd) in
+    {108}let drop_wk: key = kem_ss(bob_kem_pk_2,kem_rd) in
+    {109}let drop_grant: bitstring = aead_enc((transfer_key,transfer_id),(room_id_2,host_pk_2,bob_pk_2),drop_wk) in
+    {110}let chunk_k: key = hkdf((transfer_key,transfer_id),DOM_DROP_KEY) in
+    {111}let chunk_ct: bitstring = aead_enc(drop_file_for_bob,(room_id_2,transfer_id,host_pk_2),chunk_k) in
+    {112}out(c_relay, (drop_ct_kem,drop_grant,chunk_ct));
+    {113}new fresh_e3: bitstring;
+    {114}let epoch_secret3: key = hkdf((next_chain2_1,fresh_e3),(DOM_EPOCH,th2_2)) in
+    {115}let th3: bitstring = hash((room_id_2,th2_2,host_pk_2,bob_pk_2)) in
+    {116}event HostRemovedEve(th3);
+    {117}new kem_r3: bitstring;
+    {118}let ct3: bitstring = kem_encap(bob_kem_pk_2,kem_r3) in
+    {119}let wrap_k3: key = kem_ss(bob_kem_pk_2,kem_r3) in
+    {120}let wrapped_e3: bitstring = aead_enc((epoch_secret3,room_id_2),(room_id_2,bob_pk_2),wrap_k3) in
+    {121}let host_chain3: key = hkdf((epoch_secret3,th3),(DOM_SENDER_CHAIN,host_pk_2)) in
+    {122}let msg_k3: key = hkdf((host_chain3,th3),DOM_MSG_KEY) in
+    {123}out(c_relay, (ct3,wrapped_e3,aead_enc(msg_after_eve_removal,(room_id_2,th3,host_pk_2),msg_k3)))
+) | (
+    {124}in(c_invite_3p, (room_id_3: bitstring,invite_id_3: bitstring,invite_secret_3: bitstring));
+    {125}let inv_key_3: key = hkdf(invite_secret_3,(DOM_INVITE_KEY,room_id_3,invite_id_3)) in
+    {126}new bob_sk_1: skey;
+    {127}new bob_kem_sk_1: kem_sk;
+    {128}let bob_pk_3: pkey = pk(bob_sk_1) in
+    {129}let bob_kem_pk_3: kem_pk = kem_pub(bob_kem_sk_1) in
+    {130}let pkg_sig_3: bitstring = sign((room_id_3,bob_pk_3,bob_kem_pk_3),bob_sk_1) in
+    {131}let sealed_join_3: bitstring = aead_enc((bob_pk_3,bob_kem_pk_3,pkg_sig_3),(room_id_3,invite_id_3),inv_key_3) in
+    {132}out(c_relay, sealed_join_3);
+    {133}in(c_relay, (commit2_body_3: bitstring,welcome_auth_3: bitstring,commit2_sig_3: bitstring));
+    {134}let (=room_id_3,th1_3: bitstring,host_pk_3: pkey,=bob_pk_3,=bob_kem_pk_3,ct2_3: bitstring,wrapped_e2_3: bitstring) = commit2_body_3 in
+    {135}let th2_3: bitstring = hash(commit2_body_3) in
+    {136}if (verify(commit2_sig_3,commit2_body_3,host_pk_3) = true) then
+    {137}if (welcome_auth_3 = hmac(inv_key_3,(DOM_WELCOME_AUTH,room_id_3,invite_id_3,th2_3))) then
+    {138}let wrap_k2_3: key = kem_decap(ct2_3,bob_kem_sk_1) in
+    {139}let (epoch_secret2_3: key,=room_id_3) = aead_dec(wrapped_e2_3,(room_id_3,bob_pk_3),wrap_k2_3) in
+    {140}event JoinerAccepted(host_pk_3,bob_pk_3,room_id_3,th2_3);
+    {141}let meta_k2_3: key = hkdf((epoch_secret2_3,th2_3),DOM_META_KEY) in
+    {142}let host_chain2_3: key = hkdf((epoch_secret2_3,th2_3),(DOM_SENDER_CHAIN,host_pk_3)) in
+    {143}let msg_k2_3: key = hkdf((host_chain2_3,th2_3),DOM_MSG_KEY) in
+    {144}in(c_relay, (sealed_hdr_3: bitstring,body_ct_3: bitstring));
+    {145}let (sender_pk_1: pkey,msg_sig_3: bitstring) = aead_dec(sealed_hdr_3,(room_id_3,th2_3,body_ct_3),meta_k2_3) in
+    {146}if (sender_pk_1 = host_pk_3) then
+    {147}if (verify(msg_sig_3,(room_id_3,th2_3,sender_pk_1,body_ct_3),sender_pk_1) = true) then
+    {148}let pt_1: bitstring = aead_dec(body_ct_3,(room_id_3,th2_3,sender_pk_1),msg_k2_3) in
+    {149}event RecvAuthMsg(sender_pk_1,th2_3,pt_1)
+)
+
+--  Process 1 (that is, process 0, with let moved downwards):
+{1}new host_sk_a: skey;
+{2}new room_id_a: bitstring;
+{3}new invite_id_a: bitstring;
+{4}new invite_secret_a: bitstring;
+{5}new host_sk_b: skey;
+{6}new room_id_b: bitstring;
+{7}new invite_id_b: bitstring;
+{8}new invite_secret_b: bitstring;
+(
+    {9}out(c_invite_2p, (room_id_a,invite_id_a,invite_secret_a))
+) | (
+    {16}new init_chain: bitstring;
+    {18}in(c_relay, sealed_join: bitstring);
+    {13}let invite_secret: bitstring = invite_secret_a in
+    {12}let invite_id: bitstring = invite_id_a in
+    {11}let room_id: bitstring = room_id_a in
+    {15}let inv_key: key = hkdf(invite_secret,(DOM_INVITE_KEY,room_id,invite_id)) in
+    {19}let (bob_pk: pkey,bob_kem_pk: kem_pk,pkg_sig: bitstring) = aead_dec(sealed_join,(room_id,invite_id),inv_key) in
+    {20}if (verify(pkg_sig,(room_id,bob_pk,bob_kem_pk),bob_pk) = true) then
+    {21}new fresh_e2: bitstring;
+    {23}new kem_r2: bitstring;
+    {25}let wrap_k2: key = kem_ss(bob_kem_pk,kem_r2) in
+    {10}let host_sk: skey = host_sk_a in
+    {14}let host_pk: pkey = pk(host_sk) in
+    {17}let th1: bitstring = hash((room_id,host_pk)) in
+    {22}let epoch_secret2: key = hkdf((init_chain,fresh_e2),(DOM_EPOCH,th1)) in
+    {26}let wrapped_e2: bitstring = aead_enc((epoch_secret2,room_id),(room_id,bob_pk),wrap_k2) in
+    {24}let ct2: bitstring = kem_encap(bob_kem_pk,kem_r2) in
+    {27}let commit2_body: bitstring = (room_id,th1,host_pk,bob_pk,bob_kem_pk,ct2,wrapped_e2) in
+    {28}let th2: bitstring = hash(commit2_body) in
+    {31}event HostAdmitted(bob_pk,room_id,th2);
+    {30}let commit2_sig: bitstring = sign(commit2_body,host_sk) in
+    {29}let welcome_auth: bitstring = hmac(inv_key,(DOM_WELCOME_AUTH,room_id,invite_id,th2)) in
+    {32}out(c_relay, (commit2_body,welcome_auth,commit2_sig));
+    {40}event SenderSentMsg(host_pk,th2,msg_epoch2_fs);
+    {35}let host_chain2: key = hkdf((epoch_secret2,th2),(DOM_SENDER_CHAIN,host_pk)) in
+    {36}let msg_k2: key = hkdf((host_chain2,th2),DOM_MSG_KEY) in
+    {37}let body_ct: bitstring = aead_enc(msg_epoch2_fs,(room_id,th2,host_pk),msg_k2) in
+    {38}let msg_sig: bitstring = sign((room_id,th2,host_pk,body_ct),host_sk) in
+    {33}let meta_k2: key = hkdf((epoch_secret2,th2),DOM_META_KEY) in
+    {39}let sealed_hdr: bitstring = aead_enc((host_pk,msg_sig),(room_id,th2,body_ct),meta_k2) in
+    {41}out(c_relay, (sealed_hdr,body_ct));
+    {42}phase 1;
+    {34}let next_chain2: key = hkdf((epoch_secret2,th2),DOM_NEXT_CHAIN) in
+    {43}out(c_relay, (next_chain2,meta_k2))
+) | (
+    {44}in(c_invite_2p, (room_id_1: bitstring,invite_id_1: bitstring,invite_secret_1: bitstring));
+    {46}new bob_sk: skey;
+    {47}new bob_kem_sk: kem_sk;
+    {49}let bob_kem_pk_1: kem_pk = kem_pub(bob_kem_sk) in
+    {48}let bob_pk_1: pkey = pk(bob_sk) in
+    {50}let pkg_sig_1: bitstring = sign((room_id_1,bob_pk_1,bob_kem_pk_1),bob_sk) in
+    {45}let inv_key_1: key = hkdf(invite_secret_1,(DOM_INVITE_KEY,room_id_1,invite_id_1)) in
+    {51}let sealed_join_1: bitstring = aead_enc((bob_pk_1,bob_kem_pk_1,pkg_sig_1),(room_id_1,invite_id_1),inv_key_1) in
+    {52}out(c_relay, sealed_join_1);
+    {53}in(c_relay, (commit2_body_1: bitstring,welcome_auth_1: bitstring,commit2_sig_1: bitstring));
+    {54}let (=room_id_1,th1_1: bitstring,host_pk_1: pkey,=bob_pk_1,=bob_kem_pk_1,ct2_1: bitstring,wrapped_e2_1: bitstring) = commit2_body_1 in
+    {56}if (verify(commit2_sig_1,commit2_body_1,host_pk_1) = true) then
+    {55}let th2_1: bitstring = hash(commit2_body_1) in
+    {57}if (welcome_auth_1 = hmac(inv_key_1,(DOM_WELCOME_AUTH,room_id_1,invite_id_1,th2_1))) then
+    {58}let wrap_k2_1: key = kem_decap(ct2_1,bob_kem_sk) in
+    {59}let (epoch_secret2_1: key,=room_id_1) = aead_dec(wrapped_e2_1,(room_id_1,bob_pk_1),wrap_k2_1) in
+    {60}event JoinerAccepted(host_pk_1,bob_pk_1,room_id_1,th2_1);
+    {64}in(c_relay, (sealed_hdr_1: bitstring,body_ct_1: bitstring));
+    {61}let meta_k2_1: key = hkdf((epoch_secret2_1,th2_1),DOM_META_KEY) in
+    {65}let (sender_pk: pkey,msg_sig_1: bitstring) = aead_dec(sealed_hdr_1,(room_id_1,th2_1,body_ct_1),meta_k2_1) in
+    {66}if (sender_pk = host_pk_1) then
+    {67}if (verify(msg_sig_1,(room_id_1,th2_1,sender_pk,body_ct_1),sender_pk) = true) then
+    {62}let host_chain2_1: key = hkdf((epoch_secret2_1,th2_1),(DOM_SENDER_CHAIN,host_pk_1)) in
+    {63}let msg_k2_1: key = hkdf((host_chain2_1,th2_1),DOM_MSG_KEY) in
+    {68}let pt: bitstring = aead_dec(body_ct_1,(room_id_1,th2_1,sender_pk),msg_k2_1) in
+    {69}event RecvAuthMsg(sender_pk,th2_1,pt)
+) | (
+    {70}out(c_invite_3p, (room_id_b,invite_id_b,invite_secret_b))
+) | (
+    {77}new init_chain_1: bitstring;
+    {79}in(c_relay, sealed_join_2: bitstring);
+    {74}let invite_secret_2: bitstring = invite_secret_b in
+    {73}let invite_id_2: bitstring = invite_id_b in
+    {72}let room_id_2: bitstring = room_id_b in
+    {76}let inv_key_2: key = hkdf(invite_secret_2,(DOM_INVITE_KEY,room_id_2,invite_id_2)) in
+    {80}let (bob_pk_2: pkey,bob_kem_pk_2: kem_pk,pkg_sig_2: bitstring) = aead_dec(sealed_join_2,(room_id_2,invite_id_2),inv_key_2) in
+    {81}if (verify(pkg_sig_2,(room_id_2,bob_pk_2,bob_kem_pk_2),bob_pk_2) = true) then
+    {82}new fresh_e2_1: bitstring;
+    {84}new kem_r2_1: bitstring;
+    {86}let wrap_k2_2: key = kem_ss(bob_kem_pk_2,kem_r2_1) in
+    {71}let host_sk_1: skey = host_sk_b in
+    {75}let host_pk_2: pkey = pk(host_sk_1) in
+    {78}let th1_2: bitstring = hash((room_id_2,host_pk_2)) in
+    {83}let epoch_secret2_2: key = hkdf((init_chain_1,fresh_e2_1),(DOM_EPOCH,th1_2)) in
+    {87}let wrapped_e2_2: bitstring = aead_enc((epoch_secret2_2,room_id_2),(room_id_2,bob_pk_2),wrap_k2_2) in
+    {85}let ct2_2: bitstring = kem_encap(bob_kem_pk_2,kem_r2_1) in
+    {88}let commit2_body_2: bitstring = (room_id_2,th1_2,host_pk_2,bob_pk_2,bob_kem_pk_2,ct2_2,wrapped_e2_2) in
+    {89}let th2_2: bitstring = hash(commit2_body_2) in
+    {92}event HostAdmitted(bob_pk_2,room_id_2,th2_2);
+    {91}let commit2_sig_2: bitstring = sign(commit2_body_2,host_sk_1) in
+    {90}let welcome_auth_2: bitstring = hmac(inv_key_2,(DOM_WELCOME_AUTH,room_id_2,invite_id_2,th2_2)) in
+    {93}out(c_relay, (commit2_body_2,welcome_auth_2,commit2_sig_2));
+    {95}let next_chain2_1: key = hkdf((epoch_secret2_2,th2_2),DOM_NEXT_CHAIN) in
+    {94}let meta_k2_2: key = hkdf((epoch_secret2_2,th2_2),DOM_META_KEY) in
+    {96}out(c_relay, (epoch_secret2_2,meta_k2_2,next_chain2_1,room_id_2));
+    {102}event SenderSentMsg(host_pk_2,th2_2,msg_insider_auth);
+    {97}let host_chain2_2: key = hkdf((epoch_secret2_2,th2_2),(DOM_SENDER_CHAIN,host_pk_2)) in
+    {98}let msg_k2_2: key = hkdf((host_chain2_2,th2_2),DOM_MSG_KEY) in
+    {99}let body_ct_2: bitstring = aead_enc(msg_insider_auth,(room_id_2,th2_2,host_pk_2),msg_k2_2) in
+    {100}let msg_sig_2: bitstring = sign((room_id_2,th2_2,host_pk_2,body_ct_2),host_sk_1) in
+    {101}let sealed_hdr_2: bitstring = aead_enc((host_pk_2,msg_sig_2),(room_id_2,th2_2,body_ct_2),meta_k2_2) in
+    {103}out(c_relay, (sealed_hdr_2,body_ct_2));
+    {104}new transfer_id: bitstring;
+    {105}new transfer_key: key;
+    {106}new kem_rd: bitstring;
+    {110}let chunk_k: key = hkdf((transfer_key,transfer_id),DOM_DROP_KEY) in
+    {111}let chunk_ct: bitstring = aead_enc(drop_file_for_bob,(room_id_2,transfer_id,host_pk_2),chunk_k) in
+    {108}let drop_wk: key = kem_ss(bob_kem_pk_2,kem_rd) in
+    {109}let drop_grant: bitstring = aead_enc((transfer_key,transfer_id),(room_id_2,host_pk_2,bob_pk_2),drop_wk) in
+    {107}let drop_ct_kem: bitstring = kem_encap(bob_kem_pk_2,kem_rd) in
+    {112}out(c_relay, (drop_ct_kem,drop_grant,chunk_ct));
+    {113}new fresh_e3: bitstring;
+    {115}let th3: bitstring = hash((room_id_2,th2_2,host_pk_2,bob_pk_2)) in
+    {116}event HostRemovedEve(th3);
+    {117}new kem_r3: bitstring;
+    {114}let epoch_secret3: key = hkdf((next_chain2_1,fresh_e3),(DOM_EPOCH,th2_2)) in
+    {121}let host_chain3: key = hkdf((epoch_secret3,th3),(DOM_SENDER_CHAIN,host_pk_2)) in
+    {122}let msg_k3: key = hkdf((host_chain3,th3),DOM_MSG_KEY) in
+    {119}let wrap_k3: key = kem_ss(bob_kem_pk_2,kem_r3) in
+    {120}let wrapped_e3: bitstring = aead_enc((epoch_secret3,room_id_2),(room_id_2,bob_pk_2),wrap_k3) in
+    {118}let ct3: bitstring = kem_encap(bob_kem_pk_2,kem_r3) in
+    {123}out(c_relay, (ct3,wrapped_e3,aead_enc(msg_after_eve_removal,(room_id_2,th3,host_pk_2),msg_k3)))
+) | (
+    {124}in(c_invite_3p, (room_id_3: bitstring,invite_id_3: bitstring,invite_secret_3: bitstring));
+    {126}new bob_sk_1: skey;
+    {127}new bob_kem_sk_1: kem_sk;
+    {129}let bob_kem_pk_3: kem_pk = kem_pub(bob_kem_sk_1) in
+    {128}let bob_pk_3: pkey = pk(bob_sk_1) in
+    {130}let pkg_sig_3: bitstring = sign((room_id_3,bob_pk_3,bob_kem_pk_3),bob_sk_1) in
+    {125}let inv_key_3: key = hkdf(invite_secret_3,(DOM_INVITE_KEY,room_id_3,invite_id_3)) in
+    {131}let sealed_join_3: bitstring = aead_enc((bob_pk_3,bob_kem_pk_3,pkg_sig_3),(room_id_3,invite_id_3),inv_key_3) in
+    {132}out(c_relay, sealed_join_3);
+    {133}in(c_relay, (commit2_body_3: bitstring,welcome_auth_3: bitstring,commit2_sig_3: bitstring));
+    {134}let (=room_id_3,th1_3: bitstring,host_pk_3: pkey,=bob_pk_3,=bob_kem_pk_3,ct2_3: bitstring,wrapped_e2_3: bitstring) = commit2_body_3 in
+    {136}if (verify(commit2_sig_3,commit2_body_3,host_pk_3) = true) then
+    {135}let th2_3: bitstring = hash(commit2_body_3) in
+    {137}if (welcome_auth_3 = hmac(inv_key_3,(DOM_WELCOME_AUTH,room_id_3,invite_id_3,th2_3))) then
+    {138}let wrap_k2_3: key = kem_decap(ct2_3,bob_kem_sk_1) in
+    {139}let (epoch_secret2_3: key,=room_id_3) = aead_dec(wrapped_e2_3,(room_id_3,bob_pk_3),wrap_k2_3) in
+    {140}event JoinerAccepted(host_pk_3,bob_pk_3,room_id_3,th2_3);
+    {144}in(c_relay, (sealed_hdr_3: bitstring,body_ct_3: bitstring));
+    {141}let meta_k2_3: key = hkdf((epoch_secret2_3,th2_3),DOM_META_KEY) in
+    {145}let (sender_pk_1: pkey,msg_sig_3: bitstring) = aead_dec(sealed_hdr_3,(room_id_3,th2_3,body_ct_3),meta_k2_3) in
+    {146}if (sender_pk_1 = host_pk_3) then
+    {147}if (verify(msg_sig_3,(room_id_3,th2_3,sender_pk_1,body_ct_3),sender_pk_1) = true) then
+    {142}let host_chain2_3: key = hkdf((epoch_secret2_3,th2_3),(DOM_SENDER_CHAIN,host_pk_3)) in
+    {143}let msg_k2_3: key = hkdf((host_chain2_3,th2_3),DOM_MSG_KEY) in
+    {148}let pt_1: bitstring = aead_dec(body_ct_3,(room_id_3,th2_3,sender_pk_1),msg_k2_3) in
+    {149}event RecvAuthMsg(sender_pk_1,th2_3,pt_1)
+)
+
+-- Query not attacker_p1(msg_epoch2_fs[]) in process 1.
+Translating the process into Horn clauses...
+Completing...
+200 rules inserted. Base: 188 rules (75 with conclusion selected). Queue: 65 rules.
+400 rules inserted. Base: 349 rules (95 with conclusion selected). Queue: 19 rules.
+600 rules inserted. Base: 389 rules (95 with conclusion selected). Queue: 13 rules.
+Starting query not attacker_p1(msg_epoch2_fs[])
+RESULT not attacker_p1(msg_epoch2_fs[]) is true.
+-- Query not attacker_p1(msg_after_eve_removal[]) in process 1.
+Translating the process into Horn clauses...
+Completing...
+200 rules inserted. Base: 188 rules (75 with conclusion selected). Queue: 65 rules.
+400 rules inserted. Base: 349 rules (95 with conclusion selected). Queue: 19 rules.
+600 rules inserted. Base: 389 rules (95 with conclusion selected). Queue: 13 rules.
+Starting query not attacker_p1(msg_after_eve_removal[])
+RESULT not attacker_p1(msg_after_eve_removal[]) is true.
+-- Query not attacker_p1(drop_file_for_bob[]) in process 1.
+Translating the process into Horn clauses...
+Completing...
+200 rules inserted. Base: 188 rules (75 with conclusion selected). Queue: 65 rules.
+400 rules inserted. Base: 349 rules (95 with conclusion selected). Queue: 19 rules.
+600 rules inserted. Base: 389 rules (95 with conclusion selected). Queue: 13 rules.
+Starting query not attacker_p1(drop_file_for_bob[])
+RESULT not attacker_p1(drop_file_for_bob[]) is true.
+-- Query inj-event(JoinerAccepted(hpk,jpk,rid,th)) ==> inj-event(HostAdmitted(jpk,rid,th)) in process 1.
+Translating the process into Horn clauses...
+Completing...
+200 rules inserted. Base: 198 rules (72 with conclusion selected). Queue: 76 rules.
+400 rules inserted. Base: 361 rules (95 with conclusion selected). Queue: 39 rules.
+600 rules inserted. Base: 439 rules (95 with conclusion selected). Queue: 40 rules.
+Starting query inj-event(JoinerAccepted(hpk,jpk,rid,th)) ==> inj-event(HostAdmitted(jpk,rid,th))
+goal reachable: b-inj-event(HostAdmitted(pk(bob_sk_2),room_id_b[],hash((room_id_b[],hash((room_id_b[],pk(host_sk_b[]))),pk(host_sk_b[]),pk(bob_sk_2),kem_pub(bob_kem_sk_2),kem_encap(kem_pub(bob_kem_sk_2),kem_r2_2),aead_enc((hkdf((init_chain_1[],fresh_e2_2),(DOM_EPOCH,hash((room_id_b[],pk(host_sk_b[]))))),room_id_b[]),(room_id_b[],pk(bob_sk_2)),kem_ss(kem_pub(bob_kem_sk_2),kem_r2_2))))),@occ92_1) -> inj-event(JoinerAccepted(pk(host_sk_b[]),pk(bob_sk_2),room_id_b[],hash((room_id_b[],hash((room_id_b[],pk(host_sk_b[]))),pk(host_sk_b[]),pk(bob_sk_2),kem_pub(bob_kem_sk_2),kem_encap(kem_pub(bob_kem_sk_2),kem_r2_2),aead_enc((hkdf((init_chain_1[],fresh_e2_2),(DOM_EPOCH,hash((room_id_b[],pk(host_sk_b[]))))),room_id_b[]),(room_id_b[],pk(bob_sk_2)),kem_ss(kem_pub(bob_kem_sk_2),kem_r2_2))))),@occ140_1)
+The hypothesis occurs strictly before the conclusion.
+Abbreviations:
+bob_sk_2 = bob_sk_1[invite_secret_3 = invite_secret_b[],invite_id_3 = invite_id_b[],room_id_3 = room_id_b[]]
+bob_kem_sk_2 = bob_kem_sk_1[invite_secret_3 = invite_secret_b[],invite_id_3 = invite_id_b[],room_id_3 = room_id_b[]]
+kem_r2_2 = kem_r2_1[sealed_join_2 = aead_enc((pk(bob_sk_2),kem_pub(bob_kem_sk_2),sign((room_id_b[],pk(bob_sk_2),kem_pub(bob_kem_sk_2)),bob_sk_2)),(room_id_b[],invite_id_b[]),hkdf(invite_secret_b[],(DOM_INVITE_KEY,room_id_b[],invite_id_b[])))]
+fresh_e2_2 = fresh_e2_1[sealed_join_2 = aead_enc((pk(bob_sk_2),kem_pub(bob_kem_sk_2),sign((room_id_b[],pk(bob_sk_2),kem_pub(bob_kem_sk_2)),bob_sk_2)),(room_id_b[],invite_id_b[]),hkdf(invite_secret_b[],(DOM_INVITE_KEY,room_id_b[],invite_id_b[])))]
+@occ140_1 = @occ140[commit2_sig_3 = sign((room_id_b[],hash((room_id_b[],pk(host_sk_b[]))),pk(host_sk_b[]),pk(bob_sk_2),kem_pub(bob_kem_sk_2),kem_encap(kem_pub(bob_kem_sk_2),kem_r2_2),aead_enc((hkdf((init_chain_1[],fresh_e2_2),(DOM_EPOCH,hash((room_id_b[],pk(host_sk_b[]))))),room_id_b[]),(room_id_b[],pk(bob_sk_2)),kem_ss(kem_pub(bob_kem_sk_2),kem_r2_2))),host_sk_b[]),welcome_auth_3 = hmac(hkdf(invite_secret_b[],(DOM_INVITE_KEY,room_id_b[],invite_id_b[])),(DOM_WELCOME_AUTH,room_id_b[],invite_id_b[],hash((room_id_b[],hash((room_id_b[],pk(host_sk_b[]))),pk(host_sk_b[]),pk(bob_sk_2),kem_pub(bob_kem_sk_2),kem_encap(kem_pub(bob_kem_sk_2),kem_r2_2),aead_enc((hkdf((init_chain_1[],fresh_e2_2),(DOM_EPOCH,hash((room_id_b[],pk(host_sk_b[]))))),room_id_b[]),(room_id_b[],pk(bob_sk_2)),kem_ss(kem_pub(bob_kem_sk_2),kem_r2_2)))))),commit2_body_3 = (room_id_b[],hash((room_id_b[],pk(host_sk_b[]))),pk(host_sk_b[]),pk(bob_sk_2),kem_pub(bob_kem_sk_2),kem_encap(kem_pub(bob_kem_sk_2),kem_r2_2),aead_enc((hkdf((init_chain_1[],fresh_e2_2),(DOM_EPOCH,hash((room_id_b[],pk(host_sk_b[]))))),room_id_b[]),(room_id_b[],pk(bob_sk_2)),kem_ss(kem_pub(bob_kem_sk_2),kem_r2_2))),invite_secret_3 = invite_secret_b[],invite_id_3 = invite_id_b[],room_id_3 = room_id_b[]]
+@occ92_1 = @occ92[sealed_join_2 = aead_enc((pk(bob_sk_2),kem_pub(bob_kem_sk_2),sign((room_id_b[],pk(bob_sk_2),kem_pub(bob_kem_sk_2)),bob_sk_2)),(room_id_b[],invite_id_b[]),hkdf(invite_secret_b[],(DOM_INVITE_KEY,room_id_b[],invite_id_b[])))]
+goal reachable: b-inj-event(HostAdmitted(pk(bob_sk_2),room_id_a[],hash((room_id_a[],hash((room_id_a[],pk(host_sk_a[]))),pk(host_sk_a[]),pk(bob_sk_2),kem_pub(bob_kem_sk_2),kem_encap(kem_pub(bob_kem_sk_2),kem_r2_2),aead_enc((hkdf((init_chain[],fresh_e2_2),(DOM_EPOCH,hash((room_id_a[],pk(host_sk_a[]))))),room_id_a[]),(room_id_a[],pk(bob_sk_2)),kem_ss(kem_pub(bob_kem_sk_2),kem_r2_2))))),@occ31_1) -> inj-event(JoinerAccepted(pk(host_sk_a[]),pk(bob_sk_2),room_id_a[],hash((room_id_a[],hash((room_id_a[],pk(host_sk_a[]))),pk(host_sk_a[]),pk(bob_sk_2),kem_pub(bob_kem_sk_2),kem_encap(kem_pub(bob_kem_sk_2),kem_r2_2),aead_enc((hkdf((init_chain[],fresh_e2_2),(DOM_EPOCH,hash((room_id_a[],pk(host_sk_a[]))))),room_id_a[]),(room_id_a[],pk(bob_sk_2)),kem_ss(kem_pub(bob_kem_sk_2),kem_r2_2))))),@occ60_1)
+The hypothesis occurs strictly before the conclusion.
+Abbreviations:
+bob_sk_2 = bob_sk[invite_secret_1 = invite_secret_a[],invite_id_1 = invite_id_a[],room_id_1 = room_id_a[]]
+bob_kem_sk_2 = bob_kem_sk[invite_secret_1 = invite_secret_a[],invite_id_1 = invite_id_a[],room_id_1 = room_id_a[]]
+kem_r2_2 = kem_r2[sealed_join = aead_enc((pk(bob_sk_2),kem_pub(bob_kem_sk_2),sign((room_id_a[],pk(bob_sk_2),kem_pub(bob_kem_sk_2)),bob_sk_2)),(room_id_a[],invite_id_a[]),hkdf(invite_secret_a[],(DOM_INVITE_KEY,room_id_a[],invite_id_a[])))]
+fresh_e2_2 = fresh_e2[sealed_join = aead_enc((pk(bob_sk_2),kem_pub(bob_kem_sk_2),sign((room_id_a[],pk(bob_sk_2),kem_pub(bob_kem_sk_2)),bob_sk_2)),(room_id_a[],invite_id_a[]),hkdf(invite_secret_a[],(DOM_INVITE_KEY,room_id_a[],invite_id_a[])))]
+@occ60_1 = @occ60[commit2_sig_1 = sign((room_id_a[],hash((room_id_a[],pk(host_sk_a[]))),pk(host_sk_a[]),pk(bob_sk_2),kem_pub(bob_kem_sk_2),kem_encap(kem_pub(bob_kem_sk_2),kem_r2_2),aead_enc((hkdf((init_chain[],fresh_e2_2),(DOM_EPOCH,hash((room_id_a[],pk(host_sk_a[]))))),room_id_a[]),(room_id_a[],pk(bob_sk_2)),kem_ss(kem_pub(bob_kem_sk_2),kem_r2_2))),host_sk_a[]),welcome_auth_1 = hmac(hkdf(invite_secret_a[],(DOM_INVITE_KEY,room_id_a[],invite_id_a[])),(DOM_WELCOME_AUTH,room_id_a[],invite_id_a[],hash((room_id_a[],hash((room_id_a[],pk(host_sk_a[]))),pk(host_sk_a[]),pk(bob_sk_2),kem_pub(bob_kem_sk_2),kem_encap(kem_pub(bob_kem_sk_2),kem_r2_2),aead_enc((hkdf((init_chain[],fresh_e2_2),(DOM_EPOCH,hash((room_id_a[],pk(host_sk_a[]))))),room_id_a[]),(room_id_a[],pk(bob_sk_2)),kem_ss(kem_pub(bob_kem_sk_2),kem_r2_2)))))),commit2_body_1 = (room_id_a[],hash((room_id_a[],pk(host_sk_a[]))),pk(host_sk_a[]),pk(bob_sk_2),kem_pub(bob_kem_sk_2),kem_encap(kem_pub(bob_kem_sk_2),kem_r2_2),aead_enc((hkdf((init_chain[],fresh_e2_2),(DOM_EPOCH,hash((room_id_a[],pk(host_sk_a[]))))),room_id_a[]),(room_id_a[],pk(bob_sk_2)),kem_ss(kem_pub(bob_kem_sk_2),kem_r2_2))),invite_secret_1 = invite_secret_a[],invite_id_1 = invite_id_a[],room_id_1 = room_id_a[]]
+@occ31_1 = @occ31[sealed_join = aead_enc((pk(bob_sk_2),kem_pub(bob_kem_sk_2),sign((room_id_a[],pk(bob_sk_2),kem_pub(bob_kem_sk_2)),bob_sk_2)),(room_id_a[],invite_id_a[]),hkdf(invite_secret_a[],(DOM_INVITE_KEY,room_id_a[],invite_id_a[])))]
+RESULT inj-event(JoinerAccepted(hpk,jpk,rid,th)) ==> inj-event(HostAdmitted(jpk,rid,th)) is true.
+-- Query event(RecvAuthMsg(spk,th,m)) ==> event(SenderSentMsg(spk,th,m)) in process 1.
+Translating the process into Horn clauses...
+Completing...
+200 rules inserted. Base: 188 rules (74 with conclusion selected). Queue: 66 rules.
+400 rules inserted. Base: 344 rules (95 with conclusion selected). Queue: 33 rules.
+600 rules inserted. Base: 412 rules (95 with conclusion selected). Queue: 37 rules.
+Starting query event(RecvAuthMsg(spk,th,m)) ==> event(SenderSentMsg(spk,th,m))
+goal reachable: b-event(SenderSentMsg(pk(host_sk_b[]),hash((room_id_b[],hash((room_id_b[],pk(host_sk_b[]))),pk(host_sk_b[]),pk(bob_sk_2),kem_pub(bob_kem_sk_2),kem_encap(kem_pub(bob_kem_sk_2),kem_r2_2),aead_enc((hkdf((init_chain_1[],fresh_e2_2),(DOM_EPOCH,hash((room_id_b[],pk(host_sk_b[]))))),room_id_b[]),(room_id_b[],pk(bob_sk_2)),kem_ss(kem_pub(bob_kem_sk_2),kem_r2_2)))),msg_insider_auth[])) -> event(RecvAuthMsg(pk(host_sk_b[]),hash((room_id_b[],hash((room_id_b[],pk(host_sk_b[]))),pk(host_sk_b[]),pk(bob_sk_2),kem_pub(bob_kem_sk_2),kem_encap(kem_pub(bob_kem_sk_2),kem_r2_2),aead_enc((hkdf((init_chain_1[],fresh_e2_2),(DOM_EPOCH,hash((room_id_b[],pk(host_sk_b[]))))),room_id_b[]),(room_id_b[],pk(bob_sk_2)),kem_ss(kem_pub(bob_kem_sk_2),kem_r2_2)))),msg_insider_auth[]))
+Abbreviations:
+bob_sk_2 = bob_sk_1[invite_secret_3 = invite_secret_b[],invite_id_3 = invite_id_b[],room_id_3 = room_id_b[]]
+bob_kem_sk_2 = bob_kem_sk_1[invite_secret_3 = invite_secret_b[],invite_id_3 = invite_id_b[],room_id_3 = room_id_b[]]
+kem_r2_2 = kem_r2_1[sealed_join_2 = aead_enc((pk(bob_sk_2),kem_pub(bob_kem_sk_2),sign((room_id_b[],pk(bob_sk_2),kem_pub(bob_kem_sk_2)),bob_sk_2)),(room_id_b[],invite_id_b[]),hkdf(invite_secret_b[],(DOM_INVITE_KEY,room_id_b[],invite_id_b[])))]
+fresh_e2_2 = fresh_e2_1[sealed_join_2 = aead_enc((pk(bob_sk_2),kem_pub(bob_kem_sk_2),sign((room_id_b[],pk(bob_sk_2),kem_pub(bob_kem_sk_2)),bob_sk_2)),(room_id_b[],invite_id_b[]),hkdf(invite_secret_b[],(DOM_INVITE_KEY,room_id_b[],invite_id_b[])))]
+goal reachable: b-event(SenderSentMsg(pk(host_sk_a[]),hash((room_id_a[],hash((room_id_a[],pk(host_sk_a[]))),pk(host_sk_a[]),pk(bob_sk_2),kem_pub(bob_kem_sk_2),kem_encap(kem_pub(bob_kem_sk_2),kem_r2_2),aead_enc((hkdf((init_chain[],fresh_e2_2),(DOM_EPOCH,hash((room_id_a[],pk(host_sk_a[]))))),room_id_a[]),(room_id_a[],pk(bob_sk_2)),kem_ss(kem_pub(bob_kem_sk_2),kem_r2_2)))),msg_epoch2_fs[])) -> event(RecvAuthMsg(pk(host_sk_a[]),hash((room_id_a[],hash((room_id_a[],pk(host_sk_a[]))),pk(host_sk_a[]),pk(bob_sk_2),kem_pub(bob_kem_sk_2),kem_encap(kem_pub(bob_kem_sk_2),kem_r2_2),aead_enc((hkdf((init_chain[],fresh_e2_2),(DOM_EPOCH,hash((room_id_a[],pk(host_sk_a[]))))),room_id_a[]),(room_id_a[],pk(bob_sk_2)),kem_ss(kem_pub(bob_kem_sk_2),kem_r2_2)))),msg_epoch2_fs[]))
+Abbreviations:
+bob_sk_2 = bob_sk[invite_secret_1 = invite_secret_a[],invite_id_1 = invite_id_a[],room_id_1 = room_id_a[]]
+bob_kem_sk_2 = bob_kem_sk[invite_secret_1 = invite_secret_a[],invite_id_1 = invite_id_a[],room_id_1 = room_id_a[]]
+kem_r2_2 = kem_r2[sealed_join = aead_enc((pk(bob_sk_2),kem_pub(bob_kem_sk_2),sign((room_id_a[],pk(bob_sk_2),kem_pub(bob_kem_sk_2)),bob_sk_2)),(room_id_a[],invite_id_a[]),hkdf(invite_secret_a[],(DOM_INVITE_KEY,room_id_a[],invite_id_a[])))]
+fresh_e2_2 = fresh_e2[sealed_join = aead_enc((pk(bob_sk_2),kem_pub(bob_kem_sk_2),sign((room_id_a[],pk(bob_sk_2),kem_pub(bob_kem_sk_2)),bob_sk_2)),(room_id_a[],invite_id_a[]),hkdf(invite_secret_a[],(DOM_INVITE_KEY,room_id_a[],invite_id_a[])))]
+RESULT event(RecvAuthMsg(spk,th,m)) ==> event(SenderSentMsg(spk,th,m)) is true.
+
+--------------------------------------------------------------
+Verification summary:
+
+Query not attacker_p1(msg_epoch2_fs[]) is true.
+
+Query not attacker_p1(msg_after_eve_removal[]) is true.
+
+Query not attacker_p1(drop_file_for_bob[]) is true.
+
+Query inj-event(JoinerAccepted(hpk,jpk,rid,th)) ==> inj-event(HostAdmitted(jpk,rid,th)) is true.
+
+Query event(RecvAuthMsg(spk,th,m)) ==> event(SenderSentMsg(spk,th,m)) is true.
+
+--------------------------------------------------------------
+

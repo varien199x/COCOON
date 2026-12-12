@@ -12,6 +12,7 @@ services:
       HOST: "0.0.0.0"
       PORT: "8787"
       STATIC_DIR: "/app/client"
+      COCOON_TRUST_LOOPBACK_PROXY: "1"
       COCOON_NO_BROWSER: "1"
       COCOON_ALLOWED_ORIGINS: "https://${COCOON_DOMAIN:?Set COCOON_DOMAIN}"
     read_only: true

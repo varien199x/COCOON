@@ -2,6 +2,7 @@
 
 pub mod enclave;
 pub mod state;
+pub mod verify;
 
 #[cfg(test)]
 mod tests;
@@ -23,7 +24,10 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Mutex};
 
 use crate::enclave::RelayEnclave;
-use crate::state::{now_ms, ClientFrame, RelayConfig, RelayMetrics, RelayState, ServerFrame, TokenBucket};
+use crate::state::{
+    now_ms, ClientFrame, RelayConfig, RelayMetrics, RelayState, ServerFrame, TokenBucket,
+    DEFAULT_CHUNK_RATE_BURST, DEFAULT_CHUNK_RATE_PER_SEC,
+};
 
 pub const STRICT_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
 
@@ -278,8 +282,7 @@ async fn handle_ws_upgrade(
     headers: HeaderMap,
     ctx: Arc<AppContext>,
 ) -> Response {
-    // Enforce Origin allowlist when configured (prevents CSWSH)
-    {
+    let (max_frame, client_ip) = {
         let guard = ctx.state.lock().await;
         if !guard.config.allowed_origins.is_empty() {
             let origin = headers
@@ -290,15 +293,31 @@ async fn handle_ws_upgrade(
                 return (StatusCode::FORBIDDEN, "Origin not allowed").into_response();
             }
         }
-    }
+        let resolved_ip = if guard.config.trust_loopback_proxy && addr.ip().is_loopback() {
+            headers
+                .get("x-real-ip")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
+                .or_else(|| {
+                    headers
+                        .get("x-forwarded-for")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.rsplit(',').next())
+                        .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
+                })
+                .unwrap_or_else(|| addr.ip())
+        } else {
+            addr.ip()
+        };
+        (guard.config.max_frame_bytes, resolved_ip)
+    };
 
-    let max_frame = ctx.state.lock().await.config.max_frame_bytes;
     ws.max_message_size(max_frame)
         .max_frame_size(max_frame)
-        .on_upgrade(move |socket| handle_socket(socket, addr, ctx))
+        .on_upgrade(move |socket| handle_socket(socket, client_ip, ctx))
 }
 
-async fn handle_socket(socket: WebSocket, addr: SocketAddr, ctx: Arc<AppContext>) {
+async fn handle_socket(socket: WebSocket, client_ip: std::net::IpAddr, ctx: Arc<AppContext>) {
     let Ok(id_bytes) = random_bytes::<12>() else {
         return;
     };
@@ -314,7 +333,7 @@ async fn handle_socket(socket: WebSocket, addr: SocketAddr, ctx: Arc<AppContext>
     let (tx, mut rx) = mpsc::channel::<String>(128);
     let (rate_per_sec, rate_burst, max_frame_bytes) = {
         let mut guard = ctx.state.lock().await;
-        if let Err((code, msg)) = guard.try_register_conn(conn_id.clone(), addr.ip(), tx.clone()) {
+        if let Err((code, msg)) = guard.try_register_conn(conn_id.clone(), client_ip, tx.clone()) {
             let err_json = serde_json::to_string(&ServerFrame::Err {
                 code: code.to_string(),
                 error: msg.to_string(),
@@ -352,7 +371,9 @@ async fn handle_socket(socket: WebSocket, addr: SocketAddr, ctx: Arc<AppContext>
         }
     });
 
-    let mut bucket = TokenBucket::new(rate_burst, now_ms() as f64 / 1000.0);
+    let mut chat_bucket = TokenBucket::new(rate_burst, now_ms() as f64 / 1000.0);
+    let mut chunk_bucket =
+        TokenBucket::new(DEFAULT_CHUNK_RATE_BURST, now_ms() as f64 / 1000.0);
 
     while let Some(Ok(msg)) = ws_rx.next().await {
         match msg {
@@ -368,22 +389,33 @@ async fn handle_socket(socket: WebSocket, addr: SocketAddr, ctx: Arc<AppContext>
                     break;
                 }
                 let now_s = now_ms() as f64 / 1000.0;
-                if !bucket.allow(rate_per_sec, rate_burst, now_s) {
-                    let _ = tx.try_send(
-                        serde_json::to_string(&ServerFrame::Err {
-                            code: "rate_limited".into(),
-                            error: "rate limit exceeded".into(),
-                        })
-                        .unwrap_or_default(),
-                    );
-                    continue;
-                }
                 match serde_json::from_str::<ClientFrame>(&text) {
                     Ok(parsed) => {
+                        let allowed = match &parsed {
+                            ClientFrame::RoomChunk { .. } => chunk_bucket.allow(
+                                DEFAULT_CHUNK_RATE_PER_SEC,
+                                DEFAULT_CHUNK_RATE_BURST,
+                                now_s,
+                            ),
+                            _ => chat_bucket.allow(rate_per_sec, rate_burst, now_s),
+                        };
+                        if !allowed {
+                            let _ = tx.try_send(
+                                serde_json::to_string(&ServerFrame::Err {
+                                    code: "rate_limited".into(),
+                                    error: "rate limit exceeded".into(),
+                                })
+                                .unwrap_or_default(),
+                            );
+                            continue;
+                        }
                         let mut guard = ctx.state.lock().await;
                         guard.handle_frame(&conn_id, parsed, now_ms());
                     }
                     Err(_) => {
+                        if !chat_bucket.allow(rate_per_sec, rate_burst, now_s) {
+                            continue;
+                        }
                         let mut guard = ctx.state.lock().await;
                         guard.metrics.rejected_frames += 1;
                         let _ = tx.try_send(

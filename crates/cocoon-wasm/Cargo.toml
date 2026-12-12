@@ -9,8 +9,7 @@ description = "WebAssembly bindings for COCOON v4 cryptographic core (secrets st
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-cocoon-core = { path = "../cocoon-core" }
-js-sys = "0.3.107"
+cocoon-core = { path = "../cocoon-core", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 wasm-bindgen = "0.2.130"

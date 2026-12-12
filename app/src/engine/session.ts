@@ -13,13 +13,13 @@ import {
   ensureWasmReady,
   getProtocolInfo,
   inspectInviteToken,
-  runWasmSelfTest,
-  simulateLoraHopWasm,
   WasmPendingJoin,
   WasmRoom,
+  type ArchivePayload,
   type AttestationVerification,
   type CreatedRoomBundle,
-  type LoraSimulationSummary,
+  type FileCompleteBundle,
+  type FileOfferBundle,
   type MintedInvite,
   type PendingJoinBundle,
   type PinnedRelay,
@@ -30,13 +30,42 @@ import {
   type RoomMemberPublic,
   type RoomSnapshot,
   type SafetyNumber,
-  type WasmSelfTestResult,
+  type VerifiedRoomMessage,
 } from './wasm';
 
 export const MAX_ATTACHMENT_BYTES = 256 * 1024;
+export const DROP_CHUNK_BYTES = 64 * 1024;
+export const MAX_FALLBACK_MEMORY_FILE_BYTES = 256 * 1024 * 1024; // 256 MiB when browser lacks streaming file save
+const DROP_WINDOW_CHUNKS = 8;
 const DEFAULT_ROOM_TTL_MS = 60 * 60 * 1000; // 1 hour sensible default
 
-export type RoomPhase = 'idle' | 'joining' | 'active' | 'expired';
+export type RoomPhase = 'idle' | 'joining' | 'active' | 'expired' | 'locked';
+
+export type FileTransferStatus =
+  | 'waiting'
+  | 'offered'
+  | 'transferring'
+  | 'complete'
+  | 'cancelled'
+  | 'sender-disconnected'
+  | 'error';
+
+export interface FileTransferItem {
+  transferId: string;
+  direction: 'out' | 'in';
+  peerMemberId: string;
+  peerName: string;
+  fileName: string;
+  mime: string;
+  totalBytes: number;
+  chunkSize: number;
+  totalChunks: number;
+  transferredBytes: number;
+  status: FileTransferStatus;
+  statusText: string;
+  streamedToDisk: boolean;
+  downloadReady: boolean;
+}
 
 export interface ChatMessage {
   id: string;
@@ -48,6 +77,7 @@ export interface ChatMessage {
   text: string;
   attachment?: RoomAttachment;
   delivered?: boolean;
+  localContextOnly?: boolean;
 }
 
 export interface PendingApproval {
@@ -80,14 +110,14 @@ export interface SessionState {
   activeInviteSingleUse: boolean;
   onlineSlots: number;
   messages: ChatMessage[];
+  transfers: FileTransferItem[];
   pendingApprovals: PendingApproval[];
+  lockReason: string | null;
 
   attestation: AttestationVerification | null;
   attestationQuote: RelayAttestationQuote | null;
   pinnedRelay: PinnedRelay | null;
   wireTap: WireTapEntry[];
-  lastLoraSim: LoraSimulationSummary | null;
-  selfTest: WasmSelfTestResult | null;
   sneakernetExport: string;
   sneakernetNotice: { kind: 'ok' | 'err'; text: string } | null;
 }
@@ -103,12 +133,46 @@ function randomId(): string {
  * from React UI components. Holds all WASM secret handles privately and notifies
  * subscribers via immutable state snapshots (`useSyncExternalStore`).
  */
+interface OutboundTransferRuntime {
+  file: File;
+  chunkSize: number;
+  totalChunks: number;
+  ackedUpTo: number;
+  windowChunks: number;
+  aborted: boolean;
+  streaming: boolean;
+}
+
+interface InboundTransferRuntime {
+  senderMemberId: string;
+  fileName: string;
+  mime: string;
+  totalBytes: number;
+  chunkSize: number;
+  totalChunks: number;
+  accepted: boolean;
+  writable: {
+    write: (data: Uint8Array) => Promise<void>;
+    close: () => Promise<void>;
+    abort?: () => Promise<void>;
+  } | null;
+  memoryChunks: Uint8Array[] | null;
+  receivedChunks: number;
+  pendingCompleteSha384: string | null;
+  blobUrl: string | null;
+}
+
 export class RoomSessionController {
   private room: WasmRoom | null = null;
   private pendingJoin: WasmPendingJoin | null = null;
   private transport = new RoomTransport();
   private seenMsgIds = new Set<string>();
+  private activeObjectUrls = new Set<string>();
+  private outboundTransfers = new Map<string, OutboundTransferRuntime>();
+  private inboundTransfers = new Map<string, InboundTransferRuntime>();
   private expiryTimer: number | null = null;
+  private prekeyRotateTimer: number | null = null;
+  private sessionGen = 0;
   private listeners = new Set<() => void>();
   private state: SessionState;
 
@@ -135,13 +199,13 @@ export class RoomSessionController {
       activeInviteSingleUse: false,
       onlineSlots: 1,
       messages: [],
+      transfers: [],
       pendingApprovals: [],
+      lockReason: null,
       attestation: null,
       attestationQuote: null,
       pinnedRelay: null,
       wireTap: [],
-      lastLoraSim: null,
-      selfTest: null,
       sneakernetExport: '',
       sneakernetNotice: null,
     };
@@ -245,12 +309,14 @@ export class RoomSessionController {
         relayUrl: targetUrl,
         reachability,
         lastError: null,
+        lockReason: null,
         room: created.snapshot,
         roomSafetyFingerprint: created.room_safety_fingerprint,
         localFingerprint: room.local_fingerprint(),
         activeInviteToken: created.invite_fragment_token,
         activeInviteSingleUse: false,
         onlineSlots: 1,
+        transfers: [],
         pendingApprovals: [],
         messages: [
           {
@@ -315,7 +381,9 @@ export class RoomSessionController {
         relayUrl: targetUrl,
         reachability: classifyReachability(targetUrl),
         lastError: null,
+        lockReason: null,
         room: null,
+        transfers: [],
         messages: [
           {
             id: randomId(),
@@ -449,6 +517,8 @@ export class RoomSessionController {
   public removeMember(member: RoomMemberPublic): void {
     if (!this.room || this.state.phase !== 'active') return;
     try {
+      // Abort & wipe all active file transfers immediately so removed participant cannot receive future chunks
+      this.abortAllTransfersRuntime();
       const commitJson = this.room.remove_member_json(member.member_id, Date.now());
       const snap = JSON.parse(this.room.snapshot_json()) as RoomSnapshot;
       this.transport.send({
@@ -460,6 +530,11 @@ export class RoomSessionController {
       this.patch({
         room: snap,
         roomSafetyFingerprint: this.room.room_safety_fingerprint(),
+        transfers: this.state.transfers.map((t) =>
+          t.status === 'waiting' || t.status === 'offered' || t.status === 'transferring'
+            ? { ...t, status: 'cancelled', statusText: 'Cancelled (member removed)', downloadReady: false }
+            : t,
+        ),
       });
       this.pushSystem(`${member.display_name} was removed. Room keys rotated.`, 'warn');
     } catch (err) {
@@ -468,18 +543,28 @@ export class RoomSessionController {
   }
 
   public rekeyRoom(): void {
-    if (!this.room || this.state.phase !== 'active') return;
+    if (!this.room || !this.state.room || this.state.phase !== 'active') return;
     try {
-      const commitJson = this.room.rekey_room_json(Date.now());
-      const snap = JSON.parse(this.room.snapshot_json()) as RoomSnapshot;
-      this.transport.send({
-        t: 'room_commit',
-        routing_token: snap.routing_token,
-        commit: JSON.parse(commitJson),
-        terminate: false,
-      });
-      this.patch({ room: snap });
-      this.pushSystem(`Room keys rotated (Epoch ${snap.epoch}).`);
+      if (this.state.room.is_host) {
+        const commitJson = this.room.rekey_room_json(Date.now());
+        const snap = JSON.parse(this.room.snapshot_json()) as RoomSnapshot;
+        this.transport.send({
+          t: 'room_commit',
+          routing_token: snap.routing_token,
+          commit: JSON.parse(commitJson),
+          terminate: false,
+        });
+        this.patch({ room: snap });
+        this.pushSystem(`Room keys rotated (Epoch ${snap.epoch}).`);
+      } else {
+        const envJson = this.room.rotate_local_prekey_json(Date.now());
+        this.transport.send({
+          t: 'room_msg',
+          routing_token: this.state.room.routing_token,
+          envelope: JSON.parse(envJson),
+        });
+        this.pushSystem('Sent fresh encryption prekey to host for next epoch rotation.');
+      }
     } catch (err) {
       this.pushSystem(err instanceof Error ? err.message : 'Key rotation failed.', 'err');
     }
@@ -516,20 +601,6 @@ export class RoomSessionController {
     } catch {
       return null;
     }
-  }
-
-  public runSelfTest(): void {
-    if (!this.state.wasmReady) return;
-    this.patch({ selfTest: runWasmSelfTest() });
-  }
-
-  public simulateLora(): void {
-    if (!this.state.wasmReady) return;
-    const sample = new TextEncoder().encode(
-      this.state.sneakernetExport ||
-        JSON.stringify(this.state.room ?? { sample: 'cocoon-v4-lora' }).repeat(4),
-    );
-    this.patch({ lastLoraSim: simulateLoraHopWasm(sample) });
   }
 
   public importSneakernet(raw: string): void {
@@ -585,6 +656,376 @@ export class RoomSessionController {
     }
   }
 
+  public trackObjectUrl(url: string): string {
+    this.activeObjectUrls.add(url);
+    return url;
+  }
+
+  public revokeObjectUrl(url: string): void {
+    if (this.activeObjectUrls.delete(url)) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private revokeAllObjectUrls(): void {
+    for (const url of this.activeObjectUrls) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+    }
+    this.activeObjectUrls.clear();
+  }
+
+  /**
+   * Archive continuation: creates a brand-new authenticated cryptographic room with fresh
+   * identity/prekey/epoch secrets, and loads selected archived messages STRICTLY as local
+   * historical context (never transmitted automatically into the new room).
+   */
+  public startNewRoomFromArchive(archive: ArchivePayload, selectedIndices: number[]): boolean {
+    const ok = this.createRoom({ roomName: archive.room_name || 'Continued Room' });
+    if (!ok) return false;
+    const chosen = selectedIndices
+      .filter((i) => i >= 0 && i < archive.messages.length)
+      .map((i) => archive.messages[i]);
+    if (chosen.length === 0) return true;
+
+    const contextMsgs: ChatMessage[] = [
+      {
+        id: randomId(),
+        ts: Date.now(),
+        kind: 'sys',
+        level: 'info',
+        text: `Loaded ${chosen.length} archived message(s) as local context only. Nothing from the archive is sent to the new room; invite participants to start talking.`,
+      },
+      ...chosen.map((m) => ({
+        id: `ctx-${randomId()}`,
+        ts: m.sent_at_ms || Date.now(),
+        kind: 'in' as const,
+        senderName: `${m.sender_name} (saved copy)`,
+        text: m.text,
+        attachment: m.attachment,
+        localContextOnly: true,
+      })),
+    ];
+    this.patch({ messages: [...contextMsgs, ...this.state.messages] });
+    return true;
+  }
+
+  // ---- COCOON Drop: Bounded Streaming Encrypted File Exchange ----
+
+  private updateTransfer(transferId: string, patch: Partial<FileTransferItem>): void {
+    this.patch({
+      transfers: this.state.transfers.map((t) =>
+        t.transferId === transferId ? { ...t, ...patch } : t,
+      ),
+    });
+  }
+
+  public offerFile(file: File): boolean {
+    if (!this.room || !this.state.room || this.state.phase !== 'active') return false;
+    if (this.outboundTransfers.size + this.inboundTransfers.size >= 8) {
+      this.pushSystem('Maximum concurrent file transfers reached (8).', 'warn');
+      return false;
+    }
+    try {
+      const offer = JSON.parse(
+        this.room.start_file_offer_json(
+          file.name,
+          file.type || 'application/octet-stream',
+          file.size,
+          DROP_CHUNK_BYTES,
+          Date.now(),
+        ),
+      ) as FileOfferBundle;
+
+      this.outboundTransfers.set(offer.transfer_id, {
+        file,
+        chunkSize: offer.chunk_size,
+        totalChunks: offer.total_chunks,
+        ackedUpTo: 0,
+        windowChunks: DROP_WINDOW_CHUNKS,
+        aborted: false,
+        streaming: false,
+      });
+
+      this.transport.send({
+        t: 'room_msg',
+        routing_token: this.state.room.routing_token,
+        envelope: offer.envelope,
+      });
+
+      this.patch({
+        transfers: [
+          ...this.state.transfers,
+          {
+            transferId: offer.transfer_id,
+            direction: 'out',
+            peerMemberId: '',
+            peerName: 'Recipient',
+            fileName: offer.file_name,
+            mime: offer.mime,
+            totalBytes: offer.total_bytes,
+            chunkSize: offer.chunk_size,
+            totalChunks: offer.total_chunks,
+            transferredBytes: 0,
+            status: 'waiting',
+            statusText: 'Waiting for recipient',
+            streamedToDisk: false,
+            downloadReady: false,
+          },
+        ],
+      });
+      return true;
+    } catch (err) {
+      this.pushSystem(err instanceof Error ? err.message : 'Could not offer file.', 'err');
+      return false;
+    }
+  }
+
+  public async acceptFileOffer(transferId: string): Promise<void> {
+    if (!this.room || !this.state.room || this.state.phase !== 'active') return;
+    const rt = this.inboundTransfers.get(transferId);
+    if (!rt || rt.accepted) return;
+    const gen = this.sessionGen;
+
+    // Prefer File System Access API streaming save (bounded RAM for multi-GiB files) when available
+    let writable: InboundTransferRuntime['writable'] = null;
+    const win = typeof window !== 'undefined' ? (window as unknown as { showSaveFilePicker?: (opts: unknown) => Promise<{ createWritable: () => Promise<InboundTransferRuntime['writable']> }> }) : null;
+    if (win?.showSaveFilePicker) {
+      try {
+        const handle = await win.showSaveFilePicker({ suggestedName: rt.fileName });
+        writable = await handle.createWritable();
+      } catch {
+        // User cancelled save picker or browser declined — fall back if within safe RAM cap
+      }
+    }
+
+    // Guard against race if user locked/left the room while the file picker was open
+    if (this.sessionGen !== gen || !this.room || !this.state.room || this.state.phase !== 'active') {
+      if (writable) {
+        void (writable.abort ? writable.abort() : writable.close()).catch(() => undefined);
+      }
+      return;
+    }
+
+    if (!writable && rt.totalBytes > MAX_FALLBACK_MEMORY_FILE_BYTES) {
+      this.pushSystem(
+        `This browser cannot stream files over 256 MiB directly to disk. Use a Chromium-based browser for larger transfers.`,
+        'warn',
+      );
+      return;
+    }
+
+    rt.accepted = true;
+    rt.writable = writable;
+    rt.memoryChunks = writable ? null : [];
+
+    this.updateTransfer(transferId, {
+      status: 'transferring',
+      statusText: 'Transferring',
+      streamedToDisk: Boolean(writable),
+    });
+
+    try {
+      const envJson = this.room.encrypt_payload_json(
+        JSON.stringify({ kind: 'file_accept', transfer_id: transferId }),
+        Date.now(),
+      );
+      this.transport.send({
+        t: 'room_msg',
+        routing_token: this.state.room.routing_token,
+        envelope: JSON.parse(envJson),
+      });
+    } catch (err) {
+      this.cancelFileTransfer(transferId, err instanceof Error ? err.message : 'Accept failed');
+    }
+  }
+
+  public declineFileOffer(transferId: string): void {
+    const rt = this.inboundTransfers.get(transferId);
+    if (rt) {
+      this.inboundTransfers.delete(transferId);
+    }
+    this.updateTransfer(transferId, { status: 'cancelled', statusText: 'Declined' });
+    if (this.room && this.state.room && this.state.phase === 'active') {
+      try {
+        const envJson = this.room.encrypt_payload_json(
+          JSON.stringify({ kind: 'file_decline', transfer_id: transferId }),
+          Date.now(),
+        );
+        this.transport.send({
+          t: 'room_msg',
+          routing_token: this.state.room.routing_token,
+          envelope: JSON.parse(envJson),
+        });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  public cancelFileTransfer(transferId: string, reason = 'Cancelled'): void {
+    const out = this.outboundTransfers.get(transferId);
+    if (out) {
+      out.aborted = true;
+      this.outboundTransfers.delete(transferId);
+    }
+    const inc = this.inboundTransfers.get(transferId);
+    if (inc) {
+      if (inc.writable) {
+        void (inc.writable.abort ? inc.writable.abort() : inc.writable.close()).catch(() => undefined);
+      }
+      if (inc.blobUrl) this.revokeObjectUrl(inc.blobUrl);
+      inc.memoryChunks = null;
+      this.inboundTransfers.delete(transferId);
+    }
+    if (this.room) {
+      try {
+        this.room.cancel_file_transfer(transferId);
+      } catch {
+        // ignore
+      }
+      if (this.state.room && this.state.phase === 'active') {
+        try {
+          const envJson = this.room.encrypt_payload_json(
+            JSON.stringify({ kind: 'file_cancel', transfer_id: transferId, reason }),
+            Date.now(),
+          );
+          this.transport.send({
+            t: 'room_msg',
+            routing_token: this.state.room.routing_token,
+            envelope: JSON.parse(envJson),
+          });
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.updateTransfer(transferId, { status: 'cancelled', statusText: reason, downloadReady: false });
+  }
+
+  public saveCompletedTransfer(transferId: string): void {
+    const inc = this.inboundTransfers.get(transferId);
+    if (!inc || !inc.blobUrl) return;
+    const a = document.createElement('a');
+    a.href = inc.blobUrl;
+    a.download = inc.fileName;
+    a.click();
+  }
+
+  private async streamOutboundFile(transferId: string): Promise<void> {
+    const rt = this.outboundTransfers.get(transferId);
+    if (!rt || rt.streaming || rt.aborted || !this.room || !this.state.room) return;
+    const gen = this.sessionGen;
+    rt.streaming = true;
+    const routingToken = this.state.room.routing_token;
+
+    try {
+      let sentBytes = 0;
+      for (let idx = 0; idx < rt.totalChunks; idx++) {
+        if (this.sessionGen !== gen || rt.aborted || !this.room || this.state.phase !== 'active') return;
+
+        // Backpressure: wait while socket buffer is high or receiver credit window is full
+        let waitSteps = 0;
+        while (
+          this.sessionGen === gen &&
+          !rt.aborted &&
+          this.state.phase === 'active' &&
+          (this.transport.getBufferedBytes() > 512 * 1024 ||
+            idx >= rt.ackedUpTo + rt.windowChunks)
+        ) {
+          await new Promise((r) => window.setTimeout(r, 15));
+          if (++waitSteps > 1200) {
+            throw new Error('Transfer timed out waiting for recipient acknowledgment.');
+          }
+        }
+        if (this.sessionGen !== gen || rt.aborted || !this.room || this.state.phase !== 'active') return;
+
+        const start = idx * rt.chunkSize;
+        const end = Math.min(rt.file.size, start + rt.chunkSize);
+        const sliceBuf = await rt.file.slice(start, end).arrayBuffer();
+        if (this.sessionGen !== gen || rt.aborted || !this.room || this.state.phase !== 'active') return;
+        const bytes = new Uint8Array(sliceBuf);
+
+        const chunkJson = this.room.encrypt_file_chunk_json(transferId, idx, bytes);
+        const sent = this.transport.send({
+          t: 'room_chunk',
+          routing_token: routingToken,
+          transfer_id: transferId,
+          chunk_index: idx,
+          chunk: JSON.parse(chunkJson),
+        });
+        if (!sent) {
+          throw new Error('Connection interrupted during file transfer.');
+        }
+
+        sentBytes += bytes.length;
+        this.updateTransfer(transferId, {
+          transferredBytes: sentBytes,
+          status: 'transferring',
+          statusText: 'Transferring',
+        });
+      }
+
+      if (rt.aborted || !this.room || this.state.phase !== 'active') return;
+      const done = JSON.parse(this.room.finish_file_send_json(transferId, Date.now())) as FileCompleteBundle;
+      this.transport.send({
+        t: 'room_msg',
+        routing_token: routingToken,
+        envelope: done.envelope,
+      });
+      this.outboundTransfers.delete(transferId);
+      this.updateTransfer(transferId, {
+        transferredBytes: rt.file.size,
+        status: 'complete',
+        statusText: 'Transfer complete',
+      });
+    } catch (err) {
+      if (!rt.aborted) {
+        this.cancelFileTransfer(
+          transferId,
+          err instanceof Error ? err.message : 'Transfer interrupted',
+        );
+      }
+    }
+  }
+
+  /**
+   * Local Session Lock (Section 8):
+   * Disconnects all transports, cancels active file transfers, stops reconnects, revokes
+   * active object URLs, clears conversation state, releases/zeroizes WASM handles, and
+   * requires a fresh authenticated session to resume.
+   */
+  public lockSession(reason = 'Session locked. Keys and messages cleared from memory.'): void {
+    this.cleanupHandles();
+    this.patch({
+      phase: 'locked',
+      lockReason: reason,
+      room: null,
+      roomSafetyFingerprint: '',
+      localFingerprint: '',
+      activeInviteToken: '',
+      activeInviteSingleUse: false,
+      onlineSlots: 0,
+      messages: [],
+      transfers: [],
+      pendingApprovals: [],
+      sneakernetExport: '',
+      sneakernetNotice: null,
+      initialInviteToken: null,
+      initialInviteIsDemo: false,
+      connectionStatus: 'idle',
+      connectionDetail: 'Session locked',
+      transportKind: 'offline',
+    });
+  }
+
   public resetRelayPin(): void {
     this.patch({ pinnedRelay: null });
   }
@@ -616,6 +1057,7 @@ export class RoomSessionController {
     this.cleanupHandles();
     this.patch({
       phase: 'idle',
+      lockReason: null,
       room: null,
       roomSafetyFingerprint: '',
       localFingerprint: '',
@@ -623,7 +1065,10 @@ export class RoomSessionController {
       activeInviteSingleUse: false,
       onlineSlots: 1,
       messages: [],
+      transfers: [],
       pendingApprovals: [],
+      sneakernetExport: '',
+      sneakernetNotice: null,
       initialInviteToken: null,
       initialInviteIsDemo: false,
       connectionStatus: 'idle',
@@ -636,11 +1081,32 @@ export class RoomSessionController {
     this.cleanupHandles();
   }
 
+  private abortAllTransfersRuntime(): void {
+    for (const out of this.outboundTransfers.values()) {
+      out.aborted = true;
+    }
+    this.outboundTransfers.clear();
+    for (const inc of this.inboundTransfers.values()) {
+      if (inc.writable) {
+        void (inc.writable.abort ? inc.writable.abort() : inc.writable.close()).catch(() => undefined);
+      }
+      inc.memoryChunks = null;
+    }
+    this.inboundTransfers.clear();
+  }
+
   private cleanupHandles(): void {
+    this.sessionGen += 1;
     if (this.expiryTimer !== null) {
       window.clearInterval(this.expiryTimer);
       this.expiryTimer = null;
     }
+    if (this.prekeyRotateTimer !== null) {
+      window.clearTimeout(this.prekeyRotateTimer);
+      this.prekeyRotateTimer = null;
+    }
+    this.abortAllTransfersRuntime();
+    this.revokeAllObjectUrls();
     this.transport.disconnect();
     if (this.room) {
       this.room.leave_and_wipe();
@@ -690,19 +1156,29 @@ export class RoomSessionController {
             : this.state.pinnedRelay;
         this.patch({ attestation: ver, attestationQuote: quote, pinnedRelay: nextPin });
         if (ver.pin_mismatch) {
-          this.pushSystem(
-            'Identity changed: the relay key changed unexpectedly. Connection stopped.',
-            'err',
+          // Fail-closed local session lock on verified relay key substitution
+          this.lockSession(
+            'Session locked: relay cryptographic identity changed unexpectedly.',
           );
         }
       },
       onReady: onConnected,
       onRoomReady: (_rt, slots) => this.patch({ onlineSlots: slots }),
-      onSlotCount: (_rt, slots) => this.patch({ onlineSlots: slots }),
+      onSlotCount: (_rt, slots) => {
+        const prev = this.state.onlineSlots;
+        this.patch({ onlineSlots: slots });
+        if (slots < prev && slots <= 1) {
+          this.markActiveInboundDisconnected();
+        }
+      },
       onJoinRequest: (rt, fromConnId, sealedBlob) => this.handleJoinRequest(rt, fromConnId, sealedBlob),
       onRoomCommit: (_rt, _from, commitObj) => this.handleRoomCommit(commitObj),
       onRoomMsg: (_rt, _from, envObj) => this.handleRoomMsg(envObj),
+      onRoomChunk: (_rt, _from, transferId, _idx, chunkObj) => {
+        void this.handleRoomChunk(transferId, chunkObj);
+      },
       onRoomExpired: () => {
+        this.abortAllTransfersRuntime();
         if (this.room) {
           this.room.leave_and_wipe();
           this.patch({ phase: 'expired', room: JSON.parse(this.room.snapshot_json()) as RoomSnapshot });
@@ -794,6 +1270,24 @@ export class RoomSessionController {
         });
         this.startExpiryWatcher();
         this.pushSystem('Encrypted. Joined room — earlier messages are not shared.');
+        // Send authenticated non-conflicting PrekeyUpdate so Host rotates our spent join prekey
+        // cleanly without concurrent epoch contention.
+        if (snap.needs_prekey_rotation) {
+          const gen = this.sessionGen;
+          this.prekeyRotateTimer = window.setTimeout(() => {
+            if (this.sessionGen !== gen || !this.room || !this.state.room || this.state.phase !== 'active') return;
+            try {
+              const updJson = this.room.rotate_local_prekey_json(Date.now());
+              this.transport.send({
+                t: 'room_msg',
+                routing_token: this.state.room.routing_token,
+                envelope: JSON.parse(updJson),
+              });
+            } catch {
+              // ignore transient failure
+            }
+          }, 250);
+        }
       } catch {
         // Commit may target another pending joiner
       }
@@ -805,6 +1299,7 @@ export class RoomSessionController {
       const prevCount = this.state.room.members.length;
       const snap = JSON.parse(this.room.apply_commit_json(commitJson, Date.now())) as RoomSnapshot;
       if (snap.terminated) {
+        this.abortAllTransfersRuntime();
         this.transport.disconnect();
         this.patch({ phase: 'expired', room: snap });
         this.pushSystem('Room expired. Host ended the room and keys were wiped.', 'warn');
@@ -813,29 +1308,151 @@ export class RoomSessionController {
         if (snap.members.length > prevCount) {
           this.pushSystem('Participant joined.');
         } else if (snap.members.length < prevCount) {
+          this.abortAllTransfersRuntime();
           this.pushSystem('A participant left or was removed. Room keys rotated.', 'warn');
         }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
       if (msg.toLowerCase().includes('removed')) {
+        this.abortAllTransfersRuntime();
         const snap = JSON.parse(this.room.snapshot_json()) as RoomSnapshot;
         this.transport.disconnect();
         this.patch({ phase: 'expired', room: snap });
         this.pushSystem('You were removed from this room. Local keys wiped.', 'err');
-      } else if (msg.toLowerCase().includes('pinned') || msg.toLowerCase().includes('identity')) {
-        this.pushSystem('Identity changed: rejected an unverified identity change.', 'err');
+      } else if (
+        msg.toLowerCase().includes('pinned') ||
+        msg.toLowerCase().includes('downgrade') ||
+        msg.toLowerCase().includes('fork') ||
+        msg.toLowerCase().includes('conflicting')
+      ) {
+        // Fail-closed local session lock on verified key substitution, downgrade, or equivocation fork
+        this.lockSession(`Session locked: ${msg}`);
       }
+    }
+  }
+
+  private markActiveInboundDisconnected(): void {
+    for (const [tid, rt] of this.inboundTransfers.entries()) {
+      const item = this.state.transfers.find((t) => t.transferId === tid);
+      if (item && (item.status === 'transferring' || item.status === 'offered')) {
+        if (rt.writable) {
+          void (rt.writable.abort ? rt.writable.abort() : rt.writable.close()).catch(() => undefined);
+        }
+        rt.memoryChunks = null;
+        this.inboundTransfers.delete(tid);
+        if (this.room) this.room.cancel_file_transfer(tid);
+        this.updateTransfer(tid, {
+          status: 'sender-disconnected',
+          statusText: 'Sender disconnected',
+          downloadReady: false,
+        });
+      }
+    }
+  }
+
+  private async handleRoomChunk(transferId: string, chunkObj: Record<string, unknown>): Promise<void> {
+    if (!this.room || !this.state.room || this.state.phase !== 'active') return;
+    const rt = this.inboundTransfers.get(transferId);
+    if (!rt || !rt.accepted) return;
+    const gen = this.sessionGen;
+
+    try {
+      const plaintext = this.room.decrypt_file_chunk_bytes(JSON.stringify(chunkObj));
+      if (rt.writable) {
+        await rt.writable.write(plaintext);
+      } else if (rt.memoryChunks) {
+        rt.memoryChunks.push(plaintext);
+      }
+      if (this.sessionGen !== gen || !this.room || !this.state.room || this.state.phase !== 'active') {
+        return;
+      }
+      rt.receivedChunks += 1;
+      const receivedBytes = Math.min(rt.totalBytes, rt.receivedChunks * rt.chunkSize);
+      this.updateTransfer(transferId, {
+        transferredBytes: receivedBytes,
+        status: 'transferring',
+        statusText: 'Transferring',
+      });
+
+      // Send credit-based backpressure ACK every 4 chunks or on final chunk
+      if (rt.receivedChunks % 4 === 0 || rt.receivedChunks === rt.totalChunks) {
+        try {
+          const ackJson = this.room.encrypt_payload_json(
+            JSON.stringify({
+              kind: 'file_ack',
+              transfer_id: transferId,
+              next_expected_chunk: rt.receivedChunks,
+              window_chunks: DROP_WINDOW_CHUNKS,
+            }),
+            Date.now(),
+          );
+          this.transport.send({
+            t: 'room_msg',
+            routing_token: this.state.room.routing_token,
+            envelope: JSON.parse(ackJson),
+          });
+        } catch {
+          // ignore ack send failure
+        }
+      }
+
+      if (rt.pendingCompleteSha384 && rt.receivedChunks === rt.totalChunks) {
+        await this.finalizeInboundTransfer(transferId, rt.pendingCompleteSha384);
+      }
+    } catch (err) {
+      this.cancelFileTransfer(
+        transferId,
+        err instanceof Error ? `Chunk verification failed: ${err.message}` : 'Chunk verification failed',
+      );
+    }
+  }
+
+  private async finalizeInboundTransfer(transferId: string, expectedSha384: string): Promise<void> {
+    if (!this.room) return;
+    const rt = this.inboundTransfers.get(transferId);
+    if (!rt) return;
+    const gen = this.sessionGen;
+    try {
+      this.room.verify_file_complete(transferId, expectedSha384);
+      if (rt.writable) {
+        await rt.writable.close();
+        rt.writable = null;
+        if (this.sessionGen !== gen) return;
+        this.inboundTransfers.delete(transferId);
+        this.updateTransfer(transferId, {
+          transferredBytes: rt.totalBytes,
+          status: 'complete',
+          statusText: 'Transfer complete',
+          downloadReady: false,
+        });
+      } else if (rt.memoryChunks) {
+        const blob = new Blob(rt.memoryChunks, { type: 'application/octet-stream' });
+        rt.memoryChunks = null;
+        rt.blobUrl = this.trackObjectUrl(URL.createObjectURL(blob));
+        this.updateTransfer(transferId, {
+          transferredBytes: rt.totalBytes,
+          status: 'complete',
+          statusText: 'Transfer complete',
+          downloadReady: true,
+        });
+      }
+    } catch {
+      this.cancelFileTransfer(transferId, 'Integrity verification failed');
     }
   }
 
   private handleRoomMsg(envObj: Record<string, unknown>): void {
     if (!this.room || !this.state.room) return;
     try {
-      const payload = JSON.parse(
-        this.room.decrypt_envelope_json(JSON.stringify(envObj), Date.now()),
-      ) as RoomAppPayload;
-      const senderId = String(envObj.sender_member_id ?? '');
+      // Cryptographically verifies individual ML-DSA-87 sender signature BEFORE decrypting
+      const verified = JSON.parse(
+        this.room.decrypt_envelope_verified_json(JSON.stringify(envObj), Date.now()),
+      ) as VerifiedRoomMessage;
+      const senderId = verified.sender_member_id;
+      const payload = verified.payload;
+      const verifiedMember = this.state.room.members.find((m) => m.member_id === senderId);
+      const verifiedName = verifiedMember?.display_name ?? 'Participant';
 
       if (payload.kind === 'delivery_ack') {
         this.patch({
@@ -849,7 +1466,170 @@ export class RoomSessionController {
       if (payload.kind === 'rename') {
         const snap = JSON.parse(this.room.snapshot_json()) as RoomSnapshot;
         this.patch({ room: snap });
-        this.pushSystem(`A participant is now named "${payload.display_name}".`);
+        this.pushSystem(`${verifiedName} is now named "${payload.display_name}".`);
+        return;
+      }
+
+      if (payload.kind === 'prekey_update') {
+        // Host sequences a single clean PCS rekey commit adopting the member's verified fresh prekey
+        if (this.state.room.is_host && this.state.phase === 'active') {
+          try {
+            const commitJson = this.room.rekey_room_json(Date.now());
+            const snap = JSON.parse(this.room.snapshot_json()) as RoomSnapshot;
+            this.transport.send({
+              t: 'room_commit',
+              routing_token: snap.routing_token,
+              commit: JSON.parse(commitJson),
+              terminate: false,
+            });
+            this.patch({ room: snap });
+          } catch {
+            // ignore if room expired concurrently
+          }
+        }
+        return;
+      }
+
+      if (payload.kind === 'file_offer') {
+        if (this.inboundTransfers.has(payload.transfer_id)) return;
+        this.inboundTransfers.set(payload.transfer_id, {
+          senderMemberId: senderId,
+          fileName: payload.file_name,
+          mime: payload.mime,
+          totalBytes: payload.total_bytes,
+          chunkSize: payload.chunk_size,
+          totalChunks: payload.total_chunks,
+          accepted: false,
+          writable: null,
+          memoryChunks: null,
+          receivedChunks: 0,
+          pendingCompleteSha384: null,
+          blobUrl: null,
+        });
+        this.patch({
+          transfers: [
+            ...this.state.transfers,
+            {
+              transferId: payload.transfer_id,
+              direction: 'in',
+              peerMemberId: senderId,
+              peerName: verifiedName,
+              fileName: payload.file_name,
+              mime: payload.mime,
+              totalBytes: payload.total_bytes,
+              chunkSize: payload.chunk_size,
+              totalChunks: payload.total_chunks,
+              transferredBytes: 0,
+              status: 'offered',
+              statusText: 'Waiting for your approval',
+              streamedToDisk: false,
+              downloadReady: false,
+            },
+          ],
+        });
+        return;
+      }
+
+      if (payload.kind === 'file_accept') {
+        const out = this.outboundTransfers.get(payload.transfer_id);
+        if (!out || out.aborted) return;
+        try {
+          const grantEnvJson = this.room.grant_file_key_json(
+            payload.transfer_id,
+            senderId,
+            Date.now(),
+          );
+          this.transport.send({
+            t: 'room_msg',
+            routing_token: this.state.room.routing_token,
+            envelope: JSON.parse(grantEnvJson),
+          });
+          this.updateTransfer(payload.transfer_id, {
+            peerMemberId: senderId,
+            peerName: verifiedName,
+            status: 'transferring',
+            statusText: 'Transferring',
+          });
+          void this.streamOutboundFile(payload.transfer_id);
+        } catch (err) {
+          this.cancelFileTransfer(
+            payload.transfer_id,
+            err instanceof Error ? err.message : 'Key grant failed',
+          );
+        }
+        return;
+      }
+
+      if (payload.kind === 'file_decline') {
+        this.cancelFileTransfer(payload.transfer_id, 'Declined by recipient');
+        return;
+      }
+
+      if (payload.kind === 'file_key_grant') {
+        const inc = this.inboundTransfers.get(payload.transfer_id);
+        if (!inc || !inc.accepted || inc.senderMemberId !== senderId) return;
+        if (payload.recipient_member_id !== this.state.room.local_member_id) return;
+        try {
+          this.room.accept_file_key_grant(
+            JSON.stringify(payload),
+            senderId,
+            inc.fileName,
+            inc.totalBytes,
+            inc.chunkSize,
+            inc.totalChunks,
+            Date.now(),
+          );
+        } catch {
+          this.cancelFileTransfer(payload.transfer_id, 'Transfer key verification failed');
+        }
+        return;
+      }
+
+      if (payload.kind === 'file_ack') {
+        const out = this.outboundTransfers.get(payload.transfer_id);
+        if (out) {
+          out.ackedUpTo = Math.max(out.ackedUpTo, payload.next_expected_chunk);
+          out.windowChunks = Math.max(2, Math.min(32, payload.window_chunks));
+        }
+        return;
+      }
+
+      if (payload.kind === 'file_complete') {
+        const inc = this.inboundTransfers.get(payload.transfer_id);
+        if (!inc || inc.senderMemberId !== senderId) return;
+        if (inc.receivedChunks === inc.totalChunks) {
+          void this.finalizeInboundTransfer(payload.transfer_id, payload.sha384_hex);
+        } else {
+          inc.pendingCompleteSha384 = payload.sha384_hex;
+        }
+        return;
+      }
+
+      if (payload.kind === 'file_cancel') {
+        const inc = this.inboundTransfers.get(payload.transfer_id);
+        if (inc && inc.senderMemberId === senderId) {
+          if (inc.writable) {
+            void (inc.writable.abort ? inc.writable.abort() : inc.writable.close()).catch(() => undefined);
+          }
+          inc.memoryChunks = null;
+          this.inboundTransfers.delete(payload.transfer_id);
+          this.room.cancel_file_transfer(payload.transfer_id);
+          this.updateTransfer(payload.transfer_id, {
+            status: 'cancelled',
+            statusText: payload.reason || 'Cancelled',
+            downloadReady: false,
+          });
+        }
+        const out = this.outboundTransfers.get(payload.transfer_id);
+        if (out) {
+          out.aborted = true;
+          this.outboundTransfers.delete(payload.transfer_id);
+          this.room.cancel_file_transfer(payload.transfer_id);
+          this.updateTransfer(payload.transfer_id, {
+            status: 'cancelled',
+            statusText: payload.reason || 'Cancelled',
+          });
+        }
         return;
       }
 
@@ -864,7 +1644,7 @@ export class RoomSessionController {
               ts: payload.sent_at_ms || Date.now(),
               kind: 'in',
               senderId,
-              senderName: payload.display_name,
+              senderName: verifiedName,
               text: payload.text,
               attachment: payload.attachment,
             },
@@ -885,7 +1665,7 @@ export class RoomSessionController {
         }
       }
     } catch {
-      this.pushSystem('Rejected a tampered or expired message.', 'warn');
+      this.pushSystem('Rejected an unauthenticated, tampered, or expired message.', 'warn');
     }
   }
 }

@@ -30,11 +30,12 @@ use crate::identity::{
 };
 use crate::padding::{pad_plaintext, unpad_plaintext};
 use crate::primitives::{
-    aead_decrypt, aead_encrypt, b64_decode, b64_encode, b64url_decode, b64url_encode,
-    hkdf_sha384, hybrid_decapsulate, hybrid_encapsulate, ml_dsa87_verify, random_bytes, sha384,
-    sha384_hex, TranscriptBuilder, ML_DSA_87_PUB_BYTES, ML_KEM_1024_CT_BYTES,
-    ML_KEM_1024_PUB_BYTES, X25519_KEY_BYTES, XCHACHA_NONCE_BYTES,
+    aead_decrypt, aead_encrypt, b64_decode, b64_encode, b64url_decode, b64url_encode, ct_eq,
+    hkdf_sha384, hmac_sha384, hybrid_decapsulate, hybrid_encapsulate, ml_dsa87_verify,
+    random_bytes, sha384, sha384_hex, TranscriptBuilder, ML_DSA_87_PUB_BYTES,
+    ML_KEM_1024_CT_BYTES, ML_KEM_1024_PUB_BYTES, X25519_KEY_BYTES, XCHACHA_NONCE_BYTES,
 };
+use crate::transfer::sanitize_filename;
 use crate::{CocoonError, Result, PROTOCOL_VERSION, SUITE_ID};
 
 pub const MAX_ROOM_MEMBERS: usize = 64;
@@ -44,14 +45,20 @@ pub const MIN_ROOM_TTL_MS: u64 = 60_000; // 1 minute
 pub const MAX_ROOM_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 const COMMIT_SIG_CTX: &[u8] = b"cocoon/v4/room-commit";
+const ROOM_MSG_SIG_CTX: &[u8] = b"cocoon/v4/room-msg-sig";
+const WELCOME_AUTH_DOMAIN: &[u8] = b"cocoon/v4/welcome-auth";
 const ROOM_TOKEN_DOMAIN: &[u8] = b"cocoon/v4/room-routing-token";
 const INVITE_AUTH_DOMAIN: &[u8] = b"cocoon/v4/invite-auth-token";
 const INVITE_WRAP_INFO: &[u8] = b"cocoon/v4/invite-aead-key";
 const EPOCH_DERIVE_INFO: &[u8] = b"cocoon/v4/room-epoch-secret";
+const NEXT_EPOCH_CHAIN_INFO: &[u8] = b"cocoon/v4/next-epoch-chain";
+const ROOM_META_KEY_INFO: &[u8] = b"cocoon/v4/room-meta-key";
+const ROOM_META_AAD_DOMAIN: &[u8] = b"cocoon/v4/room-meta-aad";
 const SENDER_CHAIN_INFO: &[u8] = b"cocoon/v4/room-sender-chain";
 const SENDER_NEXT_INFO: &[u8] = b"cocoon/v4/room-sender-next";
 const SENDER_MSG_INFO: &[u8] = b"cocoon/v4/room-sender-msg";
 const MEMBER_WRAP_INFO: &[u8] = b"cocoon/v4/room-member-wrap";
+const TRANSFER_WRAP_INFO: &[u8] = b"cocoon/v4/drop-transfer-key-wrap";
 const ROOM_MSG_AAD_DOMAIN: &[u8] = b"cocoon/v4/room-msg-aad";
 const INVITE_CAP_VERSION: u8 = 4;
 
@@ -291,19 +298,42 @@ pub struct RoomCommit {
     pub roster: Vec<RoomMemberPublic>,
     pub key_wraps: Vec<MemberKeyWrap>,
     pub created_at_ms: u64,
+    /// HMAC-SHA-384(invite_aead_key, "cocoon/v4/welcome-auth" || transcript_hash) binding
+    /// a Welcome commit to the inviter's possession of `invite_secret`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub welcome_auth_b64: Option<String>,
     pub sig_b64: String,
 }
 
+/// Sealed-sender, individually ML-DSA-87 authenticated room message envelope.
+/// External observers and the relay NEVER see `sender_member_id` or `seq`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomMessageEnvelope {
     pub v: u16,
     pub room_routing_token: String,
     pub epoch: u64,
-    pub sender_member_id: String,
-    pub seq: u32,
     pub expires_at_ms: u64,
+    pub header_nonce_b64: String,
+    pub sealed_header_b64: String,
     pub nonce_b64: String,
     pub ct_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SealedMessageHeader {
+    sender_member_id: String,
+    seq: u32,
+    sender_sig_b64: String,
+}
+
+/// Result of authenticating and decrypting a `RoomMessageEnvelope`.
+/// `sender_member_id` is cryptographically verified via ML-DSA-87 against the epoch roster.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifiedRoomMessage {
+    pub sender_member_id: String,
+    pub seq: u32,
+    pub epoch: u64,
+    pub payload: RoomAppPayload,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -323,6 +353,51 @@ pub enum RoomAppPayload {
     },
     DeliveryAck {
         msg_id: String,
+    },
+    FileOffer {
+        transfer_id: String,
+        file_name: String,
+        mime: String,
+        total_bytes: u64,
+        chunk_size: usize,
+        total_chunks: u64,
+    },
+    FileAccept {
+        transfer_id: String,
+    },
+    FileDecline {
+        transfer_id: String,
+    },
+    FileKeyGrant {
+        transfer_id: String,
+        recipient_member_id: String,
+        recipient_key_id: u64,
+        ephemeral_x25519_pub_b64: String,
+        ml_kem_ct_b64: String,
+        nonce_b64: String,
+        wrapped_key_b64: String,
+    },
+    FileAck {
+        transfer_id: String,
+        next_expected_chunk: u64,
+        window_chunks: u32,
+    },
+    FileComplete {
+        transfer_id: String,
+        total_bytes: u64,
+        total_chunks: u64,
+        sha384_hex: String,
+    },
+    FileCancel {
+        transfer_id: String,
+        reason: String,
+    },
+    /// Authenticated non-host prekey rotation: lets members rotate X25519 + ML-KEM-1024 prekeys
+    /// without racing the Host on epoch numbers (eliminating rekey storms and split-brain forks).
+    PrekeyUpdate {
+        key_id: u64,
+        x25519_pub_b64: String,
+        ml_kem_pub_b64: String,
     },
 }
 
@@ -349,6 +424,9 @@ pub struct RoomSnapshot {
     pub transcript_hash_hex: String,
     pub members: Vec<RoomMemberPublic>,
     pub active_invites: usize,
+    /// True when our current ephemeral prekey has already been used to unwrap an epoch commit;
+    /// rotating via `rekey_room` immediately zeroizes the spent prekey for historical wrap FS & PCS.
+    pub needs_prekey_rotation: bool,
 }
 
 struct SenderChain {
@@ -540,6 +618,61 @@ fn room_msg_aad(
     tb.into_bytes()
 }
 
+fn room_meta_aad(
+    room_id: &[u8; 16],
+    transcript_hash: &[u8; 48],
+    epoch: u64,
+    expires_at_ms: u64,
+    nonce: &[u8; XCHACHA_NONCE_BYTES],
+    ct: &[u8],
+) -> Vec<u8> {
+    let mut tb = TranscriptBuilder::new(ROOM_META_AAD_DOMAIN);
+    tb.push_u16(PROTOCOL_VERSION)
+        .push_str(SUITE_ID)
+        .push_bytes(room_id)
+        .push_bytes(transcript_hash)
+        .push_u64(epoch)
+        .push_u64(expires_at_ms)
+        .push_bytes(nonce)
+        .push_bytes(ct);
+    tb.into_bytes()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn room_msg_sig_transcript(
+    room_id: &[u8; 16],
+    transcript_hash: &[u8; 48],
+    epoch: u64,
+    sender_member_id: &str,
+    seq: u32,
+    expires_at_ms: u64,
+    nonce: &[u8; XCHACHA_NONCE_BYTES],
+    ct: &[u8],
+) -> Vec<u8> {
+    let mut tb = TranscriptBuilder::new(ROOM_MSG_SIG_CTX);
+    tb.push_u16(PROTOCOL_VERSION)
+        .push_str(SUITE_ID)
+        .push_bytes(room_id)
+        .push_bytes(transcript_hash)
+        .push_u64(epoch)
+        .push_str(sender_member_id)
+        .push_u32(seq)
+        .push_u64(expires_at_ms)
+        .push_bytes(nonce)
+        .push_bytes(ct);
+    tb.into_bytes()
+}
+
+fn compute_welcome_auth(invite: &InviteCapability, transcript_hash: &[u8; 48]) -> [u8; 48] {
+    let key = invite.invite_aead_key();
+    let mut tb = TranscriptBuilder::new(WELCOME_AUTH_DOMAIN);
+    tb.push_u16(PROTOCOL_VERSION)
+        .push_bytes(&invite.room_id)
+        .push_bytes(&invite.invite_id)
+        .push_bytes(transcript_hash);
+    hmac_sha384(&*key, &tb.into_bytes())
+}
+
 fn wrap_epoch_secret_for_member(
     member: &RoomMemberPublic,
     room_id: &[u8; 16],
@@ -631,6 +764,10 @@ fn unwrap_epoch_secret(
 }
 
 /// Active participant state inside a disposable encrypted group room.
+///
+/// Forward-secrecy invariant: raw `epoch_secret` is NEVER retained after `install_epoch`.
+/// Only the one-way `next_epoch_chaining_secret`, `metadata_key`, and per-sender forward-secret
+/// ratcheting chains remain in memory, so mid-epoch RAM compromise cannot recover earlier messages.
 pub struct RoomSession {
     room_id: [u8; 16],
     routing_token: String,
@@ -641,12 +778,16 @@ pub struct RoomSession {
     epoch: u64,
     transcript_hash: [u8; 48],
     terminated: bool,
+    needs_prekey_rotation: bool,
 
     local_identity: IdentityKeypair,
     local_prekey: EphemeralPrekey,
+    pending_prekey: Option<EphemeralPrekey>,
 
     members: BTreeMap<String, RoomMemberPublic>,
-    epoch_secret: Zeroizing<[u8; 32]>,
+    epoch_transcripts: BTreeMap<u64, [u8; 48]>,
+    next_epoch_chaining_secret: Zeroizing<[u8; 32]>,
+    metadata_key: Zeroizing<[u8; 32]>,
     sender_chains: HashMap<String, SenderChain>,
     active_invites: HashMap<String, InviteCapability>,
     consumed_invites: HashSet<String>,
@@ -703,12 +844,17 @@ impl RoomSession {
             roster: vec![host_member.clone()],
             key_wraps: Vec::new(),
             created_at_ms: now_ms,
+            welcome_auth_b64: None,
             sig_b64: String::new(),
         };
 
         let transcript = canonical_commit_transcript(&commit);
         let transcript_hash = sha384(&transcript);
-        let epoch_secret = hkdf_sha384::<32>(&*init_entropy, Some(&transcript_hash), EPOCH_DERIVE_INFO);
+        let mut epoch_secret =
+            hkdf_sha384::<32>(&*init_entropy, Some(&transcript_hash), EPOCH_DERIVE_INFO);
+        let metadata_key = hkdf_sha384::<32>(&*epoch_secret, Some(&transcript_hash), ROOM_META_KEY_INFO);
+        let next_epoch_chaining_secret =
+            hkdf_sha384::<32>(&*epoch_secret, Some(&transcript_hash), NEXT_EPOCH_CHAIN_INFO);
         let sig = local_identity.sign(&transcript, COMMIT_SIG_CTX)?;
         commit.sig_b64 = b64_encode(&sig);
 
@@ -720,10 +866,15 @@ impl RoomSession {
             host_member.member_id.clone(),
             SenderChain::derive(&epoch_secret, &transcript_hash, &host_member.member_id),
         );
+        // Immediately zeroize raw epoch_secret so mid-epoch RAM compromise cannot re-derive seq=0
+        epoch_secret.zeroize();
 
         let invite = InviteCapability::generate(room_id, false, expires_at_ms)?;
         let mut active_invites = HashMap::new();
         active_invites.insert(invite.invite_id_hex(), invite.clone());
+
+        let mut epoch_transcripts = BTreeMap::new();
+        epoch_transcripts.insert(1, transcript_hash);
 
         let session = Self {
             room_id,
@@ -735,10 +886,14 @@ impl RoomSession {
             epoch: 1,
             transcript_hash,
             terminated: false,
+            needs_prekey_rotation: false,
             local_identity,
             local_prekey,
+            pending_prekey: None,
             members,
-            epoch_secret,
+            epoch_transcripts,
+            next_epoch_chaining_secret,
+            metadata_key,
             sender_chains,
             active_invites,
             consumed_invites: HashSet::new(),
@@ -763,8 +918,13 @@ impl RoomSession {
         Ok(cap)
     }
 
-    /// Validates an invite ID on join (enforcing single-use & invite expiration).
-    pub fn validate_and_consume_invite(&mut self, invite_id_hex: &str, now_ms: u64) -> Result<()> {
+    /// Validates an invite ID on join (enforcing single-use & invite expiration) and returns
+    /// the matched invite capability so the host can bind `welcome_auth_b64` to `invite_secret`.
+    pub fn validate_and_consume_invite(
+        &mut self,
+        invite_id_hex: &str,
+        now_ms: u64,
+    ) -> Result<InviteCapability> {
         self.assert_active(now_ms)?;
         if self.consumed_invites.contains(invite_id_hex) {
             return Err(CocoonError::ReplayDetected(
@@ -774,6 +934,7 @@ impl RoomSession {
         let cap = self
             .active_invites
             .get(invite_id_hex)
+            .cloned()
             .ok_or_else(|| CocoonError::Unauthorized("unknown or revoked invitation".into()))?;
         if cap.expires_at_ms <= now_ms {
             self.active_invites.remove(invite_id_hex);
@@ -783,7 +944,7 @@ impl RoomSession {
             self.active_invites.remove(invite_id_hex);
             self.consumed_invites.insert(invite_id_hex.to_string());
         }
-        Ok(())
+        Ok(cap)
     }
 
     /// Joiner prepares a signed room-scoped identity + ephemeral PQ prekey package to request admission.
@@ -853,11 +1014,18 @@ impl RoomSession {
                 "room reached maximum capacity ({MAX_ROOM_MEMBERS} members)"
             )));
         }
-        if let Some(inv_id) = invite_id_hex {
-            self.validate_and_consume_invite(inv_id, now_ms)?;
-        }
+        let used_invite = if let Some(inv_id) = invite_id_hex {
+            Some(self.validate_and_consume_invite(inv_id, now_ms)?)
+        } else {
+            self.active_invites.values().next().cloned()
+        };
 
         let verified: VerifiedKeyPackage = joiner_pkg.verify(&self.room_id_hex(), now_ms)?;
+        if self.members.contains_key(&verified.member_id) {
+            return Err(CocoonError::IdentityMismatch(
+                "member_id is already active in room".into(),
+            ));
+        }
         let new_member = RoomMemberPublic {
             member_id: verified.member_id.clone(),
             display_name: verified.display_name,
@@ -876,6 +1044,7 @@ impl RoomSession {
                 member_id: new_member.member_id,
             },
             next_members,
+            used_invite.as_ref(),
             now_ms,
         )
     }
@@ -916,22 +1085,48 @@ impl RoomSession {
                 member_id: target_member_id.to_string(),
             },
             next_members,
+            None,
             now_ms,
         )
     }
 
-    /// Automatic or manual Post-Compromise Security (PCS) rekey across all active room members.
+    /// Host-serialized Post-Compromise Security (PCS) rekey across all active room members.
+    /// Rotates and zeroizes the host's spent `local_prekey` and wraps fresh epoch entropy to
+    /// every active member's latest authenticated prekey.
     pub fn rekey_room(&mut self, now_ms: u64) -> Result<RoomCommit> {
         self.assert_active(now_ms)?;
+        if !self.is_host() {
+            return Err(CocoonError::Unauthorized(
+                "only room host sequences epoch commits; non-host members use rotate_local_prekey".into(),
+            ));
+        }
         let mut next_members = self.members.clone();
         let remaining_ttl = self.expires_at_ms.saturating_sub(now_ms).max(MIN_ROOM_TTL_MS);
         self.local_prekey = EphemeralPrekey::generate(now_ms, remaining_ttl)?;
+        self.pending_prekey = None;
+        self.needs_prekey_rotation = false;
         if let Some(me) = next_members.get_mut(self.local_identity.member_id()) {
             me.key_id = self.local_prekey.key_id;
             me.x25519_pub_b64 = b64_encode(&self.local_prekey.x25519.public_bytes());
             me.ml_kem_pub_b64 = b64_encode(self.local_prekey.ml_kem.public_key());
         }
-        self.commit_epoch_transition(CommitAction::Rekey, next_members, now_ms)
+        self.commit_epoch_transition(CommitAction::Rekey, next_members, None, now_ms)
+    }
+
+    /// Generates a fresh ephemeral `X25519 + ML-KEM-1024` prekey and returns an encrypted,
+    /// ML-DSA-87 signed `PrekeyUpdate` envelope so the Host can include it in the next epoch
+    /// commit without concurrent-commit contention. Once confirmed, the old prekey is zeroized.
+    pub fn rotate_local_prekey(&mut self, now_ms: u64) -> Result<RoomMessageEnvelope> {
+        self.assert_active(now_ms)?;
+        let remaining_ttl = self.expires_at_ms.saturating_sub(now_ms).max(MIN_ROOM_TTL_MS);
+        let fresh = EphemeralPrekey::generate(now_ms, remaining_ttl)?;
+        let payload = RoomAppPayload::PrekeyUpdate {
+            key_id: fresh.key_id,
+            x25519_pub_b64: b64_encode(&fresh.x25519.public_bytes()),
+            ml_kem_pub_b64: b64_encode(fresh.ml_kem.public_key()),
+        };
+        self.pending_prekey = Some(fresh);
+        self.encrypt_message(&payload, now_ms)
     }
 
     /// Explicit room termination (host only): signs a termination commit and immediately wipes all keys.
@@ -960,6 +1155,7 @@ impl RoomSession {
             roster: Vec::new(),
             key_wraps: Vec::new(),
             created_at_ms: now_ms,
+            welcome_auth_b64: None,
             sig_b64: String::new(),
         };
         let transcript = canonical_commit_transcript(&commit);
@@ -975,17 +1171,17 @@ impl RoomSession {
         &mut self,
         action: CommitAction,
         next_members: BTreeMap<String, RoomMemberPublic>,
+        welcome_invite: Option<&InviteCapability>,
         now_ms: u64,
     ) -> Result<RoomCommit> {
         let next_epoch = self.epoch + 1;
         let fresh_entropy = Zeroizing::new(random_bytes::<32>()?);
         let roster: Vec<RoomMemberPublic> = next_members.values().cloned().collect();
 
-        // Derive fresh epoch secret mixing fresh CSPRNG entropy + previous epoch secret + previous transcript
-        // (For removals, fresh_entropy is NOT encrypted to the removed member so even knowing old epoch_secret
-        // cannot compute new_epoch_secret!)
+        // Derive fresh epoch secret mixing fresh CSPRNG entropy + one-way next_epoch_chaining_secret
+        // + previous transcript hash. Removed members never receive fresh_entropy or new_epoch_secret.
         let mut ikm = Zeroizing::new(Vec::with_capacity(64));
-        ikm.extend_from_slice(&*self.epoch_secret);
+        ikm.extend_from_slice(&*self.next_epoch_chaining_secret);
         ikm.extend_from_slice(&*fresh_entropy);
         let new_epoch_secret =
             hkdf_sha384::<32>(&ikm, Some(&self.transcript_hash), EPOCH_DERIVE_INFO);
@@ -1018,22 +1214,27 @@ impl RoomSession {
             roster,
             key_wraps,
             created_at_ms: now_ms,
+            welcome_auth_b64: None,
             sig_b64: String::new(),
         };
 
         let transcript = canonical_commit_transcript(&commit);
         let new_transcript_hash = sha384(&transcript);
+        if let Some(inv) = welcome_invite {
+            let mac = compute_welcome_auth(inv, &new_transcript_hash);
+            commit.welcome_auth_b64 = Some(b64_encode(&mac));
+        }
         let sig = self.local_identity.sign(&transcript, COMMIT_SIG_CTX)?;
         commit.sig_b64 = b64_encode(&sig);
 
-        // Commit state locally and zeroize old epoch keys & sender chains
+        // Commit state locally and immediately zeroize raw new_epoch_secret & old chains
         self.install_epoch(next_epoch, new_transcript_hash, new_epoch_secret, next_members);
         Ok(commit)
     }
 
     /// Applies an incoming signed `RoomCommit` for an existing room member.
-    /// Verifies ML-DSA-87 signature from an authorized member, rejects stale/downgraded epochs,
-    /// handles termination or local removal cleanly, and unwraps the new epoch secret.
+    /// Enforces strict single-step epoch progression, host/membership authorization invariants,
+    /// pinned ML-DSA-87 identity keys, non-increasing TTL, and immediate epoch_secret zeroization.
     pub fn apply_commit(&mut self, commit: &RoomCommit, now_ms: u64) -> Result<()> {
         if self.terminated {
             return Err(CocoonError::ExpiredOrTerminated);
@@ -1046,7 +1247,68 @@ impl RoomSession {
         if commit.room_id_hex != self.room_id_hex() {
             return Err(CocoonError::IdentityMismatch("commit room_id mismatch".into()));
         }
-        if commit.epoch <= self.epoch {
+        if commit.host_member_id != self.host_member_id {
+            return Err(CocoonError::Unauthorized(
+                "commit cannot alter room host_member_id".into(),
+            ));
+        }
+        if commit.roster.len() > MAX_ROOM_MEMBERS || commit.key_wraps.len() > MAX_ROOM_MEMBERS {
+            return Err(CocoonError::MalformedInput(
+                "commit exceeds maximum member capacity".into(),
+            ));
+        }
+
+        // Verify committer authorization & ML-DSA-87 signature using current roster's pinned key
+        let committer = self.members.get(&commit.committer_member_id).ok_or_else(|| {
+            CocoonError::Unauthorized("commit signed by non-member".into())
+        })?;
+        match &commit.action {
+            CommitAction::Create => {
+                return Err(CocoonError::Unauthorized(
+                    "cannot apply Create commit to an active room".into(),
+                ));
+            }
+            CommitAction::AddMember { .. }
+            | CommitAction::RemoveMember { .. }
+            | CommitAction::Rekey
+            | CommitAction::Terminate => {
+                if !committer.is_host {
+                    return Err(CocoonError::Unauthorized(
+                        "epoch commit must be signed by room host".into(),
+                    ));
+                }
+            }
+            CommitAction::Leave { member_id } => {
+                if member_id != &commit.committer_member_id || member_id == &self.host_member_id {
+                    return Err(CocoonError::Unauthorized(
+                        "Leave commit must be signed by the departing non-host member".into(),
+                    ));
+                }
+            }
+        }
+
+        let committer_dsa_pub = b64_decode(&committer.dsa_pub_b64)?;
+        let sig = b64_decode(&commit.sig_b64)?;
+        let transcript = canonical_commit_transcript(commit);
+        let candidate_hash = sha384(&transcript);
+        ml_dsa87_verify(&committer_dsa_pub, &transcript, COMMIT_SIG_CTX, &sig)?;
+
+        // Equivocation / fork detection: two validly signed commits for the same epoch with
+        // different transcript hashes prove a compromised host or relay-induced fork -> FAIL CLOSED!
+        if let Some(seen_hash) = self.epoch_transcripts.get(&commit.epoch) {
+            if !ct_eq(seen_hash, &candidate_hash) {
+                return Err(CocoonError::ForkDetected(format!(
+                    "conflicting validly signed commit observed for epoch {}",
+                    commit.epoch
+                )));
+            }
+            return Err(CocoonError::StaleEpoch {
+                got: commit.epoch,
+                current: self.epoch,
+            });
+        }
+
+        if commit.epoch != self.epoch + 1 {
             return Err(CocoonError::StaleEpoch {
                 got: commit.epoch,
                 current: self.epoch,
@@ -1056,27 +1318,14 @@ impl RoomSession {
             return Err(CocoonError::KeyConfirmationFailed);
         }
 
-        // Verify committer authorization & ML-DSA-87 signature using current roster's pinned key
-        let committer = self.members.get(&commit.committer_member_id).ok_or_else(|| {
-            CocoonError::Unauthorized("commit signed by non-member".into())
-        })?;
-        match &commit.action {
-            CommitAction::AddMember { .. }
-            | CommitAction::RemoveMember { .. }
-            | CommitAction::Terminate => {
-                if !committer.is_host {
-                    return Err(CocoonError::Unauthorized(
-                        "administrative commit must be signed by room host".into(),
-                    ));
-                }
-            }
-            _ => {}
+        if !committer.is_host
+            && (commit.room_name != self.room_name
+                || commit.require_approval != self.require_approval)
+        {
+            return Err(CocoonError::Unauthorized(
+                "non-host commit cannot alter room settings".into(),
+            ));
         }
-
-        let committer_dsa_pub = b64_decode(&committer.dsa_pub_b64)?;
-        let sig = b64_decode(&commit.sig_b64)?;
-        let transcript = canonical_commit_transcript(commit);
-        ml_dsa87_verify(&committer_dsa_pub, &transcript, COMMIT_SIG_CTX, &sig)?;
 
         if matches!(commit.action, CommitAction::Terminate) {
             self.epoch = commit.epoch;
@@ -1085,13 +1334,18 @@ impl RoomSession {
             return Ok(());
         }
 
+        if commit.expires_at_ms > self.expires_at_ms {
+            return Err(CocoonError::Unauthorized(
+                "commit cannot extend room expiration".into(),
+            ));
+        }
         if commit.expires_at_ms <= now_ms {
             self.terminated = true;
             self.wipe_secrets();
             return Err(CocoonError::ExpiredOrTerminated);
         }
 
-        // Verify roster integrity & check whether local member is still present
+        // Verify roster integrity, identity pinning, and exact per-action membership diff
         let mut next_members = BTreeMap::new();
         for m in &commit.roster {
             let dsa_pub = b64_decode(&m.dsa_pub_b64)?;
@@ -1100,7 +1354,11 @@ impl RoomSession {
                     "roster member_id mismatch".into(),
                 ));
             }
-            // Pinning check: existing member's ML-DSA-87 identity key cannot silently mutate
+            if m.is_host != (m.member_id == self.host_member_id) {
+                return Err(CocoonError::Unauthorized(
+                    "invalid is_host flag in commit roster".into(),
+                ));
+            }
             if let Some(prev) = self.members.get(&m.member_id) {
                 if prev.dsa_pub_b64 != m.dsa_pub_b64 {
                     return Err(CocoonError::IdentityMismatch(format!(
@@ -1108,8 +1366,58 @@ impl RoomSession {
                         m.member_id
                     )));
                 }
+                // For non-host Leave commits, other members' prekeys cannot be mutated
+                if !committer.is_host
+                    && m.member_id != commit.committer_member_id
+                    && (prev.key_id != m.key_id
+                        || prev.x25519_pub_b64 != m.x25519_pub_b64
+                        || prev.ml_kem_pub_b64 != m.ml_kem_pub_b64)
+                {
+                    return Err(CocoonError::Unauthorized(format!(
+                        "commit illegally modified prekey for non-committer {}",
+                        m.member_id
+                    )));
+                }
             }
-            next_members.insert(m.member_id.clone(), m.clone());
+            if next_members.insert(m.member_id.clone(), m.clone()).is_some() {
+                return Err(CocoonError::MalformedInput("duplicate member in roster".into()));
+            }
+        }
+
+        // Verify exact membership transition matches declared CommitAction
+        match &commit.action {
+            CommitAction::Rekey => {
+                if next_members.len() != self.members.len()
+                    || !self.members.keys().all(|k| next_members.contains_key(k))
+                {
+                    return Err(CocoonError::Unauthorized(
+                        "Rekey commit cannot add or remove room members".into(),
+                    ));
+                }
+            }
+            CommitAction::AddMember { member_id } => {
+                if self.members.contains_key(member_id)
+                    || !next_members.contains_key(member_id)
+                    || next_members.len() != self.members.len() + 1
+                    || !self.members.keys().all(|k| next_members.contains_key(k))
+                {
+                    return Err(CocoonError::Unauthorized(
+                        "AddMember roster diff does not match action".into(),
+                    ));
+                }
+            }
+            CommitAction::RemoveMember { member_id } | CommitAction::Leave { member_id } => {
+                if !self.members.contains_key(member_id)
+                    || next_members.contains_key(member_id)
+                    || next_members.len() + 1 != self.members.len()
+                    || !next_members.keys().all(|k| self.members.contains_key(k))
+                {
+                    return Err(CocoonError::Unauthorized(
+                        "Remove/Leave roster diff does not match action".into(),
+                    ));
+                }
+            }
+            CommitAction::Create | CommitAction::Terminate => unreachable!(),
         }
 
         if !next_members.contains_key(self.local_identity.member_id()) {
@@ -1121,7 +1429,8 @@ impl RoomSession {
             ));
         }
 
-        // Unwrap our hybrid KEM encrypted epoch secret
+        // Unwrap our hybrid KEM encrypted epoch secret (preferring pending rotated prekey if matched,
+        // immediately promoting it and zeroizing the spent old prekey!)
         let my_wrap = commit
             .key_wraps
             .iter()
@@ -1129,17 +1438,42 @@ impl RoomSession {
             .ok_or_else(|| {
                 CocoonError::Unauthorized("commit does not include key wrap for local member".into())
             })?;
-        let new_epoch_secret = unwrap_epoch_secret(
-            my_wrap,
-            &self.local_prekey,
-            &self.room_id,
-            commit.epoch,
-            self.local_identity.member_id(),
-        )?;
 
-        let new_transcript_hash = sha384(&transcript);
+        let (new_epoch_secret, promoted_pending) = match self.pending_prekey.as_ref() {
+            Some(pending) if my_wrap.recipient_key_id == pending.key_id => (
+                unwrap_epoch_secret(
+                    my_wrap,
+                    pending,
+                    &self.room_id,
+                    commit.epoch,
+                    self.local_identity.member_id(),
+                )?,
+                true,
+            ),
+            _ => (
+                unwrap_epoch_secret(
+                    my_wrap,
+                    &self.local_prekey,
+                    &self.room_id,
+                    commit.epoch,
+                    self.local_identity.member_id(),
+                )?,
+                false,
+            ),
+        };
+
+        if promoted_pending {
+            if let Some(fresh) = self.pending_prekey.take() {
+                // Old local_prekey is dropped & zeroized immediately via ZeroizeOnDrop!
+                self.local_prekey = fresh;
+                self.needs_prekey_rotation = false;
+            }
+        } else {
+            self.needs_prekey_rotation = true;
+        }
+
         self.expires_at_ms = commit.expires_at_ms;
-        self.install_epoch(commit.epoch, new_transcript_hash, new_epoch_secret, next_members);
+        self.install_epoch(commit.epoch, candidate_hash, new_epoch_secret, next_members);
         Ok(())
     }
 
@@ -1147,11 +1481,20 @@ impl RoomSession {
         &mut self,
         new_epoch: u64,
         new_transcript_hash: [u8; 48],
-        new_epoch_secret: Zeroizing<[u8; 32]>,
+        mut new_epoch_secret: Zeroizing<[u8; 32]>,
         next_members: BTreeMap<String, RoomMemberPublic>,
     ) {
-        self.epoch_secret.zeroize();
+        self.next_epoch_chaining_secret.zeroize();
+        self.metadata_key.zeroize();
         self.sender_chains.clear();
+
+        let metadata_key =
+            hkdf_sha384::<32>(&*new_epoch_secret, Some(&new_transcript_hash), ROOM_META_KEY_INFO);
+        let next_epoch_chaining_secret = hkdf_sha384::<32>(
+            &*new_epoch_secret,
+            Some(&new_transcript_hash),
+            NEXT_EPOCH_CHAIN_INFO,
+        );
 
         let mut chains = HashMap::with_capacity(next_members.len());
         for member_id in next_members.keys() {
@@ -1160,13 +1503,28 @@ impl RoomSession {
                 SenderChain::derive(&new_epoch_secret, &new_transcript_hash, member_id),
             );
         }
+        // Immediately zeroize raw new_epoch_secret so mid-epoch RAM compromise cannot re-derive chains
+        new_epoch_secret.zeroize();
+
         self.epoch = new_epoch;
         self.transcript_hash = new_transcript_hash;
-        self.epoch_secret = new_epoch_secret;
+        self.epoch_transcripts.insert(new_epoch, new_transcript_hash);
+        while self.epoch_transcripts.len() > 32 {
+            if let Some(oldest) = self.epoch_transcripts.keys().next().copied() {
+                self.epoch_transcripts.remove(&oldest);
+            }
+        }
+        self.metadata_key = metadata_key;
+        self.next_epoch_chaining_secret = next_epoch_chaining_secret;
         self.members = next_members;
         self.sender_chains = chains;
     }
 
+    /// Encrypts a `RoomAppPayload` with:
+    /// 1. Per-sender forward-secret HKDF-SHA-384 chain key + padded XChaCha20-Poly1305.
+    /// 2. Individual ML-DSA-87 sender signature over canonical transcript + ciphertext.
+    /// 3. Sealed-sender header encrypting `(sender_member_id, seq, sender_sig_b64)` under
+    ///    epoch `metadata_key` so the relay never observes sender identity or sequence numbers.
     pub fn encrypt_message(
         &mut self,
         payload: &RoomAppPayload,
@@ -1194,23 +1552,57 @@ impl RoomSession {
         );
         let ct = aead_encrypt(&msg_key, &nonce, &aad, &padded)?;
 
+        // Sign canonical message transcript with individual ML-DSA-87 identity key
+        let sig_transcript = room_msg_sig_transcript(
+            &self.room_id,
+            &self.transcript_hash,
+            self.epoch,
+            &my_id,
+            seq,
+            self.expires_at_ms,
+            &nonce,
+            &ct,
+        );
+        let sender_sig = self.local_identity.sign(&sig_transcript, ROOM_MSG_SIG_CTX)?;
+
+        let header = SealedMessageHeader {
+            sender_member_id: my_id,
+            seq,
+            sender_sig_b64: b64_encode(&sender_sig),
+        };
+        let header_json = Zeroizing::new(
+            serde_json::to_vec(&header).map_err(|e| CocoonError::MalformedInput(e.to_string()))?,
+        );
+        let header_nonce = random_bytes::<XCHACHA_NONCE_BYTES>()?;
+        let meta_aad = room_meta_aad(
+            &self.room_id,
+            &self.transcript_hash,
+            self.epoch,
+            self.expires_at_ms,
+            &nonce,
+            &ct,
+        );
+        let sealed_header = aead_encrypt(&self.metadata_key, &header_nonce, &meta_aad, &header_json)?;
+
         Ok(RoomMessageEnvelope {
             v: PROTOCOL_VERSION,
             room_routing_token: self.routing_token.clone(),
             epoch: self.epoch,
-            sender_member_id: my_id,
-            seq,
             expires_at_ms: self.expires_at_ms,
+            header_nonce_b64: b64_encode(&header_nonce),
+            sealed_header_b64: b64_encode(&sealed_header),
             nonce_b64: b64_encode(&nonce),
             ct_b64: b64_encode(&ct),
         })
     }
 
-    pub fn decrypt_message(
+    /// Unseals, individually verifies ML-DSA-87 sender signature BEFORE advancing any receive chain,
+    /// and decrypts an incoming `RoomMessageEnvelope`.
+    pub fn decrypt_message_verified(
         &mut self,
         env: &RoomMessageEnvelope,
         now_ms: u64,
-    ) -> Result<RoomAppPayload> {
+    ) -> Result<VerifiedRoomMessage> {
         self.assert_active(now_ms)?;
         if env.v != PROTOCOL_VERSION {
             return Err(CocoonError::DowngradeOrVersionMismatch(format!(
@@ -1221,13 +1613,7 @@ impl RoomSession {
         if env.room_routing_token != self.routing_token {
             return Err(CocoonError::IdentityMismatch("wrong room routing token".into()));
         }
-        if env.epoch < self.epoch {
-            return Err(CocoonError::StaleEpoch {
-                got: env.epoch,
-                current: self.epoch,
-            });
-        }
-        if env.epoch > self.epoch {
+        if env.epoch != self.epoch {
             return Err(CocoonError::StaleEpoch {
                 got: env.epoch,
                 current: self.epoch,
@@ -1236,50 +1622,251 @@ impl RoomSession {
         if env.expires_at_ms != self.expires_at_ms || env.expires_at_ms <= now_ms {
             return Err(CocoonError::ExpiredOrTerminated);
         }
-        if !self.members.contains_key(&env.sender_member_id) {
-            return Err(CocoonError::Unauthorized(
-                "sender is not an active member of this epoch".into(),
+        // Bound untrusted input sizes BEFORE base64 decoding or signature verification
+        if env.sealed_header_b64.len() > 16_384 || env.ct_b64.len() > 1_048_576 {
+            return Err(CocoonError::MalformedInput(
+                "envelope exceeds maximum safe size".into(),
             ));
         }
 
+        let header_nonce_raw = b64_decode(&env.header_nonce_b64)?;
         let nonce_raw = b64_decode(&env.nonce_b64)?;
-        if nonce_raw.len() != XCHACHA_NONCE_BYTES {
+        if header_nonce_raw.len() != XCHACHA_NONCE_BYTES || nonce_raw.len() != XCHACHA_NONCE_BYTES {
             return Err(CocoonError::MalformedInput("invalid nonce length".into()));
         }
+        let mut header_nonce = [0u8; XCHACHA_NONCE_BYTES];
+        header_nonce.copy_from_slice(&header_nonce_raw);
         let mut nonce = [0u8; XCHACHA_NONCE_BYTES];
         nonce.copy_from_slice(&nonce_raw);
+        let sealed_header_ct = b64_decode(&env.sealed_header_b64)?;
         let ct = b64_decode(&env.ct_b64)?;
 
+        // 1. Unseal header under epoch metadata_key (bound to outer fields + body nonce + ct)
+        let meta_aad = room_meta_aad(
+            &self.room_id,
+            &self.transcript_hash,
+            env.epoch,
+            env.expires_at_ms,
+            &nonce,
+            &ct,
+        );
+        let header_raw = Zeroizing::new(aead_decrypt(
+            &self.metadata_key,
+            &header_nonce,
+            &meta_aad,
+            &sealed_header_ct,
+        )?);
+        let header: SealedMessageHeader = serde_json::from_slice(&header_raw)
+            .map_err(|_| CocoonError::MalformedInput("malformed sealed message header".into()))?;
+
+        // 2. Verify individual ML-DSA-87 sender signature against pinned roster key BEFORE touching SenderChain
+        let sender_member = self.members.get(&header.sender_member_id).ok_or_else(|| {
+            CocoonError::Unauthorized("sender is not an active member of this epoch".into())
+        })?;
+        let sender_dsa_pub = b64_decode(&sender_member.dsa_pub_b64)?;
+        let sender_sig = b64_decode(&header.sender_sig_b64)?;
+        let sig_transcript = room_msg_sig_transcript(
+            &self.room_id,
+            &self.transcript_hash,
+            env.epoch,
+            &header.sender_member_id,
+            header.seq,
+            env.expires_at_ms,
+            &nonce,
+            &ct,
+        );
+        ml_dsa87_verify(&sender_dsa_pub, &sig_transcript, ROOM_MSG_SIG_CTX, &sender_sig)?;
+
+        // 3. Only after individual sender authentication succeeds: advance SenderChain & decrypt
         let aad = room_msg_aad(
             &self.room_id,
             &self.transcript_hash,
             env.epoch,
-            &env.sender_member_id,
-            env.seq,
+            &header.sender_member_id,
+            header.seq,
             env.expires_at_ms,
         );
-
         let chain = self
             .sender_chains
-            .get_mut(&env.sender_member_id)
+            .get_mut(&header.sender_member_id)
             .ok_or_else(|| CocoonError::Unauthorized("missing sender chain".into()))?;
 
-        let pt_bytes = chain.decrypt_with(env.seq, |msg_key| {
+        let pt_bytes = chain.decrypt_with(header.seq, |msg_key| {
             let padded = aead_decrypt(msg_key, &nonce, &aad, &ct)?;
             unpad_plaintext(&padded)
         })?;
 
-        let payload: RoomAppPayload = serde_json::from_slice(&pt_bytes)
+        let mut payload: RoomAppPayload = serde_json::from_slice(&pt_bytes)
             .map_err(|_| CocoonError::MalformedInput("invalid room message payload JSON".into()))?;
 
-        if let RoomAppPayload::Rename { ref display_name, .. } = payload {
-            if let Ok(clean) = sanitize_display_name(display_name) {
-                if let Some(m) = self.members.get_mut(&env.sender_member_id) {
-                    m.display_name = clean;
+        // Sanitize untrusted attachment/file names at the cryptographic boundary
+        match &mut payload {
+            RoomAppPayload::Text { attachment: Some(att), .. } => {
+                att.name = sanitize_filename(&att.name);
+            }
+            RoomAppPayload::FileOffer { file_name, .. } => {
+                *file_name = sanitize_filename(file_name);
+            }
+            RoomAppPayload::Rename { display_name, .. } => {
+                if let Ok(clean) = sanitize_display_name(display_name) {
+                    if let Some(m) = self.members.get_mut(&header.sender_member_id) {
+                        m.display_name = clean;
+                    }
                 }
             }
+            RoomAppPayload::PrekeyUpdate {
+                key_id,
+                x25519_pub_b64,
+                ml_kem_pub_b64,
+            } => {
+                if *key_id > 0 {
+                    if let (Ok(xr), Ok(kp)) = (b64_decode(x25519_pub_b64), b64_decode(ml_kem_pub_b64)) {
+                        if xr.len() == X25519_KEY_BYTES && kp.len() == ML_KEM_1024_PUB_BYTES {
+                            if let Some(m) = self.members.get_mut(&header.sender_member_id) {
+                                m.key_id = *key_id;
+                                m.x25519_pub_b64 = x25519_pub_b64.clone();
+                                m.ml_kem_pub_b64 = ml_kem_pub_b64.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
-        Ok(payload)
+
+        Ok(VerifiedRoomMessage {
+            sender_member_id: header.sender_member_id,
+            seq: header.seq,
+            epoch: env.epoch,
+            payload,
+        })
+    }
+
+    pub fn decrypt_message(
+        &mut self,
+        env: &RoomMessageEnvelope,
+        now_ms: u64,
+    ) -> Result<RoomAppPayload> {
+        Ok(self.decrypt_message_verified(env, now_ms)?.payload)
+    }
+
+    /// Wraps an independent 32-byte file transfer key specifically to one active room member
+    /// via Hybrid KEM (`X25519 + ML-KEM-1024`) bound to `(room_id, epoch, transfer_id, sender, recipient)`.
+    pub fn wrap_transfer_key_for_member(
+        &mut self,
+        transfer_id: &str,
+        recipient_member_id: &str,
+        transfer_key: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<RoomAppPayload> {
+        self.assert_active(now_ms)?;
+        let recipient = self.members.get(recipient_member_id).ok_or_else(|| {
+            CocoonError::Unauthorized("transfer recipient is not an active room member".into())
+        })?;
+        let x_raw = b64_decode(&recipient.x25519_pub_b64)?;
+        let kem_pub = b64_decode(&recipient.ml_kem_pub_b64)?;
+        if x_raw.len() != X25519_KEY_BYTES || kem_pub.len() != ML_KEM_1024_PUB_BYTES {
+            return Err(CocoonError::InvalidKey("invalid recipient prekey lengths".into()));
+        }
+        let mut x_pub = [0u8; 32];
+        x_pub.copy_from_slice(&x_raw);
+
+        let enc = hybrid_encapsulate(&x_pub, &kem_pub)?;
+        let wrap_key = hkdf_sha384::<32>(&*enc.shared_secret, Some(&self.room_id), TRANSFER_WRAP_INFO);
+        let nonce = random_bytes::<XCHACHA_NONCE_BYTES>()?;
+        let mut aad_tb = TranscriptBuilder::new(TRANSFER_WRAP_INFO);
+        aad_tb
+            .push_u16(PROTOCOL_VERSION)
+            .push_bytes(&self.room_id)
+            .push_u64(self.epoch)
+            .push_str(transfer_id)
+            .push_str(self.local_identity.member_id())
+            .push_str(recipient_member_id)
+            .push_u64(recipient.key_id);
+        let wrapped = aead_encrypt(&wrap_key, &nonce, &aad_tb.into_bytes(), transfer_key)?;
+
+        Ok(RoomAppPayload::FileKeyGrant {
+            transfer_id: transfer_id.to_string(),
+            recipient_member_id: recipient_member_id.to_string(),
+            recipient_key_id: recipient.key_id,
+            ephemeral_x25519_pub_b64: b64_encode(&enc.ephemeral_x25519_pub),
+            ml_kem_ct_b64: b64_encode(&enc.ml_kem_ciphertext),
+            nonce_b64: b64_encode(&nonce),
+            wrapped_key_b64: b64_encode(&wrapped),
+        })
+    }
+
+    /// Unwraps an incoming `FileKeyGrant` using our local ephemeral prekey inside WASM/Rust memory.
+    pub fn unwrap_transfer_key(
+        &mut self,
+        payload: &RoomAppPayload,
+        verified_sender_member_id: &str,
+        now_ms: u64,
+    ) -> Result<(String, Zeroizing<[u8; 32]>)> {
+        self.assert_active(now_ms)?;
+        if !self.members.contains_key(verified_sender_member_id) {
+            return Err(CocoonError::Unauthorized(
+                "file transfer sender is not an active member".into(),
+            ));
+        }
+        let RoomAppPayload::FileKeyGrant {
+            transfer_id,
+            recipient_member_id,
+            recipient_key_id,
+            ephemeral_x25519_pub_b64,
+            ml_kem_ct_b64,
+            nonce_b64,
+            wrapped_key_b64,
+        } = payload
+        else {
+            return Err(CocoonError::MalformedInput("expected FileKeyGrant payload".into()));
+        };
+
+        if recipient_member_id != self.local_identity.member_id()
+            || *recipient_key_id != self.local_prekey.key_id
+        {
+            return Err(CocoonError::Unauthorized(
+                "FileKeyGrant is not addressed to local member or active prekey".into(),
+            ));
+        }
+        let eph_raw = b64_decode(ephemeral_x25519_pub_b64)?;
+        let kem_ct = b64_decode(ml_kem_ct_b64)?;
+        let nonce_raw = b64_decode(nonce_b64)?;
+        let ct = b64_decode(wrapped_key_b64)?;
+        if eph_raw.len() != X25519_KEY_BYTES
+            || kem_ct.len() != ML_KEM_1024_CT_BYTES
+            || nonce_raw.len() != XCHACHA_NONCE_BYTES
+        {
+            return Err(CocoonError::InvalidKey("malformed FileKeyGrant".into()));
+        }
+        let mut eph_pub = [0u8; 32];
+        eph_pub.copy_from_slice(&eph_raw);
+        let mut nonce = [0u8; XCHACHA_NONCE_BYTES];
+        nonce.copy_from_slice(&nonce_raw);
+
+        let ss = hybrid_decapsulate(
+            &eph_pub,
+            &kem_ct,
+            &self.local_prekey.x25519,
+            &self.local_prekey.ml_kem,
+        )?;
+        let wrap_key = hkdf_sha384::<32>(&*ss, Some(&self.room_id), TRANSFER_WRAP_INFO);
+        let mut aad_tb = TranscriptBuilder::new(TRANSFER_WRAP_INFO);
+        aad_tb
+            .push_u16(PROTOCOL_VERSION)
+            .push_bytes(&self.room_id)
+            .push_u64(self.epoch)
+            .push_str(transfer_id)
+            .push_str(verified_sender_member_id)
+            .push_str(self.local_identity.member_id())
+            .push_u64(self.local_prekey.key_id);
+        let raw = Zeroizing::new(aead_decrypt(&wrap_key, &nonce, &aad_tb.into_bytes(), &ct)?);
+        if raw.len() != 32 {
+            return Err(CocoonError::InvalidKey("invalid unwrapped transfer key length".into()));
+        }
+        let mut out = Zeroizing::new([0u8; 32]);
+        out.copy_from_slice(&raw);
+        Ok((transfer_id.clone(), out))
     }
 
     pub fn set_local_display_name(&mut self, name: &str, now_ms: u64) -> Result<RoomMessageEnvelope> {
@@ -1314,9 +1901,19 @@ impl RoomSession {
     }
 
     fn wipe_secrets(&mut self) {
-        self.epoch_secret.zeroize();
+        self.next_epoch_chaining_secret.zeroize();
+        self.metadata_key.zeroize();
+        self.pending_prekey = None;
         self.sender_chains.clear();
         self.active_invites.clear();
+    }
+
+    pub fn room_id(&self) -> &[u8; 16] {
+        &self.room_id
+    }
+
+    pub fn is_member(&self, member_id: &str) -> bool {
+        self.members.contains_key(member_id)
     }
 
     fn assert_active(&mut self, now_ms: u64) -> Result<()> {
@@ -1374,6 +1971,7 @@ impl RoomSession {
             transcript_hash_hex: hex::encode(self.transcript_hash),
             members: self.members.values().cloned().collect(),
             active_invites: self.active_invites.len(),
+            needs_prekey_rotation: self.needs_prekey_rotation,
         }
     }
 
@@ -1454,7 +2052,29 @@ impl PendingRoomJoin {
         }
         let sig = b64_decode(&commit.sig_b64)?;
         let transcript = canonical_commit_transcript(commit);
+        let transcript_hash = sha384(&transcript);
         ml_dsa87_verify(&host_dsa_pub, &transcript, COMMIT_SIG_CTX, &sig)?;
+
+        // Verify inviter possession of `invite_secret` via constant-time welcome_auth HMAC
+        let welcome_auth_b64 = commit.welcome_auth_b64.as_deref().ok_or_else(|| {
+            CocoonError::KeyConfirmationFailed
+        })?;
+        let got_auth = b64_decode(welcome_auth_b64)?;
+        let expected_auth = compute_welcome_auth(&self.invite, &transcript_hash);
+        if !ct_eq(&got_auth, &expected_auth) {
+            return Err(CocoonError::KeyConfirmationFailed);
+        }
+
+        // Verify Welcome commit action and our own roster keys were not substituted
+        if commit.action
+            != (CommitAction::AddMember {
+                member_id: self.identity.member_id().to_string(),
+            })
+        {
+            return Err(CocoonError::Unauthorized(
+                "welcome commit action does not add local joiner".into(),
+            ));
+        }
 
         let my_wrap = commit
             .key_wraps
@@ -1463,7 +2083,7 @@ impl PendingRoomJoin {
             .ok_or_else(|| {
                 CocoonError::Unauthorized("welcome commit missing key wrap for joiner".into())
             })?;
-        let epoch_secret = unwrap_epoch_secret(
+        let mut epoch_secret = unwrap_epoch_secret(
             my_wrap,
             &self.prekey,
             &self.invite.room_id,
@@ -1479,10 +2099,23 @@ impl PendingRoomJoin {
                     "roster member_id mismatch".into(),
                 ));
             }
+            if m.member_id == self.identity.member_id()
+                && (m.key_id != self.prekey.key_id
+                    || m.dsa_pub_b64 != b64_encode(self.identity.dsa_public_key())
+                    || m.x25519_pub_b64 != b64_encode(&self.prekey.x25519.public_bytes())
+                    || m.ml_kem_pub_b64 != b64_encode(self.prekey.ml_kem.public_key()))
+            {
+                return Err(CocoonError::IdentityMismatch(
+                    "welcome commit substituted joiner keys".into(),
+                ));
+            }
             members.insert(m.member_id.clone(), m.clone());
         }
 
-        let transcript_hash = sha384(&transcript);
+        let metadata_key =
+            hkdf_sha384::<32>(&*epoch_secret, Some(&transcript_hash), ROOM_META_KEY_INFO);
+        let next_epoch_chaining_secret =
+            hkdf_sha384::<32>(&*epoch_secret, Some(&transcript_hash), NEXT_EPOCH_CHAIN_INFO);
         let mut sender_chains = HashMap::with_capacity(members.len());
         for id in members.keys() {
             sender_chains.insert(
@@ -1490,6 +2123,11 @@ impl PendingRoomJoin {
                 SenderChain::derive(&epoch_secret, &transcript_hash, id),
             );
         }
+        // Immediately zeroize raw epoch_secret after deriving chains & chaining secret
+        epoch_secret.zeroize();
+
+        let mut epoch_transcripts = BTreeMap::new();
+        epoch_transcripts.insert(commit.epoch, transcript_hash);
 
         Ok(RoomSession {
             room_id: self.invite.room_id,
@@ -1501,10 +2139,14 @@ impl PendingRoomJoin {
             epoch: commit.epoch,
             transcript_hash,
             terminated: false,
+            needs_prekey_rotation: true,
             local_identity: self.identity,
             local_prekey: self.prekey,
+            pending_prekey: None,
             members,
-            epoch_secret,
+            epoch_transcripts,
+            next_epoch_chaining_secret,
+            metadata_key,
             sender_chains,
             active_invites: HashMap::new(),
             consumed_invites: HashSet::new(),

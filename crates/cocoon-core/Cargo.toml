@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "COCOON v4 post-quantum cryptographic core: Triple Ratchet, Disposable Encrypted Rooms, Sealed-Sender Mesh, LoRa 230B framing, and Honest Attestation Verification"
 
+[features]
+default = ["extras"]
+extras = ["dep:pbkdf2"]
+
 [dependencies]
 argon2 = { workspace = true }
 base64 = { workspace = true }
@@ -15,7 +19,7 @@ hkdf = { workspace = true }
 hmac = { workspace = true }
 ml-dsa = { workspace = true }
 ml-kem = { workspace = true }
-pbkdf2 = { workspace = true }
+pbkdf2 = { workspace = true, optional = true }
 rand_core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

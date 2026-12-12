@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
+
 use cocoon_core::archive::{
     export_archive_with_passphrase, export_archive_with_recovery_secret, generate_recovery_secret,
     open_archive, ArchivePayload, EncryptedArchive,
@@ -15,16 +17,14 @@ use cocoon_core::archive::{
 use cocoon_core::attestation::{
     verify_relay_attestation, PinnedRelay, RelayAttestationQuote,
 };
-use cocoon_core::identity::{compute_safety_number, EphemeralPrekey, IdentityKeypair, SignedKeyPackage};
-use cocoon_core::lora::{
-    chunk_for_lora, simulate_lora_hop, slip_encode, LoraReassembler, SlipDecoder,
-};
-use cocoon_core::mesh::{MeshDecision, MeshPacket, MeshRouter};
-use cocoon_core::primitives::b64_decode;
-use cocoon_core::ratchet::{HandshakeAck, HandshakeInit, RatchetMessage, TripleRatchetSession};
+use cocoon_core::identity::SignedKeyPackage;
 use cocoon_core::room::{
     InviteCapability, PendingRoomJoin, RoomAppPayload, RoomCommit, RoomMessageEnvelope,
     RoomSession, SealedInviteBlob,
+};
+use cocoon_core::transfer::{
+    sanitize_filename, EncryptedFileChunk, FileTransferReceiver, FileTransferSender,
+    DEFAULT_DROP_CHUNK_BYTES, MAX_CONCURRENT_TRANSFERS,
 };
 use cocoon_core::{PROTOCOL_VERSION, SUITE_ID};
 use serde::Serialize;
@@ -108,23 +108,6 @@ pub fn verify_relay_attestation_json(
     to_json(&res)
 }
 
-#[wasm_bindgen]
-pub fn simulate_lora_hop_json(payload: &[u8]) -> Result<String, JsValue> {
-    let summary = simulate_lora_hop(payload).map_err(to_js_err)?;
-    to_json(&summary)
-}
-
-#[wasm_bindgen]
-pub fn chunk_lora_slip_bytes(payload: &[u8]) -> Result<js_sys::Array, JsValue> {
-    let chunks = chunk_for_lora(payload, None).map_err(to_js_err)?;
-    let arr = js_sys::Array::new();
-    for frame in chunks {
-        let slip = slip_encode(&frame);
-        arr.push(&js_sys::Uint8Array::from(slip.as_slice()));
-    }
-    Ok(arr)
-}
-
 // ============================================================================
 // Disposable Encrypted Room Handle (Secrets Stay Inside WASM Linear Memory)
 // ============================================================================
@@ -151,11 +134,18 @@ struct MintedInviteResult {
 }
 
 #[wasm_bindgen]
+pub fn sanitize_filename_wasm(raw: &str) -> String {
+    sanitize_filename(raw)
+}
+
+#[wasm_bindgen]
 pub struct WasmRoom {
     inner: RoomSession,
     initial_invite_fragment: Option<String>,
     initial_invite_auth: Option<String>,
     initial_commit_json: Option<String>,
+    senders: HashMap<String, FileTransferSender>,
+    receivers: HashMap<String, FileTransferReceiver>,
 }
 
 #[wasm_bindgen]
@@ -186,6 +176,8 @@ impl WasmRoom {
             initial_invite_fragment: Some(invite_fragment),
             initial_invite_auth: Some(invite_auth),
             initial_commit_json: Some(commit_json),
+            senders: HashMap::new(),
+            receivers: HashMap::new(),
         })
     }
 
@@ -287,16 +279,17 @@ impl WasmRoom {
         to_json(&commit)
     }
 
-    /// Host cryptographically removes a member and returns the signed rekeyed `RoomCommit` JSON.
+    /// Host cryptographically removes a member, cancels active transfers, and returns the signed rekeyed `RoomCommit` JSON.
     pub fn remove_member_json(&mut self, member_id: &str, now_ms: f64) -> Result<String, JsValue> {
         let commit = self
             .inner
             .remove_member(member_id, now_ms.max(0.0) as u64)
             .map_err(to_js_err)?;
+        self.wipe_transfers();
         to_json(&commit)
     }
 
-    /// Triggers a post-compromise security (PCS) rekey across all active members.
+    /// Host-serialized post-compromise security (PCS) rekey across all active members.
     pub fn rekey_room_json(&mut self, now_ms: f64) -> Result<String, JsValue> {
         let commit = self
             .inner
@@ -305,25 +298,44 @@ impl WasmRoom {
         to_json(&commit)
     }
 
+    /// Generates a fresh ephemeral prekey and returns an encrypted, ML-DSA-87 signed
+    /// `PrekeyUpdate` envelope so non-host members rotate prekeys without epoch contention.
+    pub fn rotate_local_prekey_json(&mut self, now_ms: f64) -> Result<String, JsValue> {
+        let env = self
+            .inner
+            .rotate_local_prekey(now_ms.max(0.0) as u64)
+            .map_err(to_js_err)?;
+        to_json(&env)
+    }
+
     /// Host explicitly terminates the room, wipes all secrets, and returns signed termination commit JSON.
     pub fn terminate_room_json(&mut self, now_ms: f64) -> Result<String, JsValue> {
         let commit = self
             .inner
             .terminate_room(now_ms.max(0.0) as u64)
             .map_err(to_js_err)?;
+        self.wipe_transfers();
         to_json(&commit)
     }
 
     /// Applies an incoming signed `RoomCommit` JSON and returns the updated `RoomSnapshot` JSON.
     pub fn apply_commit_json(&mut self, commit_json: &str, now_ms: f64) -> Result<String, JsValue> {
         let commit: RoomCommit = serde_json::from_str(commit_json).map_err(to_js_err)?;
+        let should_wipe_transfers = matches!(
+            commit.action,
+            cocoon_core::room::CommitAction::RemoveMember { .. }
+                | cocoon_core::room::CommitAction::Terminate
+        );
         self.inner
             .apply_commit(&commit, now_ms.max(0.0) as u64)
             .map_err(to_js_err)?;
+        if should_wipe_transfers {
+            self.wipe_transfers();
+        }
         self.snapshot_json()
     }
 
-    /// Encrypts a `RoomAppPayload` JSON into a padded, AAD-bound `RoomMessageEnvelope` JSON.
+    /// Encrypts a `RoomAppPayload` JSON into a sealed-sender, ML-DSA-87 signed `RoomMessageEnvelope` JSON.
     pub fn encrypt_payload_json(&mut self, payload_json: &str, now_ms: f64) -> Result<String, JsValue> {
         let payload: RoomAppPayload = serde_json::from_str(payload_json).map_err(to_js_err)?;
         let env = self
@@ -333,7 +345,7 @@ impl WasmRoom {
         to_json(&env)
     }
 
-    /// Decrypts a `RoomMessageEnvelope` JSON into a `RoomAppPayload` JSON.
+    /// Decrypts a `RoomMessageEnvelope` JSON into a `RoomAppPayload` JSON (after ML-DSA-87 verification).
     pub fn decrypt_envelope_json(&mut self, envelope_json: &str, now_ms: f64) -> Result<String, JsValue> {
         let env: RoomMessageEnvelope = serde_json::from_str(envelope_json).map_err(to_js_err)?;
         let payload = self
@@ -341,6 +353,21 @@ impl WasmRoom {
             .decrypt_message(&env, now_ms.max(0.0) as u64)
             .map_err(to_js_err)?;
         to_json(&payload)
+    }
+
+    /// Decrypts a `RoomMessageEnvelope` JSON and returns `{ sender_member_id, seq, epoch, payload }`
+    /// where `sender_member_id` is cryptographically verified by ML-DSA-87.
+    pub fn decrypt_envelope_verified_json(
+        &mut self,
+        envelope_json: &str,
+        now_ms: f64,
+    ) -> Result<String, JsValue> {
+        let env: RoomMessageEnvelope = serde_json::from_str(envelope_json).map_err(to_js_err)?;
+        let verified = self
+            .inner
+            .decrypt_message_verified(&env, now_ms.max(0.0) as u64)
+            .map_err(to_js_err)?;
+        to_json(&verified)
     }
 
     /// Changes local display name without altering cryptographic identity; returns encrypted Rename envelope.
@@ -352,11 +379,232 @@ impl WasmRoom {
         to_json(&env)
     }
 
+    // ---- COCOON Drop Streaming Encrypted File Transfers (keys stay inside WASM memory) ----
+
+    pub fn start_file_offer_json(
+        &mut self,
+        file_name: &str,
+        mime: &str,
+        total_bytes: f64,
+        chunk_size: u32,
+        now_ms: f64,
+    ) -> Result<String, JsValue> {
+        if self.senders.len() + self.receivers.len() >= MAX_CONCURRENT_TRANSFERS {
+            return Err(to_js_err("maximum concurrent file transfers reached"));
+        }
+        let req_chunk = if chunk_size == 0 {
+            DEFAULT_DROP_CHUNK_BYTES
+        } else {
+            chunk_size as usize
+        };
+        let sender = FileTransferSender::new(
+            *self.inner.room_id(),
+            self.inner.epoch(),
+            self.inner.local_member_id().to_string(),
+            file_name,
+            mime,
+            total_bytes.max(0.0) as u64,
+            req_chunk,
+        )
+        .map_err(to_js_err)?;
+
+        let offer_payload = RoomAppPayload::FileOffer {
+            transfer_id: sender.transfer_id.clone(),
+            file_name: sender.file_name.clone(),
+            mime: sender.mime.clone(),
+            total_bytes: sender.total_bytes,
+            chunk_size: sender.chunk_size,
+            total_chunks: sender.total_chunks,
+        };
+        let env = self
+            .inner
+            .encrypt_message(&offer_payload, now_ms.max(0.0) as u64)
+            .map_err(to_js_err)?;
+
+        #[derive(Serialize)]
+        struct OfferOut {
+            transfer_id: String,
+            file_name: String,
+            mime: String,
+            total_bytes: u64,
+            chunk_size: usize,
+            total_chunks: u64,
+            envelope: RoomMessageEnvelope,
+        }
+        let out = OfferOut {
+            transfer_id: sender.transfer_id.clone(),
+            file_name: sender.file_name.clone(),
+            mime: sender.mime.clone(),
+            total_bytes: sender.total_bytes,
+            chunk_size: sender.chunk_size,
+            total_chunks: sender.total_chunks,
+            envelope: env,
+        };
+        self.senders.insert(sender.transfer_id.clone(), sender);
+        to_json(&out)
+    }
+
+    pub fn grant_file_key_json(
+        &mut self,
+        transfer_id: &str,
+        recipient_member_id: &str,
+        now_ms: f64,
+    ) -> Result<String, JsValue> {
+        let key_copy = {
+            let sender = self
+                .senders
+                .get(transfer_id)
+                .ok_or_else(|| to_js_err("unknown outbound transfer"))?;
+            *sender.transfer_key().map_err(to_js_err)?
+        };
+        let grant_payload = self
+            .inner
+            .wrap_transfer_key_for_member(
+                transfer_id,
+                recipient_member_id,
+                &key_copy,
+                now_ms.max(0.0) as u64,
+            )
+            .map_err(to_js_err)?;
+        let env = self
+            .inner
+            .encrypt_message(&grant_payload, now_ms.max(0.0) as u64)
+            .map_err(to_js_err)?;
+        to_json(&env)
+    }
+
+    pub fn encrypt_file_chunk_json(
+        &mut self,
+        transfer_id: &str,
+        chunk_index: f64,
+        plaintext: &[u8],
+    ) -> Result<String, JsValue> {
+        let sender = self
+            .senders
+            .get_mut(transfer_id)
+            .ok_or_else(|| to_js_err("unknown outbound transfer"))?;
+        let chunk = sender
+            .encrypt_next_chunk(chunk_index.max(0.0) as u64, plaintext)
+            .map_err(to_js_err)?;
+        to_json(&chunk)
+    }
+
+    pub fn finish_file_send_json(&mut self, transfer_id: &str, now_ms: f64) -> Result<String, JsValue> {
+        let mut sender = self
+            .senders
+            .remove(transfer_id)
+            .ok_or_else(|| to_js_err("unknown outbound transfer"))?;
+        let total_bytes = sender.total_bytes;
+        let total_chunks = sender.total_chunks;
+        let sha384_hex = sender.finish_digest_hex().map_err(to_js_err)?;
+        let complete_payload = RoomAppPayload::FileComplete {
+            transfer_id: transfer_id.to_string(),
+            total_bytes,
+            total_chunks,
+            sha384_hex: sha384_hex.clone(),
+        };
+        let env = self
+            .inner
+            .encrypt_message(&complete_payload, now_ms.max(0.0) as u64)
+            .map_err(to_js_err)?;
+        #[derive(Serialize)]
+        struct CompleteOut {
+            sha384_hex: String,
+            envelope: RoomMessageEnvelope,
+        }
+        to_json(&CompleteOut {
+            sha384_hex,
+            envelope: env,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept_file_key_grant(
+        &mut self,
+        grant_payload_json: &str,
+        verified_sender_member_id: &str,
+        file_name: &str,
+        total_bytes: f64,
+        chunk_size: u32,
+        total_chunks: f64,
+        now_ms: f64,
+    ) -> Result<String, JsValue> {
+        if self.senders.len() + self.receivers.len() >= MAX_CONCURRENT_TRANSFERS {
+            return Err(to_js_err("maximum concurrent file transfers reached"));
+        }
+        let payload: RoomAppPayload = serde_json::from_str(grant_payload_json).map_err(to_js_err)?;
+        let (transfer_id, transfer_key) = self
+            .inner
+            .unwrap_transfer_key(&payload, verified_sender_member_id, now_ms.max(0.0) as u64)
+            .map_err(to_js_err)?;
+        let receiver = FileTransferReceiver::new(
+            transfer_id.clone(),
+            *self.inner.room_id(),
+            self.inner.epoch(),
+            verified_sender_member_id.to_string(),
+            file_name,
+            total_bytes.max(0.0) as u64,
+            chunk_size as usize,
+            total_chunks.max(0.0) as u64,
+            *transfer_key,
+        )
+        .map_err(to_js_err)?;
+        self.receivers.insert(transfer_id.clone(), receiver);
+        Ok(transfer_id)
+    }
+
+    pub fn decrypt_file_chunk_bytes(&mut self, chunk_json: &str) -> Result<Vec<u8>, JsValue> {
+        let chunk: EncryptedFileChunk = serde_json::from_str(chunk_json).map_err(to_js_err)?;
+        let receiver = self
+            .receivers
+            .get_mut(&chunk.transfer_id)
+            .ok_or_else(|| to_js_err("unknown or unaccepted inbound transfer"))?;
+        receiver.decrypt_chunk(&chunk).map_err(to_js_err)
+    }
+
+    pub fn verify_file_complete(
+        &mut self,
+        transfer_id: &str,
+        expected_sha384_hex: &str,
+    ) -> Result<bool, JsValue> {
+        let mut receiver = self
+            .receivers
+            .remove(transfer_id)
+            .ok_or_else(|| to_js_err("unknown inbound transfer"))?;
+        receiver
+            .verify_completion(expected_sha384_hex)
+            .map_err(to_js_err)?;
+        Ok(true)
+    }
+
+    pub fn cancel_file_transfer(&mut self, transfer_id: &str) {
+        if let Some(mut s) = self.senders.remove(transfer_id) {
+            s.cancel();
+        }
+        if let Some(mut r) = self.receivers.remove(transfer_id) {
+            r.cancel();
+        }
+    }
+
+    fn wipe_transfers(&mut self) {
+        for (_, mut s) in self.senders.drain() {
+            s.cancel();
+        }
+        for (_, mut r) in self.receivers.drain() {
+            r.cancel();
+        }
+    }
+
     pub fn check_expiration(&mut self, now_ms: f64) -> bool {
-        self.inner.check_expiration(now_ms.max(0.0) as u64)
+        let expired = self.inner.check_expiration(now_ms.max(0.0) as u64);
+        if expired {
+            self.wipe_transfers();
+        }
+        expired
     }
 
     pub fn leave_and_wipe(&mut self) {
+        self.wipe_transfers();
         self.inner.leave_and_wipe();
     }
 }
@@ -433,118 +681,15 @@ impl WasmPendingJoin {
             initial_invite_fragment: None,
             initial_invite_auth: None,
             initial_commit_json: None,
+            senders: HashMap::new(),
+            receivers: HashMap::new(),
         })
     }
 }
 
 // ============================================================================
-// Standalone 1:1 Triple Ratchet & Mesh/LoRa Handles (for Sneakernet / Inspector)
+// Encrypted Portable `.cocoon` Archives
 // ============================================================================
-
-#[wasm_bindgen]
-pub struct WasmMeshRouter {
-    inner: MeshRouter,
-}
-
-#[wasm_bindgen]
-impl WasmMeshRouter {
-    #[wasm_bindgen(constructor)]
-    pub fn new(scope: &str) -> WasmMeshRouter {
-        WasmMeshRouter {
-            inner: MeshRouter::new(scope, 512),
-        }
-    }
-
-    pub fn subscribe_scope(&mut self, scope: &str) {
-        self.inner.subscribe_scope(scope);
-    }
-
-    pub fn create_packet_json(
-        &mut self,
-        dest_scope: &str,
-        payload: &[u8],
-        ttl: u8,
-        now_ms: f64,
-    ) -> Result<String, JsValue> {
-        let pkt = self
-            .inner
-            .create_packet(dest_scope, payload, ttl, 4, now_ms.max(0.0) as u64)
-            .map_err(to_js_err)?;
-        to_json(&pkt)
-    }
-
-    pub fn ingest_packet_json(&mut self, packet_json: &str) -> Result<String, JsValue> {
-        let pkt: MeshPacket = serde_json::from_str(packet_json).map_err(to_js_err)?;
-        #[derive(Serialize)]
-        struct DecisionOut {
-            action: &'static str,
-            payload_b64: Option<String>,
-            forwarded: Option<MeshPacket>,
-        }
-        let out = match self.inner.ingest(&pkt) {
-            MeshDecision::DeliverLocal(bytes) => DecisionOut {
-                action: "deliver",
-                payload_b64: Some(cocoon_core::primitives::b64_encode(&bytes)),
-                forwarded: None,
-            },
-            MeshDecision::Forward(f) => DecisionOut {
-                action: "forward",
-                payload_b64: None,
-                forwarded: Some(f),
-            },
-            MeshDecision::DropDuplicate => DecisionOut {
-                action: "drop_duplicate",
-                payload_b64: None,
-                forwarded: None,
-            },
-            MeshDecision::DropTtlExhausted => DecisionOut {
-                action: "drop_ttl",
-                payload_b64: None,
-                forwarded: None,
-            },
-            MeshDecision::DropMalformed => DecisionOut {
-                action: "drop_malformed",
-                payload_b64: None,
-                forwarded: None,
-            },
-        };
-        to_json(&out)
-    }
-
-    pub fn stats_json(&self) -> Result<String, JsValue> {
-        to_json(&self.inner.stats())
-    }
-}
-
-#[wasm_bindgen]
-pub struct WasmLoraBridgeCodec {
-    slip: SlipDecoder,
-    reassembler: LoraReassembler,
-}
-
-#[wasm_bindgen]
-impl WasmLoraBridgeCodec {
-    #[wasm_bindgen(constructor)]
-    pub fn new() -> WasmLoraBridgeCodec {
-        WasmLoraBridgeCodec {
-            slip: SlipDecoder::default(),
-            reassembler: LoraReassembler::new(32, 120_000),
-        }
-    }
-
-    pub fn push_serial_bytes(&mut self, bytes: &[u8], now_ms: f64) -> Result<js_sys::Array, JsValue> {
-        let frames = self.slip.push(bytes);
-        let out = js_sys::Array::new();
-        for frame in frames {
-            if let Ok(prog) = self.reassembler.push_frame(&frame, now_ms.max(0.0) as u64) {
-                if let Some(payload) = prog.payload {
-                    out.push(&js_sys::Uint8Array::from(payload.as_slice()));
-                }
-            }
-        }
-        Ok(out)
-    }
-}
 
 #[wasm_bindgen]
 pub fn generate_archive_recovery_secret() -> Result<String, JsValue> {
@@ -577,51 +722,4 @@ pub fn open_archive_json(archive_json: &str, secret: &str) -> Result<String, JsV
     let archive: EncryptedArchive = serde_json::from_str(archive_json).map_err(to_js_err)?;
     let payload = open_archive(&archive, secret).map_err(to_js_err)?;
     to_json(&payload)
-}
-
-/// Self-test helper exposed to the Inspector so users can run a live in-browser WASM
-/// Triple Ratchet + Sparse PQ ML-KEM-1024 benchmark & KAT right inside their browser!
-#[wasm_bindgen]
-pub fn run_wasm_crypto_selftest_json(now_ms: f64) -> Result<String, JsValue> {
-    let ts = now_ms.max(1_000.0) as u64;
-    let alice = IdentityKeypair::generate(Some("selftest-a"), ts).map_err(to_js_err)?;
-    let bob = IdentityKeypair::generate(Some("selftest-b"), ts).map_err(to_js_err)?;
-    let bob_prekey = EphemeralPrekey::generate(ts, 300_000).map_err(to_js_err)?;
-    let bob_pkg = bob_prekey
-        .sign_public_package(&bob, "selftest")
-        .map_err(to_js_err)?;
-
-    let (mut a_sess, init) =
-        TripleRatchetSession::initiate(&alice, &bob_pkg, "selftest", ts).map_err(to_js_err)?;
-    let (mut b_sess, ack) =
-        TripleRatchetSession::accept(&bob, &bob_prekey, &init, Some(alice.dsa_public_key()))
-            .map_err(to_js_err)?;
-    a_sess.process_ack(&ack).map_err(to_js_err)?;
-
-    let msg: RatchetMessage = a_sess.encrypt(b"wasm-triple-ratchet-ok").map_err(to_js_err)?;
-    let dec = b_sess.decrypt(&msg).map_err(to_js_err)?;
-    let roundtrip_ok = dec == b"wasm-triple-ratchet-ok";
-
-    let sn = compute_safety_number(alice.dsa_public_key(), bob.dsa_public_key());
-
-    // Verify wire serialization roundtrips cleanly
-    let _init_check: HandshakeInit = serde_json::from_str(&to_json(&init)?).map_err(to_js_err)?;
-    let _ack_check: HandshakeAck = serde_json::from_str(&to_json(&ack)?).map_err(to_js_err)?;
-    let _ct_len = b64_decode(&msg.ct_b64).map_err(to_js_err)?.len();
-
-    #[derive(Serialize)]
-    struct SelfTestOut {
-        ok: bool,
-        suite_id: &'static str,
-        pq_epoch: u64,
-        padded_ct_bytes: usize,
-        safety_number_sample: String,
-    }
-    to_json(&SelfTestOut {
-        ok: roundtrip_ok && a_sess.snapshot().confirmed,
-        suite_id: SUITE_ID,
-        pq_epoch: a_sess.snapshot().pq_epoch,
-        padded_ct_bytes: _ct_len,
-        safety_number_sample: sn.blocks[..4].join(" "),
-    })
 }

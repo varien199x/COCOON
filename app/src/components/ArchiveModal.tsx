@@ -24,6 +24,7 @@ interface ArchiveModalProps {
   roomName?: string;
   participants?: string[];
   messages?: ChatMessage[];
+  onStartNewRoomFromArchive?: (archive: ArchivePayload, selectedIndices: number[]) => void;
   onClose: () => void;
 }
 
@@ -48,6 +49,7 @@ export function ArchiveModal({
   roomName = 'Private Room',
   participants = [],
   messages = [],
+  onStartNewRoomFromArchive,
   onClose,
 }: ArchiveModalProps) {
   const [protectWith, setProtectWith] = useState<'passphrase' | 'recovery'>('passphrase');
@@ -56,10 +58,16 @@ export function ArchiveModal({
   const [copiedRecovery, setCopiedRecovery] = useState(false);
   const [status, setStatus] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
-  // Offline viewer state
+  const exportablePool = messages.filter((m) => m.kind === 'in' || m.kind === 'out');
+  const [selectedExportIds, setSelectedExportIds] = useState<Set<string>>(
+    () => new Set(exportablePool.map((m) => m.id)),
+  );
+
+  // Offline viewer & continuation state
   const [rawArchiveText, setRawArchiveText] = useState('');
   const [unlockSecret, setUnlockSecret] = useState('');
   const [opened, setOpened] = useState<ArchivePayload | null>(null);
+  const [selectedContinueIndices, setSelectedContinueIndices] = useState<Set<number>>(new Set());
 
   const ensureRecovery = () => {
     if (!recoverySecret) {
@@ -69,8 +77,8 @@ export function ArchiveModal({
 
   const handleExport = () => {
     setStatus(null);
-    const exportableMessages = messages
-      .filter((m) => m.kind === 'in' || m.kind === 'out')
+    const exportableMessages = exportablePool
+      .filter((m) => selectedExportIds.has(m.id))
       .map((m) => ({
         sender_name: m.senderName ?? (m.kind === 'out' ? 'You' : 'Participant'),
         text: m.text,
@@ -130,6 +138,7 @@ export function ArchiveModal({
     try {
       const decoded = openArchiveWasm(rawArchiveText, unlockSecret.trim());
       setOpened(decoded);
+      setSelectedContinueIndices(new Set(decoded.messages.map((_, i) => i)));
       setUnlockSecret('');
     } catch (err) {
       setOpened(null);
@@ -239,6 +248,35 @@ export function ArchiveModal({
               </div>
             )}
 
+            {exportablePool.length > 0 && (
+              <div className="field">
+                <label>
+                  Select messages &amp; attachments to include ({selectedExportIds.size} of{' '}
+                  {exportablePool.length})
+                </label>
+                <div className="archive-select-list">
+                  {exportablePool.map((m) => (
+                    <label key={m.id} className="checkbox-row archive-select-row">
+                      <input
+                        type="checkbox"
+                        checked={selectedExportIds.has(m.id)}
+                        onChange={(e) => {
+                          const next = new Set(selectedExportIds);
+                          if (e.target.checked) next.add(m.id);
+                          else next.delete(m.id);
+                          setSelectedExportIds(next);
+                        }}
+                      />
+                      <span>
+                        <strong>{m.senderName ?? 'Participant'}:</strong>{' '}
+                        {m.text ? m.text.slice(0, 64) : m.attachment ? `[File: ${m.attachment.name}]` : ''}
+                      </span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <button
               type="button"
               className="btn btn-primary btn-lg"
@@ -278,6 +316,35 @@ export function ArchiveModal({
                 placeholder="Enter passphrase or 256-bit recovery secret…"
               />
             </div>
+            {exportablePool.length > 0 && (
+              <div className="field">
+                <label>
+                  Select messages &amp; attachments to include ({selectedExportIds.size} of{' '}
+                  {exportablePool.length})
+                </label>
+                <div className="archive-select-list">
+                  {exportablePool.map((m) => (
+                    <label key={m.id} className="checkbox-row archive-select-row">
+                      <input
+                        type="checkbox"
+                        checked={selectedExportIds.has(m.id)}
+                        onChange={(e) => {
+                          const next = new Set(selectedExportIds);
+                          if (e.target.checked) next.add(m.id);
+                          else next.delete(m.id);
+                          setSelectedExportIds(next);
+                        }}
+                      />
+                      <span>
+                        <strong>{m.senderName ?? 'Participant'}:</strong>{' '}
+                        {m.text ? m.text.slice(0, 64) : m.attachment ? `[File: ${m.attachment.name}]` : ''}
+                      </span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <button
               type="button"
               className="btn btn-primary btn-lg"
@@ -297,17 +364,39 @@ export function ArchiveModal({
                   {opened.messages.length} message(s)
                 </div>
               </div>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => {
-                  setOpened(null);
-                  setRawArchiveText('');
-                }}
-              >
-                <UploadIcon size={12} /> Open another
-              </button>
+              <div className="btn-group">
+                {onStartNewRoomFromArchive && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      const chosen = Array.from(selectedContinueIndices).sort((a, b) => a - b);
+                      onStartNewRoomFromArchive(opened, chosen);
+                      onClose();
+                    }}
+                  >
+                    Start a new room from this conversation
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setOpened(null);
+                    setRawArchiveText('');
+                  }}
+                >
+                  <UploadIcon size={12} /> Open another
+                </button>
+              </div>
             </div>
+
+            {onStartNewRoomFromArchive && (
+              <p className="caption">
+                Starting a new room creates fresh encryption keys and invitations. Selected messages
+                appear locally for context only and are never sent to the new room.
+              </p>
+            )}
 
             <div className="archive-list">
               {opened.messages.length === 0 ? (
@@ -316,7 +405,21 @@ export function ArchiveModal({
                 opened.messages.map((m, idx) => (
                   <article key={idx} className="archive-msg">
                     <div className="msg-head">
-                      <span className="msg-author">{m.sender_name}</span>
+                      <label className="checkbox-row">
+                        {onStartNewRoomFromArchive && (
+                          <input
+                            type="checkbox"
+                            checked={selectedContinueIndices.has(idx)}
+                            onChange={(e) => {
+                              const next = new Set(selectedContinueIndices);
+                              if (e.target.checked) next.add(idx);
+                              else next.delete(idx);
+                              setSelectedContinueIndices(next);
+                            }}
+                          />
+                        )}
+                        <span className="msg-author">{m.sender_name}</span>
+                      </label>
                       <span className="msg-time">{new Date(m.sent_at_ms).toLocaleString()}</span>
                     </div>
                     {m.text && <p className="msg-text">{m.text}</p>}

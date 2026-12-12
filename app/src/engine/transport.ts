@@ -59,6 +59,14 @@ type ServerFrame =
       envelope: Record<string, unknown>;
     }
   | {
+      t: 'room_chunk';
+      routing_token: string;
+      from_conn_id: string;
+      transfer_id: string;
+      chunk_index: number;
+      chunk: Record<string, unknown>;
+    }
+  | {
       t: 'room_signal';
       routing_token: string;
       from_conn_id: string;
@@ -79,6 +87,13 @@ export interface TransportCallbacks {
   onJoinRequest: (routingToken: string, fromConnId: string, sealedBlob: Record<string, unknown>) => void;
   onRoomCommit: (routingToken: string, fromConnId: string, commit: Record<string, unknown>) => void;
   onRoomMsg: (routingToken: string, fromConnId: string, envelope: Record<string, unknown>) => void;
+  onRoomChunk: (
+    routingToken: string,
+    fromConnId: string,
+    transferId: string,
+    chunkIndex: number,
+    chunk: Record<string, unknown>,
+  ) => void;
   onRoomExpired: (routingToken: string) => void;
   onError: (code: string, error: string) => void;
   onWireTap: (entry: WireTapEntry) => void;
@@ -143,7 +158,9 @@ function summarizeFrame(obj: Record<string, unknown>): string {
     case 'room_commit':
       return 'Signed Epoch Commit + per-member hybrid KEM wraps';
     case 'room_msg':
-      return 'Padded XChaCha20-Poly1305 encrypted message';
+      return 'Sealed-sender ML-DSA-87 + XChaCha20-Poly1305 message';
+    case 'room_chunk':
+      return `Encrypted Drop chunk #${String(obj.chunk_index ?? 0)}`;
     case 'room_ready':
       return `Room active (${String(obj.online_slots ?? 1)} connected)`;
     case 'room_expired':
@@ -354,6 +371,15 @@ export class RoomTransport {
       case 'room_msg':
         this.callbacks?.onRoomMsg(rt, fromId, frame.envelope as Record<string, unknown>);
         break;
+      case 'room_chunk':
+        this.callbacks?.onRoomChunk(
+          rt,
+          fromId,
+          String(frame.transfer_id ?? ''),
+          Number(frame.chunk_index ?? 0),
+          frame.chunk as Record<string, unknown>,
+        );
+        break;
       case 'room_signal':
         if (this.callbacks?.privacyMode === 'auto' && fromId) {
           void this.handleWebRtcSignal(rt, fromId, frame.signal as Record<string, unknown>);
@@ -524,6 +550,14 @@ export class RoomTransport {
     }
   }
 
+  public getBufferedBytes(): number {
+    let maxBuf = this.ws?.bufferedAmount ?? 0;
+    for (const { dc } of this.peers.values()) {
+      if (dc && dc.bufferedAmount > maxBuf) maxBuf = dc.bufferedAmount;
+    }
+    return maxBuf;
+  }
+
   public send(frame: Record<string, unknown>): boolean {
     const raw = JSON.stringify(frame);
 
@@ -537,12 +571,16 @@ export class RoomTransport {
       }
       if (frame.t === 'register_invite') return true;
       this.bc.postMessage({ fromConnId: this.connId, frame });
-      this.tap('tx', 'local-mesh', frame, raw.length);
+      if (frame.t !== 'room_chunk') this.tap('tx', 'local-mesh', frame, raw.length);
       return true;
     }
 
-    // 2. Direct WebRTC DataChannel (ONLY when privacyMode === 'auto' and room_msg)
-    if (this.callbacks?.privacyMode === 'auto' && frame.t === 'room_msg' && this.peers.size > 0) {
+    // 2. Direct WebRTC DataChannel (ONLY when privacyMode === 'auto' and room_msg/room_chunk)
+    if (
+      this.callbacks?.privacyMode === 'auto' &&
+      (frame.t === 'room_msg' || frame.t === 'room_chunk') &&
+      this.peers.size > 0
+    ) {
       let sentDirect = 0;
       for (const { dc } of this.peers.values()) {
         if (dc?.readyState === 'open') {
@@ -555,18 +593,23 @@ export class RoomTransport {
         }
       }
       if (sentDirect > 0) {
-        this.tap('tx', 'webrtc-p2p', frame, raw.length);
+        if (frame.t !== 'room_chunk') this.tap('tx', 'webrtc-p2p', frame, raw.length);
+        // For live file chunks, avoid double-sending over relay when direct P2P channel is open
+        if (frame.t === 'room_chunk') return true;
       }
     }
 
     // 3. Zero-Knowledge WebSocket Relay (authoritative fanout & offline delivery)
     if (this.ws && this.ws.readyState === WebSocket.OPEN && this.status === 'connected') {
       this.ws.send(raw);
-      this.tap('tx', 'relay-ws', frame, raw.length);
+      if (frame.t !== 'room_chunk') this.tap('tx', 'relay-ws', frame, raw.length);
       return true;
     }
 
-    if (this.pendingOutbound.length < 32) this.pendingOutbound.push(raw);
+    // Never queue bulk file chunks in memory when offline
+    if (frame.t !== 'room_chunk' && this.pendingOutbound.length < 32) {
+      this.pendingOutbound.push(raw);
+    }
     return false;
   }
 

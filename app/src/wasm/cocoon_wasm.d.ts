@@ -1,23 +1,6 @@
 /* tslint:disable */
 /* eslint-disable */
 
-export class WasmLoraBridgeCodec {
-    free(): void;
-    [Symbol.dispose](): void;
-    constructor();
-    push_serial_bytes(bytes: Uint8Array | number[], now_ms: number): Array<any>;
-}
-
-export class WasmMeshRouter {
-    free(): void;
-    [Symbol.dispose](): void;
-    create_packet_json(dest_scope: string, payload: Uint8Array | number[], ttl: number, now_ms: number): string;
-    ingest_packet_json(packet_json: string): string;
-    constructor(scope: string);
-    stats_json(): string;
-    subscribe_scope(scope: string): void;
-}
-
 export class WasmPendingJoin {
     free(): void;
     [Symbol.dispose](): void;
@@ -29,6 +12,7 @@ export class WasmPendingJoin {
 export class WasmRoom {
     free(): void;
     [Symbol.dispose](): void;
+    accept_file_key_grant(grant_payload_json: string, verified_sender_member_id: string, file_name: string, total_bytes: number, chunk_size: number, total_chunks: number, now_ms: number): string;
     /**
      * Host admits a verified `SignedKeyPackage` JSON, advances epoch, and returns signed `RoomCommit` JSON.
      */
@@ -37,31 +21,46 @@ export class WasmRoom {
      * Applies an incoming signed `RoomCommit` JSON and returns the updated `RoomSnapshot` JSON.
      */
     apply_commit_json(commit_json: string, now_ms: number): string;
+    cancel_file_transfer(transfer_id: string): void;
     check_expiration(now_ms: number): boolean;
     /**
      * Creates a new disposable encrypted room with an auto-generated room-scoped ML-DSA-87 identity.
      */
     constructor(room_name: string, display_name: string | null | undefined, ttl_ms: number, require_approval: boolean, now_ms: number);
     /**
-     * Decrypts a `RoomMessageEnvelope` JSON into a `RoomAppPayload` JSON.
+     * Decrypts a `RoomMessageEnvelope` JSON into a `RoomAppPayload` JSON (after ML-DSA-87 verification).
      */
     decrypt_envelope_json(envelope_json: string, now_ms: number): string;
     /**
-     * Encrypts a `RoomAppPayload` JSON into a padded, AAD-bound `RoomMessageEnvelope` JSON.
+     * Decrypts a `RoomMessageEnvelope` JSON and returns `{ sender_member_id, seq, epoch, payload }`
+     * where `sender_member_id` is cryptographically verified by ML-DSA-87.
+     */
+    decrypt_envelope_verified_json(envelope_json: string, now_ms: number): string;
+    decrypt_file_chunk_bytes(chunk_json: string): Uint8Array;
+    encrypt_file_chunk_json(transfer_id: string, chunk_index: number, plaintext: Uint8Array | number[]): string;
+    /**
+     * Encrypts a `RoomAppPayload` JSON into a sealed-sender, ML-DSA-87 signed `RoomMessageEnvelope` JSON.
      */
     encrypt_payload_json(payload_json: string, now_ms: number): string;
+    finish_file_send_json(transfer_id: string, now_ms: number): string;
+    grant_file_key_json(transfer_id: string, recipient_member_id: string, now_ms: number): string;
     leave_and_wipe(): void;
     local_fingerprint(): string;
     mint_invite_json(single_use: boolean, invite_ttl_ms: number, now_ms: number): string;
     /**
-     * Triggers a post-compromise security (PCS) rekey across all active members.
+     * Host-serialized post-compromise security (PCS) rekey across all active members.
      */
     rekey_room_json(now_ms: number): string;
     /**
-     * Host cryptographically removes a member and returns the signed rekeyed `RoomCommit` JSON.
+     * Host cryptographically removes a member, cancels active transfers, and returns the signed rekeyed `RoomCommit` JSON.
      */
     remove_member_json(member_id: string, now_ms: number): string;
     room_safety_fingerprint(): string;
+    /**
+     * Generates a fresh ephemeral prekey and returns an encrypted, ML-DSA-87 signed
+     * `PrekeyUpdate` envelope so non-host members rotate prekeys without epoch contention.
+     */
+    rotate_local_prekey_json(now_ms: number): string;
     routing_token(): string;
     safety_number_with_json(peer_member_id: string): string;
     /**
@@ -69,6 +68,7 @@ export class WasmRoom {
      */
     set_display_name_json(name: string, now_ms: number): string;
     snapshot_json(): string;
+    start_file_offer_json(file_name: string, mime: string, total_bytes: number, chunk_size: number, now_ms: number): string;
     /**
      * Returns creation metadata (initial invite capability token, auth token, initial commit, snapshot).
      */
@@ -81,9 +81,8 @@ export class WasmRoom {
      * Host unwraps an encrypted `SealedInviteBlob` join request into a verified `SignedKeyPackage` JSON.
      */
     unwrap_join_request_json(blob_json: string, now_ms: number): string;
+    verify_file_complete(transfer_id: string, expected_sha384_hex: string): boolean;
 }
-
-export function chunk_lora_slip_bytes(payload: Uint8Array | number[]): Array<any>;
 
 export function export_archive_passphrase_json(payload_json: string, passphrase: string): string;
 
@@ -97,13 +96,7 @@ export function open_archive_json(archive_json: string, secret: string): string;
 
 export function protocol_info_json(): string;
 
-/**
- * Self-test helper exposed to the Inspector so users can run a live in-browser WASM
- * Triple Ratchet + Sparse PQ ML-KEM-1024 benchmark & KAT right inside their browser!
- */
-export function run_wasm_crypto_selftest_json(now_ms: number): string;
-
-export function simulate_lora_hop_json(payload: Uint8Array | number[]): string;
+export function sanitize_filename_wasm(raw: string): string;
 
 export function verify_relay_attestation_json(quote_json: string, expected_nonce: string, pinned_json: string | null | undefined, now_ms: number): string;
 
@@ -111,57 +104,56 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
-    readonly __wbg_wasmlorabridgecodec_free: (a: number, b: number) => void;
-    readonly __wbg_wasmmeshrouter_free: (a: number, b: number) => void;
     readonly __wbg_wasmpendingjoin_free: (a: number, b: number) => void;
     readonly __wbg_wasmroom_free: (a: number, b: number) => void;
-    readonly chunk_lora_slip_bytes: (a: number, b: number, c: number) => void;
     readonly export_archive_passphrase_json: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly export_archive_recovery_json: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly generate_archive_recovery_secret: (a: number) => void;
     readonly inspect_invite_token_json: (a: number, b: number, c: number) => void;
     readonly open_archive_json: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly protocol_info_json: (a: number) => void;
-    readonly run_wasm_crypto_selftest_json: (a: number, b: number) => void;
-    readonly simulate_lora_hop_json: (a: number, b: number, c: number) => void;
+    readonly sanitize_filename_wasm: (a: number, b: number, c: number) => void;
     readonly verify_relay_attestation_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
-    readonly wasmlorabridgecodec_new: () => number;
-    readonly wasmlorabridgecodec_push_serial_bytes: (a: number, b: number, c: number, d: number, e: number) => void;
-    readonly wasmmeshrouter_create_packet_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
-    readonly wasmmeshrouter_ingest_packet_json: (a: number, b: number, c: number, d: number) => void;
-    readonly wasmmeshrouter_new: (a: number, b: number) => number;
-    readonly wasmmeshrouter_stats_json: (a: number, b: number) => void;
-    readonly wasmmeshrouter_subscribe_scope: (a: number, b: number, c: number) => void;
     readonly wasmpendingjoin_complete_join: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly wasmpendingjoin_join_bundle_json: (a: number, b: number) => void;
     readonly wasmpendingjoin_prepare: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
+    readonly wasmroom_accept_file_key_grant: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => void;
     readonly wasmroom_admit_member_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
     readonly wasmroom_apply_commit_json: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly wasmroom_cancel_file_transfer: (a: number, b: number, c: number) => void;
     readonly wasmroom_check_expiration: (a: number, b: number) => number;
     readonly wasmroom_create: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
     readonly wasmroom_decrypt_envelope_json: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly wasmroom_decrypt_envelope_verified_json: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly wasmroom_decrypt_file_chunk_bytes: (a: number, b: number, c: number, d: number) => void;
+    readonly wasmroom_encrypt_file_chunk_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
     readonly wasmroom_encrypt_payload_json: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly wasmroom_finish_file_send_json: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly wasmroom_grant_file_key_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
     readonly wasmroom_leave_and_wipe: (a: number) => void;
     readonly wasmroom_local_fingerprint: (a: number, b: number) => void;
     readonly wasmroom_mint_invite_json: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly wasmroom_rekey_room_json: (a: number, b: number, c: number) => void;
     readonly wasmroom_remove_member_json: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly wasmroom_room_safety_fingerprint: (a: number, b: number) => void;
+    readonly wasmroom_rotate_local_prekey_json: (a: number, b: number, c: number) => void;
     readonly wasmroom_routing_token: (a: number, b: number) => void;
     readonly wasmroom_safety_number_with_json: (a: number, b: number, c: number, d: number) => void;
     readonly wasmroom_set_display_name_json: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly wasmroom_snapshot_json: (a: number, b: number) => void;
+    readonly wasmroom_start_file_offer_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
     readonly wasmroom_take_creation_bundle_json: (a: number, b: number) => void;
     readonly wasmroom_terminate_room_json: (a: number, b: number, c: number) => void;
     readonly wasmroom_unwrap_join_request_json: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly wasmroom_verify_file_complete: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
     readonly __wbindgen_export: (a: number) => void;
     readonly __wbindgen_export2: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_add_to_stack_pointer: (a: number) => number;
     readonly __wbindgen_export3: (a: number, b: number) => number;
-    readonly __wbindgen_export4: (a: number, b: number, c: number) => void;
-    readonly __wbindgen_export5: (a: number) => void;
-    readonly __wbindgen_export6: (a: number, b: number, c: number, d: number) => number;
+    readonly __wbindgen_export4: (a: number, b: number, c: number, d: number) => number;
+    readonly __wbindgen_export5: (a: number, b: number, c: number) => void;
+    readonly __wbindgen_export6: (a: number) => void;
     readonly __wbindgen_start: () => void;
 }
 
