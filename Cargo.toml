@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cocoon-core",
+    "crates/cocoon-wasm",
+    "crates/cocoon-relay",
+]
+
+[workspace.package]
+version = "4.0.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+base64 = "0.22"
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+getrandom = { version = "0.4.4", features = ["wasm_js"] }
+hex = "0.4.3"
+hkdf = "0.13.0"
+hmac = "0.13.0"
+ml-dsa = { version = "0.1.3", features = ["zeroize"] }
+ml-kem = { version = "0.3.7", features = ["zeroize"] }
+pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
+rand_core = "0.10.1"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+sha2 = "0.11.3"
+sha3 = "0.12.0"
+subtle = "2.6.1"
+thiserror = "2.0.12"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

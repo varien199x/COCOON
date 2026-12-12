@@ -1,0 +1,809 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::IpAddr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use cocoon_core::mesh::MeshPacket;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+pub const DEFAULT_MAX_FRAME_BYTES: usize = 512 * 1024;
+pub const DEFAULT_MAX_CONNECTIONS: usize = 2048;
+pub const DEFAULT_MAX_CONNS_PER_IP: usize = 32;
+pub const DEFAULT_MAX_ROOMS: usize = 512;
+pub const DEFAULT_MAX_ROOM_MEMBERS: usize = 64;
+pub const DEFAULT_MAX_ROOM_QUEUE_BYTES: usize = 2 * 1024 * 1024;
+pub const DEFAULT_MAX_GLOBAL_QUEUE_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_MAX_ROOM_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+pub const DEFAULT_RATE_PER_SEC: f64 = 30.0;
+pub const DEFAULT_RATE_BURST: f64 = 60.0;
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn is_valid_hex_token(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len
+        && s.bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[derive(Debug, Clone)]
+pub struct RelayConfig {
+    pub max_frame_bytes: usize,
+    pub max_connections: usize,
+    pub max_conns_per_ip: usize,
+    pub max_rooms: usize,
+    pub max_room_members: usize,
+    pub max_room_queue_bytes: usize,
+    pub max_global_queue_bytes: usize,
+    pub rate_per_sec: f64,
+    pub rate_burst: f64,
+    pub allowed_origins: Vec<String>,
+}
+
+impl Default for RelayConfig {
+    fn default() -> Self {
+        Self {
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_conns_per_ip: DEFAULT_MAX_CONNS_PER_IP,
+            max_rooms: DEFAULT_MAX_ROOMS,
+            max_room_members: DEFAULT_MAX_ROOM_MEMBERS,
+            max_room_queue_bytes: DEFAULT_MAX_ROOM_QUEUE_BYTES,
+            max_global_queue_bytes: DEFAULT_MAX_GLOBAL_QUEUE_BYTES,
+            rate_per_sec: DEFAULT_RATE_PER_SEC,
+            rate_burst: DEFAULT_RATE_BURST,
+            allowed_origins: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ClientFrame {
+    /// Host creates an opaque room slot bound to `routing_token` and `expires_at_ms`.
+    CreateRoom {
+        routing_token: String,
+        expires_at_ms: u64,
+        invite_auth_token: String,
+        invite_single_use: bool,
+        invite_expires_at_ms: u64,
+    },
+    /// Host registers an additional single-use or multi-use opaque invite auth token.
+    RegisterInvite {
+        routing_token: String,
+        invite_auth_token: String,
+        single_use: bool,
+        expires_at_ms: u64,
+    },
+    /// Joiner attaches to an opaque room slot presenting `invite_auth_token` + encrypted join blob.
+    JoinRequest {
+        routing_token: String,
+        invite_auth_token: String,
+        sealed_join_blob: serde_json::Value,
+    },
+    /// Member reconnects to an active room they already belong to (using room routing token only).
+    SubscribeRoom {
+        routing_token: String,
+    },
+    /// Broadcast an opaque signed RoomCommit to all room connections (and optionally specific target conn).
+    RoomCommit {
+        routing_token: String,
+        commit: serde_json::Value,
+        #[serde(default)]
+        target_conn_id: Option<String>,
+        #[serde(default)]
+        terminate: bool,
+    },
+    /// Broadcast an opaque encrypted RoomMessageEnvelope to all room connections.
+    RoomMsg {
+        routing_token: String,
+        envelope: serde_json::Value,
+    },
+    /// Optional opt-in WebRTC P2P signaling scoped strictly within the active room.
+    RoomSignal {
+        routing_token: String,
+        target_conn_id: String,
+        signal: serde_json::Value,
+    },
+    /// Sealed-sender gossip mesh packet scoped to active connections.
+    Mesh {
+        packet: MeshPacket,
+    },
+    /// Leave a room slot immediately.
+    LeaveRoom {
+        routing_token: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ServerFrame {
+    Hello {
+        conn_id: String,
+        nonce: String,
+        attestation: cocoon_core::attestation::RelayAttestationQuote,
+    },
+    RoomReady {
+        routing_token: String,
+        conn_id: String,
+        expires_at_ms: u64,
+        online_slots: usize,
+    },
+    InviteRegistered {
+        routing_token: String,
+    },
+    JoinRequest {
+        routing_token: String,
+        from_conn_id: String,
+        sealed_join_blob: serde_json::Value,
+    },
+    RoomCommit {
+        routing_token: String,
+        from_conn_id: String,
+        commit: serde_json::Value,
+    },
+    RoomMsg {
+        routing_token: String,
+        from_conn_id: String,
+        envelope: serde_json::Value,
+    },
+    RoomSignal {
+        routing_token: String,
+        from_conn_id: String,
+        signal: serde_json::Value,
+    },
+    Mesh {
+        packet: MeshPacket,
+    },
+    RoomExpired {
+        routing_token: String,
+    },
+    SlotCount {
+        routing_token: String,
+        online_slots: usize,
+    },
+    Err {
+        code: String,
+        error: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct InviteSlot {
+    pub single_use: bool,
+    pub expires_at_ms: u64,
+    pub consumed: bool,
+}
+
+#[derive(Debug, Clone)]
+struct QueuedCiphertext {
+    frame_json: String,
+    bytes: usize,
+    expires_at_ms: u64,
+}
+
+pub struct OpaqueRoom {
+    pub host_conn_id: String,
+    pub expires_at_ms: u64,
+    pub members: HashSet<String>,
+    pub invites: HashMap<String, InviteSlot>,
+    queued: VecDeque<QueuedCiphertext>,
+    queued_bytes: usize,
+}
+
+impl OpaqueRoom {
+    fn new(host_conn_id: String, expires_at_ms: u64) -> Self {
+        let mut members = HashSet::new();
+        members.insert(host_conn_id.clone());
+        Self {
+            host_conn_id,
+            expires_at_ms,
+            members,
+            invites: HashMap::new(),
+            queued: VecDeque::new(),
+            queued_bytes: 0,
+        }
+    }
+}
+
+pub struct TokenBucket {
+    tokens: f64,
+    last_sec: f64,
+}
+
+impl TokenBucket {
+    pub fn new(burst: f64, now_s: f64) -> Self {
+        Self {
+            tokens: burst,
+            last_sec: now_s,
+        }
+    }
+
+    pub fn allow(&mut self, rate: f64, burst: f64, now_s: f64) -> bool {
+        let elapsed = (now_s - self.last_sec).max(0.0);
+        self.tokens = (self.tokens + elapsed * rate).min(burst);
+        self.last_sec = now_s;
+        if self.tokens < 1.0 {
+            false
+        } else {
+            self.tokens -= 1.0;
+            true
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RelayMetrics {
+    pub active_connections: usize,
+    pub active_rooms: usize,
+    pub total_queued_bytes: usize,
+    pub relayed_commits: u64,
+    pub relayed_messages: u64,
+    pub relayed_mesh_packets: u64,
+    pub expired_rooms_purged: u64,
+    pub rejected_frames: u64,
+}
+
+pub struct RelayState {
+    pub config: RelayConfig,
+    connections: HashMap<String, mpsc::Sender<String>>,
+    ip_counts: HashMap<IpAddr, usize>,
+    conn_ips: HashMap<String, IpAddr>,
+    conn_rooms: HashMap<String, HashSet<String>>,
+    rooms: HashMap<String, OpaqueRoom>,
+    seen_mesh_ids: VecDeque<String>,
+    total_queued_bytes: usize,
+    pub metrics: RelayMetrics,
+}
+
+impl RelayState {
+    pub fn new(config: RelayConfig) -> Self {
+        Self {
+            config,
+            connections: HashMap::new(),
+            ip_counts: HashMap::new(),
+            conn_ips: HashMap::new(),
+            conn_rooms: HashMap::new(),
+            rooms: HashMap::new(),
+            seen_mesh_ids: VecDeque::new(),
+            total_queued_bytes: 0,
+            metrics: RelayMetrics::default(),
+        }
+    }
+
+    pub fn try_register_conn(
+        &mut self,
+        conn_id: String,
+        ip: IpAddr,
+        tx: mpsc::Sender<String>,
+    ) -> Result<(), (&'static str, &'static str)> {
+        if self.connections.len() >= self.config.max_connections {
+            return Err(("server_busy", "relay connection capacity reached"));
+        }
+        let ip_count = self.ip_counts.get(&ip).copied().unwrap_or(0);
+        if ip_count >= self.config.max_conns_per_ip {
+            return Err(("ip_limit", "too many concurrent connections from source"));
+        }
+        self.ip_counts.insert(ip, ip_count + 1);
+        self.conn_ips.insert(conn_id.clone(), ip);
+        self.connections.insert(conn_id.clone(), tx);
+        self.conn_rooms.insert(conn_id, HashSet::new());
+        self.metrics.active_connections = self.connections.len();
+        Ok(())
+    }
+
+    pub fn unregister_conn(&mut self, conn_id: &str) {
+        self.connections.remove(conn_id);
+        if let Some(ip) = self.conn_ips.remove(conn_id) {
+            if let Some(c) = self.ip_counts.get_mut(&ip) {
+                if *c <= 1 {
+                    self.ip_counts.remove(&ip);
+                } else {
+                    *c -= 1;
+                }
+            }
+        }
+        if let Some(room_tokens) = self.conn_rooms.remove(conn_id) {
+            for rt in room_tokens {
+                let mut notify_members: Vec<String> = Vec::new();
+                let mut count = 0usize;
+                if let Some(room) = self.rooms.get_mut(&rt) {
+                    room.members.remove(conn_id);
+                    count = room.members.len();
+                    notify_members = room.members.iter().cloned().collect();
+                }
+                if count > 0 {
+                    let frame = ServerFrame::SlotCount {
+                        routing_token: rt,
+                        online_slots: count,
+                    };
+                    if let Ok(json) = serde_json::to_string(&frame) {
+                        for cid in notify_members {
+                            self.send_raw(&cid, &json);
+                        }
+                    }
+                }
+            }
+        }
+        self.metrics.active_connections = self.connections.len();
+    }
+
+    fn send_frame(&self, conn_id: &str, frame: &ServerFrame) {
+        if let Ok(json) = serde_json::to_string(frame) {
+            self.send_raw(conn_id, &json);
+        }
+    }
+
+    fn send_raw(&self, conn_id: &str, json: &str) {
+        if let Some(tx) = self.connections.get(conn_id) {
+            let _ = tx.try_send(json.to_string());
+        }
+    }
+
+    pub fn handle_frame(&mut self, conn_id: &str, frame: ClientFrame, now: u64) {
+        match frame {
+            ClientFrame::CreateRoom {
+                routing_token,
+                expires_at_ms,
+                invite_auth_token,
+                invite_single_use,
+                invite_expires_at_ms,
+            } => {
+                if !is_valid_hex_token(&routing_token, 64) || !is_valid_hex_token(&invite_auth_token, 64) {
+                    self.reject(conn_id, "invalid_token", "malformed 32-byte routing or invite token");
+                    return;
+                }
+                if expires_at_ms <= now || expires_at_ms.saturating_sub(now) > DEFAULT_MAX_ROOM_TTL_MS {
+                    self.reject(conn_id, "invalid_ttl", "room expiration out of bounds");
+                    return;
+                }
+                if self.rooms.contains_key(&routing_token) {
+                    self.reject(conn_id, "room_exists", "opaque room token already registered");
+                    return;
+                }
+                if self.rooms.len() >= self.config.max_rooms {
+                    self.reject(conn_id, "capacity", "relay room capacity reached");
+                    return;
+                }
+
+                let mut room = OpaqueRoom::new(conn_id.to_string(), expires_at_ms);
+                room.invites.insert(
+                    invite_auth_token,
+                    InviteSlot {
+                        single_use: invite_single_use,
+                        expires_at_ms: invite_expires_at_ms.min(expires_at_ms),
+                        consumed: false,
+                    },
+                );
+                self.rooms.insert(routing_token.clone(), room);
+                if let Some(set) = self.conn_rooms.get_mut(conn_id) {
+                    set.insert(routing_token.clone());
+                }
+                self.metrics.active_rooms = self.rooms.len();
+                self.send_frame(
+                    conn_id,
+                    &ServerFrame::RoomReady {
+                        routing_token,
+                        conn_id: conn_id.to_string(),
+                        expires_at_ms,
+                        online_slots: 1,
+                    },
+                );
+            }
+
+            ClientFrame::RegisterInvite {
+                routing_token,
+                invite_auth_token,
+                single_use,
+                expires_at_ms,
+            } => {
+                if !is_valid_hex_token(&routing_token, 64) || !is_valid_hex_token(&invite_auth_token, 64) {
+                    self.reject(conn_id, "invalid_token", "malformed token");
+                    return;
+                }
+                let Some(room) = self.rooms.get_mut(&routing_token) else {
+                    self.reject(conn_id, "not_found", "room not found or expired");
+                    return;
+                };
+                if room.expires_at_ms <= now {
+                    self.purge_room(&routing_token);
+                    self.reject(conn_id, "expired", "room has expired");
+                    return;
+                }
+                if room.host_conn_id != conn_id {
+                    self.reject(conn_id, "forbidden", "only room creator connection may register invites");
+                    return;
+                }
+                if room.invites.len() >= 32 {
+                    self.reject(conn_id, "invite_cap", "too many active invites for room");
+                    return;
+                }
+                room.invites.insert(
+                    invite_auth_token,
+                    InviteSlot {
+                        single_use,
+                        expires_at_ms: expires_at_ms.min(room.expires_at_ms),
+                        consumed: false,
+                    },
+                );
+                self.send_frame(conn_id, &ServerFrame::InviteRegistered { routing_token });
+            }
+
+            ClientFrame::JoinRequest {
+                routing_token,
+                invite_auth_token,
+                sealed_join_blob,
+            } => {
+                if !is_valid_hex_token(&routing_token, 64) || !is_valid_hex_token(&invite_auth_token, 64) {
+                    self.reject(conn_id, "invalid_token", "malformed token");
+                    return;
+                }
+                let Some(room) = self.rooms.get_mut(&routing_token) else {
+                    self.reject(conn_id, "not_found", "room not found or expired");
+                    return;
+                };
+                if room.expires_at_ms <= now {
+                    self.purge_room(&routing_token);
+                    self.reject(conn_id, "expired", "room has expired");
+                    return;
+                }
+                if room.members.len() >= self.config.max_room_members {
+                    self.reject(conn_id, "room_full", "room participant cap reached");
+                    return;
+                }
+                let Some(inv) = room.invites.get_mut(&invite_auth_token) else {
+                    self.reject(conn_id, "invalid_invite", "invitation invalid or revoked");
+                    return;
+                };
+                if inv.expires_at_ms <= now {
+                    self.reject(conn_id, "invite_expired", "invitation has expired");
+                    return;
+                }
+                if inv.single_use && inv.consumed {
+                    self.reject(conn_id, "invite_used", "single-use invitation already consumed");
+                    return;
+                }
+                if inv.single_use {
+                    inv.consumed = true;
+                }
+
+                room.members.insert(conn_id.to_string());
+                let host_id = room.host_conn_id.clone();
+                let exp = room.expires_at_ms;
+                let count = room.members.len();
+                let member_list: Vec<String> = room.members.iter().cloned().collect();
+
+                if let Some(set) = self.conn_rooms.get_mut(conn_id) {
+                    set.insert(routing_token.clone());
+                }
+
+                self.send_frame(
+                    conn_id,
+                    &ServerFrame::RoomReady {
+                        routing_token: routing_token.clone(),
+                        conn_id: conn_id.to_string(),
+                        expires_at_ms: exp,
+                        online_slots: count,
+                    },
+                );
+
+                // Forward opaque encrypted join blob to room host (or queue if host transiently reconnecting)
+                let fwd = ServerFrame::JoinRequest {
+                    routing_token: routing_token.clone(),
+                    from_conn_id: conn_id.to_string(),
+                    sealed_join_blob,
+                };
+                if self.connections.contains_key(&host_id) {
+                    self.send_frame(&host_id, &fwd);
+                } else {
+                    self.enqueue_for_room(&routing_token, &fwd, exp);
+                }
+
+                let slot_frame = ServerFrame::SlotCount {
+                    routing_token,
+                    online_slots: count,
+                };
+                for cid in member_list {
+                    self.send_frame(&cid, &slot_frame);
+                }
+            }
+
+            ClientFrame::SubscribeRoom { routing_token } => {
+                if !is_valid_hex_token(&routing_token, 64) {
+                    self.reject(conn_id, "invalid_token", "malformed token");
+                    return;
+                }
+                let Some(room) = self.rooms.get_mut(&routing_token) else {
+                    self.reject(conn_id, "not_found", "room not found or expired");
+                    return;
+                };
+                if room.expires_at_ms <= now {
+                    self.purge_room(&routing_token);
+                    self.reject(conn_id, "expired", "room has expired");
+                    return;
+                }
+                if room.members.len() >= self.config.max_room_members && !room.members.contains(conn_id) {
+                    self.reject(conn_id, "room_full", "room participant cap reached");
+                    return;
+                }
+                room.members.insert(conn_id.to_string());
+                let exp = room.expires_at_ms;
+                let count = room.members.len();
+                let queued: Vec<String> = room
+                    .queued
+                    .iter()
+                    .filter(|q| q.expires_at_ms > now)
+                    .map(|q| q.frame_json.clone())
+                    .collect();
+                if let Some(set) = self.conn_rooms.get_mut(conn_id) {
+                    set.insert(routing_token.clone());
+                }
+                self.send_frame(
+                    conn_id,
+                    &ServerFrame::RoomReady {
+                        routing_token,
+                        conn_id: conn_id.to_string(),
+                        expires_at_ms: exp,
+                        online_slots: count,
+                    },
+                );
+                for raw in queued {
+                    self.send_raw(conn_id, &raw);
+                }
+            }
+
+            ClientFrame::RoomCommit {
+                routing_token,
+                commit,
+                target_conn_id,
+                terminate,
+            } => {
+                if !is_valid_hex_token(&routing_token, 64) {
+                    self.reject(conn_id, "invalid_token", "malformed token");
+                    return;
+                }
+                let Some(room) = self.rooms.get(&routing_token) else {
+                    self.reject(conn_id, "not_found", "room not found or expired");
+                    return;
+                };
+                if room.expires_at_ms <= now {
+                    self.purge_room(&routing_token);
+                    self.reject(conn_id, "expired", "room has expired");
+                    return;
+                }
+                if !room.members.contains(conn_id) {
+                    self.reject(conn_id, "forbidden", "connection not subscribed to room");
+                    return;
+                }
+                let is_host_conn = room.host_conn_id == conn_id;
+                let recipients: Vec<String> = match target_conn_id {
+                    Some(ref target) if room.members.contains(target) => vec![target.clone()],
+                    _ => room
+                        .members
+                        .iter()
+                        .filter(|id| id.as_str() != conn_id)
+                        .cloned()
+                        .collect(),
+                };
+                let fwd = ServerFrame::RoomCommit {
+                    routing_token: routing_token.clone(),
+                    from_conn_id: conn_id.to_string(),
+                    commit,
+                };
+                self.metrics.relayed_commits += 1;
+                if let Ok(json) = serde_json::to_string(&fwd) {
+                    for cid in recipients {
+                        self.send_raw(&cid, &json);
+                    }
+                }
+                if terminate && is_host_conn {
+                    self.purge_room(&routing_token);
+                }
+            }
+
+            ClientFrame::RoomMsg {
+                routing_token,
+                envelope,
+            } => {
+                if !is_valid_hex_token(&routing_token, 64) {
+                    self.reject(conn_id, "invalid_token", "malformed token");
+                    return;
+                }
+                let Some(room) = self.rooms.get(&routing_token) else {
+                    self.reject(conn_id, "not_found", "room not found or expired");
+                    return;
+                };
+                if room.expires_at_ms <= now {
+                    self.purge_room(&routing_token);
+                    self.reject(conn_id, "expired", "room has expired");
+                    return;
+                }
+                if !room.members.contains(conn_id) {
+                    self.reject(conn_id, "forbidden", "connection not subscribed to room");
+                    return;
+                }
+                let recipients: Vec<String> = room
+                    .members
+                    .iter()
+                    .filter(|id| id.as_str() != conn_id)
+                    .cloned()
+                    .collect();
+                let exp = room.expires_at_ms;
+                let fwd = ServerFrame::RoomMsg {
+                    routing_token: routing_token.clone(),
+                    from_conn_id: conn_id.to_string(),
+                    envelope,
+                };
+                self.metrics.relayed_messages += 1;
+                if recipients.is_empty() {
+                    self.enqueue_for_room(&routing_token, &fwd, exp);
+                } else if let Ok(json) = serde_json::to_string(&fwd) {
+                    for cid in recipients {
+                        self.send_raw(&cid, &json);
+                    }
+                }
+            }
+
+            ClientFrame::RoomSignal {
+                routing_token,
+                target_conn_id,
+                signal,
+            } => {
+                let Some(room) = self.rooms.get(&routing_token) else {
+                    return;
+                };
+                if room.expires_at_ms <= now
+                    || !room.members.contains(conn_id)
+                    || !room.members.contains(&target_conn_id)
+                {
+                    return;
+                }
+                self.send_frame(
+                    &target_conn_id,
+                    &ServerFrame::RoomSignal {
+                        routing_token,
+                        from_conn_id: conn_id.to_string(),
+                        signal,
+                    },
+                );
+            }
+
+            ClientFrame::Mesh { mut packet } => {
+                if packet.v != cocoon_core::PROTOCOL_VERSION
+                    || packet.ttl < 1
+                    || packet.ttl > 12
+                    || packet.hop_count >= packet.max_hops
+                    || packet.dest_hint.len() != 16
+                    || packet.packet_id.len() < 16
+                    || packet.packet_id.len() > 64
+                    || packet.payload_b64.is_empty()
+                {
+                    self.reject(conn_id, "invalid_mesh", "malformed mesh packet");
+                    return;
+                }
+                if self.seen_mesh_ids.iter().any(|s| s == &packet.packet_id) {
+                    return;
+                }
+                self.seen_mesh_ids.push_back(packet.packet_id.clone());
+                while self.seen_mesh_ids.len() > 512 {
+                    self.seen_mesh_ids.pop_front();
+                }
+                packet.ttl -= 1;
+                packet.hop_count += 1;
+                self.metrics.relayed_mesh_packets += 1;
+                let fwd = ServerFrame::Mesh { packet };
+                if let Ok(json) = serde_json::to_string(&fwd) {
+                    for other_id in self.connections.keys() {
+                        if other_id != conn_id {
+                            self.send_raw(other_id, &json);
+                        }
+                    }
+                }
+            }
+
+            ClientFrame::LeaveRoom { routing_token } => {
+                if let Some(set) = self.conn_rooms.get_mut(conn_id) {
+                    set.remove(&routing_token);
+                }
+                if let Some(room) = self.rooms.get_mut(&routing_token) {
+                    room.members.remove(conn_id);
+                    let count = room.members.len();
+                    let members: Vec<String> = room.members.iter().cloned().collect();
+                    let frame = ServerFrame::SlotCount {
+                        routing_token,
+                        online_slots: count,
+                    };
+                    for cid in members {
+                        self.send_frame(&cid, &frame);
+                    }
+                }
+            }
+        }
+    }
+
+    fn enqueue_for_room(&mut self, routing_token: &str, frame: &ServerFrame, expires_at_ms: u64) {
+        let Ok(json) = serde_json::to_string(frame) else {
+            return;
+        };
+        let bytes = json.len();
+        if self.total_queued_bytes + bytes > self.config.max_global_queue_bytes {
+            return;
+        }
+        if let Some(room) = self.rooms.get_mut(routing_token) {
+            if room.queued_bytes + bytes > self.config.max_room_queue_bytes {
+                return;
+            }
+            room.queued_bytes += bytes;
+            self.total_queued_bytes += bytes;
+            room.queued.push_back(QueuedCiphertext {
+                frame_json: json,
+                bytes,
+                expires_at_ms,
+            });
+            self.metrics.total_queued_bytes = self.total_queued_bytes;
+        }
+    }
+
+    pub fn sweep_expired(&mut self, now: u64) -> usize {
+        let expired_tokens: Vec<String> = self
+            .rooms
+            .iter()
+            .filter(|(_, r)| r.expires_at_ms <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let count = expired_tokens.len();
+        for rt in expired_tokens {
+            self.purge_room(&rt);
+        }
+        for room in self.rooms.values_mut() {
+            room.invites.retain(|_, inv| inv.expires_at_ms > now);
+            while let Some(front) = room.queued.front() {
+                if front.expires_at_ms <= now {
+                    if let Some(removed) = room.queued.pop_front() {
+                        room.queued_bytes = room.queued_bytes.saturating_sub(removed.bytes);
+                        self.total_queued_bytes =
+                            self.total_queued_bytes.saturating_sub(removed.bytes);
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        self.metrics.total_queued_bytes = self.total_queued_bytes;
+        self.metrics.active_rooms = self.rooms.len();
+        count
+    }
+
+    fn purge_room(&mut self, routing_token: &str) {
+        if let Some(room) = self.rooms.remove(routing_token) {
+            self.total_queued_bytes = self.total_queued_bytes.saturating_sub(room.queued_bytes);
+            self.metrics.expired_rooms_purged += 1;
+            let expired_frame = ServerFrame::RoomExpired {
+                routing_token: routing_token.to_string(),
+            };
+            for cid in room.members {
+                self.send_frame(&cid, &expired_frame);
+                if let Some(set) = self.conn_rooms.get_mut(&cid) {
+                    set.remove(routing_token);
+                }
+            }
+        }
+        self.metrics.active_rooms = self.rooms.len();
+        self.metrics.total_queued_bytes = self.total_queued_bytes;
+    }
+
+    fn reject(&mut self, conn_id: &str, code: &str, error: &str) {
+        self.metrics.rejected_frames += 1;
+        self.send_frame(
+            conn_id,
+            &ServerFrame::Err {
+                code: code.to_string(),
+                error: error.to_string(),
+            },
+        );
+    }
+}

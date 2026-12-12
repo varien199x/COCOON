@@ -19,6 +19,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - run: cargo install --locked wasm-bindgen-cli --version 0.2.130
+      - run: |
+          cargo build -p cocoon-wasm --target wasm32-unknown-unknown --release --locked
+          wasm-bindgen --target web --out-dir app/src/wasm target/wasm32-unknown-unknown/release/cocoon_wasm.wasm
       - uses: actions/setup-node@v4
         with:
           node-version: 22

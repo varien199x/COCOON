@@ -4,6 +4,11 @@ services:
     ports:
       - "8787:8787"
     environment:
-      - PORT=8787
-      - HOST=0.0.0.0
+      HOST: "0.0.0.0"
+      PORT: "8787"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     restart: unless-stopped

@@ -5,2206 +5,1675 @@ import {
   CheckIcon,
   CloseIcon,
   CocoonArchMark,
-  CpuIcon,
+  CopyIcon,
   DownloadIcon,
   FileIcon,
-  HashIcon,
-  KeyIcon,
   LockIcon,
-  PackageIcon,
   PaperclipIcon,
   PlusIcon,
   RadioIcon,
-  Reticle,
-  SearchIcon,
   SendIcon,
   ShareLinkIcon,
   ShieldCheckIcon,
   SlidersIcon,
 } from './components/Icons';
-import { InspectorDrawer } from './components/InspectorDrawer';
-import { Modals, type ActiveModal } from './components/Modals';
+import { SecurityDrawer } from './components/SecurityDrawer';
 import {
-  createSignedBeacon,
-  PUBLIC_MESH_CHANNEL,
-  verifySignedBeacon,
-  type SignedMeshBeacon,
-} from './crypto/beacon';
-import {
-  decryptRatchetedMessage,
-  encryptRatchetedMessage,
-  type WireEnvelope,
-} from './crypto/envelope';
-import {
-  createInviteDeepUri,
-  createInviteUrl,
-  decodeMessagePayload,
-  encodeMessagePayload,
-  exportSneakernetDrop,
-  MAX_ATTACHMENT_BYTES,
-  parseInviteInput,
-  parseSneakernetDrop,
-  type EncryptedAttachment,
-  type ParsedInvite,
-} from './crypto/invite';
-import {
-  acceptSignedHandshake,
-  computeSafetyNumber,
-  createSignedBundle,
-  createSignedHandshake,
-  destroyIdentity,
-  formatIdentityFingerprint,
-  fromBase64,
-  generateIdentity,
-  hashIdentityKey,
-  isValidUserId,
-  randomBytes,
-  toBase64,
-  toHex,
-  utf8Decode,
-  utf8Encode,
-  verifySignedBundle,
-  zeroize,
-  type IdentityKeys,
-  type SafetyNumber,
-  type SignedHandshake,
-  type SignedIdentityBundle,
-} from './crypto/pqc';
-import { RatchetSession, type RatchetSnapshot } from './crypto/ratchet';
-import {
-  createPinnedRelayRecord,
-  type AttestationVerificationResult,
-  type PinnedRelayRecord,
-} from './crypto/tee';
-import {
-  clearVaultFromIndexedDb,
-  createWebAuthnPrfVault,
-  exportEncryptedVault,
-  importEncryptedVault,
-  isWebAuthnSupported,
-  loadVaultFromIndexedDb,
-  saveVaultToIndexedDb,
-  unlockWebAuthnPrfVault,
-  type CustodyMode,
-  type EncryptedVault,
-  type StoredLocalVault,
-} from './crypto/vault';
-import {
-  isWebSerialSupported,
-  LoraSerialBridge,
-  simulateLoraHop,
-  type LoraSimulationResult,
-} from './mesh/lora';
-import { MeshRouter, type MeshPacket, type TransportKind } from './mesh/router';
-import { WebRtcPeerManager, type WebRtcPeerState } from './mesh/webrtc';
-import {
-  DEFAULT_WS_URL,
   LOCAL_MESH_URL,
-  nextWireFrameId,
-  RelayClient,
-  type RelayConnectionState,
-  type WireTapEvent,
-} from './transport/ws';
+  resolveDefaultRelayUrl,
+  RoomTransport,
+  type ActiveTransportKind,
+  type TransportConnectionState,
+  type WireTapEntry,
+} from './engine/transport';
+import {
+  chunkLoraSlipWasm,
+  ensureWasmReady,
+  getProtocolInfo,
+  inspectInviteToken,
+  runWasmSelfTest,
+  simulateLoraHopWasm,
+  WasmLoraBridgeCodec,
+  WasmPendingJoin,
+  WasmRoom,
+  type AttestationVerification,
+  type CreatedRoomBundle,
+  type LoraSimulationSummary,
+  type MintedInvite,
+  type PendingJoinBundle,
+  type PinnedRelay,
+  type ProtocolInfo,
+  type RelayAttestationQuote,
+  type RoomAppPayload,
+  type RoomAttachment,
+  type RoomMemberPublic,
+  type RoomSnapshot,
+  type SafetyNumber,
+  type WasmSelfTestResult,
+} from './engine/wasm';
 
-type DeliveryState = 'QUEUED' | 'RELAYED' | 'P2P DIRECT' | 'MESH HOP' | 'LORA 230B' | 'RATCHETED';
+const MAX_ATTACHMENT_BYTES = 256 * 1024;
+const SAFE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 
-interface ChatMessage {
+interface ChatEntry {
   id: string;
   ts: number;
   kind: 'out' | 'in' | 'sys';
-  level?: 'info' | 'error';
-  from?: string;
+  level?: 'info' | 'warn' | 'err';
+  senderId?: string;
+  senderName?: string;
   text: string;
-  attachment?: EncryptedAttachment;
-  epoch?: number;
-  seq?: number;
-  delivery?: DeliveryState;
+  attachment?: RoomAttachment;
+  delivered?: boolean;
 }
 
-interface ContactEntry {
-  userId: string;
-  bundle: SignedIdentityBundle;
-  online: boolean;
-  unread: number;
-  transport: TransportKind;
-  hopCount: number;
-  lastPreview: string;
-  lastTs: number;
-  messages: ChatMessage[];
+interface PendingApproval {
+  connId: string;
+  memberId: string;
+  displayName: string;
+  inviteIdHex: string;
+  keyPackageJson: string;
 }
 
-function randomHandle(): string {
-  const adjectives = ['cobalt', 'chiral', 'kestrel', 'vector', 'solstice', 'prism', 'atlas'];
-  const adj = adjectives[randomBytes(1)[0] % adjectives.length];
-  return `${adj}-${toHex(randomBytes(2))}`;
+function formatCountdown(expiresAtMs: number, nowMs: number): string {
+  const diffSec = Math.max(0, Math.floor((expiresAtMs - nowMs) / 1000));
+  if (diffSec === 0) return 'Expired';
+  const hrs = Math.floor(diffSec / 3600);
+  const mins = Math.floor((diffSec % 3600) / 60);
+  const secs = diffSec % 60;
+  if (hrs > 0) return `${hrs}h ${String(mins).padStart(2, '0')}m`;
+  return `${mins}m ${String(secs).padStart(2, '0')}s`;
 }
 
-function formatTime(ts: number): string {
-  return new Date(ts).toLocaleTimeString([], {
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
+function formatClock(ts: number): string {
+  return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  return `${(bytes / 1024).toFixed(1)} KiB`;
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  return `${(n / 1024).toFixed(1)} KiB`;
 }
 
-function isSafeImageMime(mime: string): boolean {
-  return ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(mime.toLowerCase());
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
 }
 
-function transportBadgeText(t: TransportKind, hops: number): string {
-  switch (t) {
-    case 'webrtc-p2p':
-      return 'P2P WEBRTC';
-    case 'mesh-gossip':
-      return `MESH ${Math.max(2, hops)}-HOP`;
-    case 'lora-230b':
-      return 'LORA 230B';
-    case 'sneakernet':
-      return 'SNEAKERNET';
-    default:
-      return 'RELAY TEE';
+function base64ToBlobUrl(b64: string, mime: string): string | null {
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return URL.createObjectURL(new Blob([bytes], { type: mime }));
+  } catch {
+    return null;
   }
 }
 
+function randomMsgId(): string {
+  const buf = new Uint8Array(8);
+  crypto.getRandomValues(buf);
+  return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+interface SafeAttachmentCardProps {
+  attachment: RoomAttachment;
+}
+
+function SafeAttachmentCard({ attachment }: SafeAttachmentCardProps) {
+  const isSafeRaster = SAFE_IMAGE_MIMES.has(attachment.mime.toLowerCase());
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isSafeRaster) return;
+    const url = base64ToBlobUrl(attachment.data_b64, attachment.mime);
+    setPreviewUrl(url);
+    return () => {
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [attachment.data_b64, attachment.mime, isSafeRaster]);
+
+  const handleDownload = () => {
+    const url = base64ToBlobUrl(attachment.data_b64, 'application/octet-stream');
+    if (!url) return;
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = attachment.name.replace(/[\\/:*?"<>|]/g, '_');
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  return (
+    <div className="attachment-card">
+      {previewUrl && <img className="attachment-img" src={previewUrl} alt={attachment.name} />}
+      <div className="attachment-meta">
+        <span className="attachment-name">
+          <FileIcon size={13} /> {attachment.name} ({formatBytes(attachment.size)})
+        </span>
+        <button type="button" className="btn btn-sm" onClick={handleDownload}>
+          <DownloadIcon size={12} /> Save
+        </button>
+      </div>
+    </div>
+  );
+}
+
+interface SerialPortLike {
+  open(options: { baudRate: number }): Promise<void>;
+  close(): Promise<void>;
+  readable: ReadableStream<Uint8Array> | null;
+  writable: WritableStream<Uint8Array> | null;
+}
+
 export default function App() {
-  // Check URL hash for a 1-click #invite=... link on initial load
-  const initialInvite = useMemo<ParsedInvite | null>(() => {
-    if (typeof window === 'undefined') return null;
-    if (!window.location.hash.includes('invite=')) return null;
-    try {
-      return parseInviteInput(window.location.hash);
-    } catch {
-      return null;
-    }
-  }, []);
+  // Capture and immediately scrub URL-fragment invite capability so it never leaks in browser history
+  const [initialFragmentInvite, setInitialFragmentInvite] = useState<string | null>(null);
+  const [wasmReady, setWasmReady] = useState(false);
+  const [wasmError, setWasmError] = useState<string | null>(null);
+  const [protocolInfo, setProtocolInfo] = useState<ProtocolInfo | null>(null);
 
-  // Onboarding vs Active Messenger
-  const [onboarded, setOnboarded] = useState<boolean>(false);
-  const [handleInput, setHandleInput] = useState<string>(() => randomHandle());
-  const [wsUrl, setWsUrl] = useState<string>(() => initialInvite?.relayUrl ?? DEFAULT_WS_URL);
-  const [showRelayConfig, setShowRelayConfig] = useState<boolean>(false);
-  const [onboardingError, setOnboardingError] = useState<string | null>(null);
-  const [storedLocalVault, setStoredLocalVault] = useState<StoredLocalVault | null>(null);
-  const [unlockPassphrase, setUnlockPassphrase] = useState<string>('');
-  const [unlockBusy, setUnlockBusy] = useState<boolean>(false);
-  const [custodyMode, setCustodyMode] = useState<CustodyMode>('ram-only');
+  // Landing state
+  const [landingTab, setLandingTab] = useState<'create' | 'join'>('create');
+  const [roomNameInput, setRoomNameInput] = useState('Private Room');
+  const [displayNameInput, setDisplayNameInput] = useState('');
+  const [ttlMinutes, setTtlMinutes] = useState(60);
+  const [requireApproval, setRequireApproval] = useState(false);
+  const [joinInput, setJoinInput] = useState('');
+  const [relayUrl, setRelayUrl] = useState<string>(() => resolveDefaultRelayUrl());
+  const [showConnectionConfig, setShowConnectionConfig] = useState(false);
+  const [landingError, setLandingError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
 
-  // RAM-only cryptographic identity (ZERO raw secret keys in localStorage)
-  const [identity, setIdentity] = useState<IdentityKeys>(() => generateIdentity(randomHandle()));
+  // Active room & connection state
+  const [roomSnapshot, setRoomSnapshot] = useState<RoomSnapshot | null>(null);
+  const [waitingAdmission, setWaitingAdmission] = useState(false);
+  const [roomSafetyFp, setRoomSafetyFp] = useState('');
+  const [localFp, setLocalFp] = useState('');
+  const [activeInviteToken, setActiveInviteToken] = useState('');
+  const [activeInviteSingleUse, setActiveInviteSingleUse] = useState(false);
+  const [messages, setMessages] = useState<ChatEntry[]>([]);
+  const [draft, setDraft] = useState('');
+  const [pendingAttachment, setPendingAttachment] = useState<RoomAttachment | null>(null);
+  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
+  const [onlineSlots, setOnlineSlots] = useState(1);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
-  // Connection & TEE Attestation state
-  const [connState, setConnState] = useState<RelayConnectionState>('disconnected');
-  const [connDetail, setConnDetail] = useState<string>('Disconnected');
-  const [attestation, setAttestation] = useState<AttestationVerificationResult | null>(null);
-  const [pinnedRelay, setPinnedRelay] = useState<PinnedRelayRecord | null>(null);
-  const [onlinePeers, setOnlinePeers] = useState<string[]>([]);
+  // Connection & attestation telemetry
+  const [connState, setConnState] = useState<TransportConnectionState>('disconnected');
+  const [connDetail, setConnDetail] = useState('Idle');
+  const [transportKind, setTransportKind] = useState<ActiveTransportKind>('offline');
+  const [attestation, setAttestation] = useState<AttestationVerification | null>(null);
+  const [attestationQuote, setAttestationQuote] = useState<RelayAttestationQuote | null>(null);
+  const [pinnedRelay, setPinnedRelay] = useState<PinnedRelay | null>(null);
+  const [wireTap, setWireTap] = useState<WireTapEntry[]>([]);
 
-  // Contacts, Active Chat & #public-mesh Broadcast Channel
-  const [contacts, setContacts] = useState<Record<string, ContactEntry>>({});
-  const [activeThread, setActiveThread] = useState<string>(PUBLIC_MESH_CHANNEL);
-  const [contactSearch, setContactSearch] = useState<string>('');
-  const [publicBeacons, setPublicBeacons] = useState<SignedMeshBeacon[]>([]);
-  const [publicUnread, setPublicUnread] = useState<number>(0);
-
-  // Per-contact PQC telemetry & WebRTC state
-  const [ratchetSnapshots, setRatchetSnapshots] = useState<Record<string, RatchetSnapshot>>({});
-  const [webrtcStates, setWebrtcStates] = useState<Record<string, WebRtcPeerState>>({});
-  const [verifiedPeers, setVerifiedPeers] = useState<Record<string, string>>({});
-
-  // Composer, Drag-and-Drop Attachments & Inspector Drawer (collapsed by default!)
-  const [draftMessage, setDraftMessage] = useState<string>('');
-  const [pendingAttachment, setPendingAttachment] = useState<EncryptedAttachment | null>(null);
-  const [dragActive, setDragActive] = useState<boolean>(false);
-  const [inspectorOpen, setInspectorOpen] = useState<boolean>(false);
-  const [wireEvents, setWireEvents] = useState<WireTapEvent[]>([]);
-  const [lastLoraSim, setLastLoraSim] = useState<LoraSimulationResult | null>(null);
-  const [loraSerialConnected, setLoraSerialConnected] = useState<boolean>(false);
-  const [meshStatsTick, setMeshStatsTick] = useState<number>(0);
-
-  // Modals & transient UI state
-  const [modal, setModal] = useState<ActiveModal>(null);
-  const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  // Modals, drawers & auxiliary state
+  const [inviteModalOpen, setInviteModalOpen] = useState(false);
+  const [membersOpen, setMembersOpen] = useState(false);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [qrDataUrl, setQrDataUrl] = useState('');
   const [copiedFlag, setCopiedFlag] = useState<string | null>(null);
-  const [addPeerIdInput, setAddPeerIdInput] = useState<string>('');
-  const [addInviteText, setAddInviteText] = useState<string>('');
-  const [addError, setAddError] = useState<string | null>(null);
-  const [vaultPassphrase, setVaultPassphrase] = useState<string>('');
-  const [vaultImportText, setVaultImportText] = useState<string>('');
-  const [vaultStatus, setVaultStatus] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null);
-  const [vaultBusy, setVaultBusy] = useState<boolean>(false);
-  const [sneakernetExportText, setSneakernetExportText] = useState<string>('');
-  const [sneakernetImportText, setSneakernetImportText] = useState<string>('');
-  const [sneakernetStatus, setSneakernetStatus] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [selectedPeerSafety, setSelectedPeerSafety] = useState<{
+    name: string;
+    safety: SafetyNumber;
+  } | null>(null);
+  const [lastLoraSim, setLastLoraSim] = useState<LoraSimulationSummary | null>(null);
+  const [loraSerialConnected, setLoraSerialConnected] = useState(false);
+  const [selfTestResult, setSelfTestResult] = useState<WasmSelfTestResult | null>(null);
+  const [sneakernetExport, setSneakernetExport] = useState('');
+  const [sneakernetStatus, setSneakernetStatus] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
+    null,
+  );
 
-  // Refs for fresh closures in async callbacks
-  const relayRef = useRef<RelayClient>(new RelayClient());
-  const sessionsRef = useRef<Map<string, RatchetSession>>(new Map());
-  const identityRef = useRef<IdentityKeys>(identity);
-  const contactsRef = useRef<Record<string, ContactEntry>>(contacts);
-  const activeThreadRef = useRef<string>(activeThread);
-  const pinnedRelayRef = useRef<PinnedRelayRecord | null>(pinnedRelay);
-  const pendingAutoInviteRef = useRef<ParsedInvite | null>(initialInvite);
-  const webrtcRef = useRef<WebRtcPeerManager | null>(null);
-  const meshRouterRef = useRef<MeshRouter>(new MeshRouter(identity.userId));
-  const loraBridgeRef = useRef<LoraSerialBridge>(new LoraSerialBridge());
-  const streamEndRef = useRef<HTMLDivElement | null>(null);
+  // Refs for WASM handles (kept strictly in WASM linear memory, freed on exit)
+  const roomRef = useRef<WasmRoom | null>(null);
+  const pendingJoinRef = useRef<WasmPendingJoin | null>(null);
+  const transportRef = useRef<RoomTransport>(new RoomTransport());
+  const pinnedRelayRef = useRef<PinnedRelay | null>(null);
+  const loraPortRef = useRef<SerialPortLike | null>(null);
+  const loraCodecRef = useRef<WasmLoraBridgeCodec | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const seenMsgIdsRef = useRef<Set<string>>(new Set());
 
-  identityRef.current = identity;
-  contactsRef.current = contacts;
-  activeThreadRef.current = activeThread;
   pinnedRelayRef.current = pinnedRelay;
 
-  const myBundle = useMemo(() => createSignedBundle(identity), [identity]);
-  const myIdHash = useMemo(() => hashIdentityKey(identity.dsa.publicKey), [identity]);
-  const myFingerprint = useMemo(
-    () => formatIdentityFingerprint(identity.dsa.publicKey),
-    [identity],
+  const loraSerialSupported = useMemo(
+    () => typeof navigator !== 'undefined' && 'serial' in navigator,
+    [],
   );
 
-  const inviteUrl = useMemo(() => {
-    const base =
-      typeof window !== 'undefined'
-        ? `${window.location.origin}${window.location.pathname}`
-        : 'http://localhost:5173/';
-    return createInviteUrl(myBundle, base, wsUrl.trim());
-  }, [myBundle, wsUrl]);
-
-  const inviteDeepUri = useMemo(
-    () => createInviteDeepUri(myBundle, wsUrl.trim()),
-    [myBundle, wsUrl],
-  );
-
-  const activeContact =
-    activeThread !== PUBLIC_MESH_CHANNEL ? contacts[activeThread] ?? null : null;
-
-  const activeSafetyNumber: SafetyNumber | null = useMemo(() => {
-    if (!activeContact) return null;
-    try {
-      return computeSafetyNumber(
-        identity.dsa.publicKey,
-        fromBase64(activeContact.bundle.dsaPubB64),
-      );
-    } catch {
-      return null;
+  // Initialize Rust/WASM cryptographic engine + capture & scrub `#room=...` URL fragment
+  useEffect(() => {
+    let active = true;
+    if (typeof window !== 'undefined' && window.location.hash.includes('room=')) {
+      const hash = window.location.hash;
+      const frag = hash.slice(hash.indexOf('room=') + 'room='.length).split('&')[0];
+      if (frag) {
+        setInitialFragmentInvite(frag);
+        setJoinInput(frag);
+        setLandingTab('join');
+      }
+      // Scrub fragment secret from browser URL bar & history immediately
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
     }
-  }, [identity, activeContact]);
 
-  const isActiveSafetyVerified = Boolean(
-    activeContact &&
-      activeSafetyNumber &&
-      verifiedPeers[activeContact.userId] === activeSafetyNumber.digestHex,
-  );
-
-  // Load any previously saved IndexedDB encrypted vault metadata (never auto-unlocks)
-  useEffect(() => {
-    void loadVaultFromIndexedDb()
-      .then((rec) => {
-        if (rec) setStoredLocalVault(rec);
+    ensureWasmReady()
+      .then(() => {
+        if (!active) return;
+        setProtocolInfo(getProtocolInfo());
+        setWasmReady(true);
       })
-      .catch(() => undefined);
-  }, []);
+      .catch((err: unknown) => {
+        if (!active) return;
+        setWasmError(err instanceof Error ? err.message : 'Failed to initialize Rust/WASM engine');
+      });
 
-  // Auto-scroll active message thread
-  useEffect(() => {
-    streamEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [activeThread, activeContact?.messages.length, publicBeacons.length]);
-
-  // Cleanup on unmount
-  useEffect(() => {
-    const relay = relayRef.current;
-    const lora = loraBridgeRef.current;
     return () => {
-      relay.disconnect();
-      webrtcRef.current?.closeAll();
-      void lora.disconnect();
-      for (const s of sessionsRef.current.values()) s.destroy();
-      sessionsRef.current.clear();
-      destroyIdentity(identityRef.current);
+      active = false;
     };
   }, []);
 
-  // Generate QR data URL for Share Invite or Safety Number modal
+  // Live countdown ticker & automatic protocol-level expiration check
+  useEffect(() => {
+    if (!roomSnapshot || roomSnapshot.terminated) return;
+    const id = window.setInterval(() => {
+      const t = Date.now();
+      setNowMs(t);
+      if (roomRef.current?.check_expiration(t)) {
+        const snap = JSON.parse(roomRef.current.snapshot_json()) as RoomSnapshot;
+        setRoomSnapshot(snap);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: randomMsgId(),
+            ts: t,
+            kind: 'sys',
+            level: 'warn',
+            text: 'Room expired. Encryption keys have been wiped from memory.',
+          },
+        ]);
+        transportRef.current.disconnect();
+      }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [roomSnapshot]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages.length]);
+
+  // Wipe WASM memory and close transports on page unload
+  useEffect(() => {
+    const cleanup = () => {
+      transportRef.current.disconnect();
+      if (roomRef.current) {
+        roomRef.current.leave_and_wipe();
+        roomRef.current.free();
+        roomRef.current = null;
+      }
+      if (pendingJoinRef.current) {
+        pendingJoinRef.current.free();
+        pendingJoinRef.current = null;
+      }
+    };
+    window.addEventListener('beforeunload', cleanup);
+    return () => {
+      window.removeEventListener('beforeunload', cleanup);
+      cleanup();
+    };
+  }, []);
+
+  const inviteUrl = useMemo(() => {
+    if (!activeInviteToken || typeof window === 'undefined') return '';
+    const base = `${window.location.origin}${window.location.pathname}`;
+    return `${base}#room=${activeInviteToken}`;
+  }, [activeInviteToken]);
+
+  // Render crisp QR code for compact ~88-char fragment invite URL
   useEffect(() => {
     let cancelled = false;
-    async function renderQr() {
-      let payload = '';
-      if (modal === 'share-invite') {
-        // Compact URI fits cleanly in high-density QR code
-        payload = `cocoon-v3://id/${identity.userId}/${myIdHash.slice(0, 48)}`;
-      } else if (modal === 'safety-qr' && activeSafetyNumber) {
-        payload = activeSafetyNumber.qrPayload;
-      } else {
-        setQrDataUrl('');
-        return;
-      }
-      try {
-        const url = await QRCode.toDataURL(payload, {
-          width: 220,
-          margin: 1,
-          color: { dark: '#080B10', light: '#FFFFFF' },
-        });
-        if (!cancelled) setQrDataUrl(url);
-      } catch {
-        if (!cancelled) setQrDataUrl('');
-      }
+    if (!inviteModalOpen || !inviteUrl) {
+      setQrDataUrl('');
+      return;
     }
-    void renderQr();
+    QRCode.toDataURL(inviteUrl, {
+      width: 220,
+      margin: 2,
+      color: { dark: '#080B10', light: '#FFFFFF' },
+    })
+      .then((url) => {
+        if (!cancelled) setQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setQrDataUrl('');
+      });
     return () => {
       cancelled = true;
     };
-  }, [modal, identity.userId, myIdHash, activeSafetyNumber]);
+  }, [inviteModalOpen, inviteUrl]);
 
-  const pushWireEvent = useCallback((ev: WireTapEvent) => {
-    setWireEvents((prev) => [ev, ...prev].slice(0, 80));
+  const appendSystem = useCallback((text: string, level: 'info' | 'warn' | 'err' = 'info') => {
+    setMessages((prev) => [...prev, { id: randomMsgId(), ts: Date.now(), kind: 'sys', level, text }]);
   }, []);
 
-  const appendContactMessage = useCallback(
-    (peerId: string, msg: ChatMessage, opts?: { transport?: TransportKind; hopCount?: number }) => {
-      setContacts((prev) => {
-        const existing = prev[peerId];
-        if (!existing) return prev;
-        const isUnread = msg.kind === 'in' && activeThreadRef.current !== peerId;
-        const preview =
-          msg.kind === 'sys'
-            ? existing.lastPreview
-            : msg.attachment
-              ? `[File] ${msg.attachment.name}`
-              : msg.text.slice(0, 48);
-        return {
-          ...prev,
-          [peerId]: {
-            ...existing,
-            unread: isUnread ? existing.unread + 1 : existing.unread,
-            transport: opts?.transport ?? existing.transport,
-            hopCount: opts?.hopCount ?? existing.hopCount,
-            lastPreview: preview || existing.lastPreview,
-            lastTs: msg.kind === 'sys' ? existing.lastTs : msg.ts,
-            messages: [...existing.messages, msg],
-          },
-        };
-      });
-    },
-    [],
-  );
+  const syncRoomSnapshot = useCallback((room: WasmRoom) => {
+    const snap = JSON.parse(room.snapshot_json()) as RoomSnapshot;
+    setRoomSnapshot(snap);
+    setRoomSafetyFp(room.room_safety_fingerprint());
+    setLocalFp(room.local_fingerprint());
+    return snap;
+  }, []);
 
-  const upsertContact = useCallback(
-    (bundle: SignedIdentityBundle, online = false, initialTransport: TransportKind = 'relay-tee') => {
-      setContacts((prev) => {
-        const existing = prev[bundle.userId];
-        if (existing) {
-          return {
-            ...prev,
-            [bundle.userId]: {
-              ...existing,
-              bundle,
-              online: online || existing.online,
-            },
+  const pushWireTap = useCallback((entry: WireTapEntry) => {
+    setWireTap((prev) => [entry, ...prev].slice(0, 60));
+  }, []);
+
+  const buildTransportHandlers = useCallback(
+    (onConnectedSend: () => void, targetUrl: string) => ({
+      pinnedRelay:
+        pinnedRelayRef.current && pinnedRelayRef.current.relay_url === targetUrl
+          ? pinnedRelayRef.current
+          : null,
+      onStateChange: (state: TransportConnectionState, detail: string) => {
+        setConnState(state);
+        setConnDetail(detail);
+        setTransportKind(transportRef.current.getTransportKind());
+      },
+      onAttestation: (ver: AttestationVerification, quote: RelayAttestationQuote) => {
+        setAttestation(ver);
+        setAttestationQuote(quote);
+        if (ver.signature_valid && !pinnedRelayRef.current) {
+          const pin: PinnedRelay = {
+            relay_url: targetUrl,
+            relay_id: quote.relay_id,
+            attestation_dsa_pub_b64: quote.attestation_dsa_pub_b64,
+            code_measurement_sha384: quote.code_measurement_sha384,
+            pinned_at_ms: Date.now(),
           };
+          pinnedRelayRef.current = pin;
+          setPinnedRelay(pin);
         }
-        return {
-          ...prev,
-          [bundle.userId]: {
-            userId: bundle.userId,
-            bundle,
-            online,
-            unread: 0,
-            transport: initialTransport,
-            hopCount: initialTransport === 'webrtc-p2p' ? 0 : 1,
-            lastPreview: 'ML-DSA-87 verified contact',
-            lastTs: Date.now(),
-            messages: [],
-          },
-        };
-      });
-    },
-    [],
-  );
-
-  const handleIncomingHandshake = useCallback(
-    (
-      from: string,
-      handshake: SignedHandshake,
-      source: 'relay' | 'p2p' | 'mesh' | 'sneakernet',
-      queued = false,
-      hopCount = 1,
-    ) => {
-      const currentIdentity = identityRef.current;
-      const existingContact = contactsRef.current[from];
-      const pinnedKey = existingContact?.bundle.dsaPubB64;
-
-      try {
-        const { rootSecret, peerBundle } = acceptSignedHandshake(
-          currentIdentity,
-          handshake,
-          pinnedKey,
-        );
-        try {
-          upsertContact(
-            peerBundle,
-            source === 'relay' || source === 'p2p',
-            source === 'p2p'
-              ? 'webrtc-p2p'
-              : source === 'mesh'
-                ? 'mesh-gossip'
-                : source === 'sneakernet'
-                  ? 'sneakernet'
-                  : 'relay-tee',
+        if (ver.pin_mismatch) {
+          setInspectorOpen(true);
+          appendSystem(
+            'Security warning: relay identity key changed from pinned value. Connection halted.',
+            'err',
           );
+        }
+      },
+      onReady: () => {
+        onConnectedSend();
+      },
+      onRoomReady: (_rt: string, slots: number) => {
+        setOnlineSlots(slots);
+      },
+      onSlotCount: (_rt: string, slots: number) => {
+        setOnlineSlots(slots);
+      },
+      onJoinRequest: (
+        routingToken: string,
+        fromConnId: string,
+        sealedBlob: Record<string, unknown>,
+      ) => {
+        const room = roomRef.current;
+        if (!room) return;
+        const snap = JSON.parse(room.snapshot_json()) as RoomSnapshot;
+        if (!snap.is_host || snap.routing_token !== routingToken) return;
 
-          const existingSession = sessionsRef.current.get(from);
-          if (existingSession) {
-            if (handshake.epoch <= existingSession.getEpoch()) {
-              appendContactMessage(from, {
-                id: `sys-${Date.now()}-${Math.random()}`,
-                ts: Date.now(),
-                kind: 'sys',
-                level: 'error',
-                text: `Rejected stale handshake epoch ${handshake.epoch} (current E${existingSession.getEpoch()})`,
-              });
-              return;
-            }
-            existingSession.rekey(rootSecret, handshake.epoch);
-            setRatchetSnapshots((prev) => ({
-              ...prev,
-              [from]: existingSession.getSnapshot(),
-            }));
-            appendContactMessage(from, {
-              id: `sys-${Date.now()}-${Math.random()}`,
-              ts: Date.now(),
-              kind: 'sys',
-              text: `Rekeyed session to Epoch ${handshake.epoch} (X25519 + ML-KEM-1024, ML-DSA-87 verified)`,
+        try {
+          const pkgJson = room.unwrap_join_request_json(JSON.stringify(sealedBlob), Date.now());
+          const pkg = JSON.parse(pkgJson) as { member_id: string; display_name: string };
+          const inviteIdHex = String(sealedBlob.invite_id_hex ?? '');
+
+          if (snap.require_approval) {
+            setPendingApprovals((prev) => {
+              if (prev.some((p) => p.memberId === pkg.member_id)) return prev;
+              return [
+                ...prev,
+                {
+                  connId: fromConnId,
+                  memberId: pkg.member_id,
+                  displayName: pkg.display_name,
+                  inviteIdHex,
+                  keyPackageJson: pkgJson,
+                },
+              ];
             });
+            appendSystem(`${pkg.display_name} requested to join. Approve or deny above.`);
           } else {
-            const nextSession = new RatchetSession(
-              rootSecret,
-              currentIdentity.userId,
-              from,
-              handshake.epoch,
-            );
-            sessionsRef.current.set(from, nextSession);
-            setRatchetSnapshots((prev) => ({
-              ...prev,
-              [from]: nextSession.getSnapshot(),
-            }));
-            appendContactMessage(
-              from,
-              {
-                id: `sys-${Date.now()}-${Math.random()}`,
-                ts: Date.now(),
-                kind: 'sys',
-                text: `Encrypted session ready (Epoch ${handshake.epoch} · X25519+ML-KEM-1024 · ${
-                  queued ? 'Offline Mailbox' : source.toUpperCase()
-                })`,
-              },
-              {
-                transport:
-                  source === 'p2p'
-                    ? 'webrtc-p2p'
-                    : source === 'mesh'
-                      ? 'mesh-gossip'
-                      : source === 'sneakernet'
-                        ? 'sneakernet'
-                        : 'relay-tee',
-                hopCount,
-              },
-            );
+            const commitJson = room.admit_member_json(pkgJson, inviteIdHex || undefined, Date.now());
+            const commitObj = JSON.parse(commitJson) as Record<string, unknown>;
+            const updated = syncRoomSnapshot(room);
+            setSneakernetExport(JSON.stringify({ format: 'cocoon-v4-drop', kind: 'commit', commit: commitObj }, null, 2));
+            transportRef.current.send({
+              t: 'room_commit',
+              routing_token: updated.routing_token,
+              commit: commitObj,
+              terminate: false,
+            });
+            appendSystem(`${pkg.display_name} joined the room (keys rotated to Epoch ${updated.epoch}).`);
           }
-
-          // Opportunistically negotiate direct P2P WebRTC DataChannel after handshake
-          if (source === 'relay' && relayRef.current.getState() === 'connected') {
-            void webrtcRef.current?.connectPeer(from);
-          }
-        } finally {
-          zeroize(rootSecret);
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Handshake verification failed';
-        appendContactMessage(from, {
-          id: `sys-${Date.now()}-${Math.random()}`,
-          ts: Date.now(),
-          kind: 'sys',
-          level: 'error',
-          text: `Security alert: ${msg}`,
-        });
-      }
-    },
-    [upsertContact, appendContactMessage],
-  );
-
-  const handleIncomingEnvelope = useCallback(
-    (
-      from: string,
-      envelope: WireEnvelope,
-      source: 'relay' | 'p2p' | 'mesh' | 'lora' | 'sneakernet',
-      queued = false,
-      hopCount = 1,
-    ) => {
-      const session = sessionsRef.current.get(from);
-      const contact = contactsRef.current[from];
-      if (!session || !contact) {
-        return;
-      }
-      try {
-        const expectedHash = hashIdentityKey(fromBase64(contact.bundle.dsaPubB64));
-        const plaintextBytes = decryptRatchetedMessage(session, envelope, expectedHash);
-        const decoded = decodeMessagePayload(plaintextBytes);
-        setRatchetSnapshots((prev) => ({ ...prev, [from]: session.getSnapshot() }));
-
-        const delivery: DeliveryState =
-          source === 'p2p'
-            ? 'P2P DIRECT'
-            : source === 'lora'
-              ? 'LORA 230B'
-              : source === 'mesh'
-                ? 'MESH HOP'
-                : queued
-                  ? 'RATCHETED'
-                  : 'RELAYED';
-
-        const transport: TransportKind =
-          source === 'p2p'
-            ? 'webrtc-p2p'
-            : source === 'lora'
-              ? 'lora-230b'
-              : source === 'mesh'
-                ? 'mesh-gossip'
-                : source === 'sneakernet'
-                  ? 'sneakernet'
-                  : 'relay-tee';
-
-        appendContactMessage(
-          from,
-          {
-            id: `in-${Date.now()}-${envelope.epoch}-${envelope.seq}`,
-            ts: Date.now(),
-            kind: 'in',
-            from,
-            text: decoded.text,
-            attachment: decoded.attachment,
-            epoch: envelope.epoch,
-            seq: envelope.seq,
-            delivery,
-          },
-          { transport, hopCount },
-        );
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Decryption failed';
-        appendContactMessage(from, {
-          id: `sys-${Date.now()}-${Math.random()}`,
-          ts: Date.now(),
-          kind: 'sys',
-          level: 'error',
-          text: `Rejected tampered/replay frame: ${msg}`,
-        });
-      }
-    },
-    [appendContactMessage],
-  );
-
-  const handleIncomingMeshPacket = useCallback(
-    (packet: MeshPacket, fromLinkId: string) => {
-      const result = meshRouterRef.current.ingestPacket(packet, fromLinkId);
-      setMeshStatsTick((t) => t + 1);
-
-      if (result.delivered && result.payloadBytes) {
-        try {
-          const parsed = JSON.parse(utf8Decode(result.payloadBytes)) as
-            | { t: 'handshake'; from: string; handshake: SignedHandshake }
-            | { t: 'msg'; from: string; envelope: WireEnvelope };
-          if (parsed.t === 'handshake') {
-            handleIncomingHandshake(parsed.from, parsed.handshake, 'mesh', false, packet.hopCount);
-          } else if (parsed.t === 'msg') {
-            handleIncomingEnvelope(parsed.from, parsed.envelope, 'mesh', false, packet.hopCount);
-          }
-        } catch {
-          // Opaque payload could not be parsed by recipient
-        }
-      } else if (result.forwarded) {
-        pushWireEvent({
-          id: nextWireFrameId(),
-          ts: Date.now(),
-          direction: 'tx',
-          transport: 'mesh',
-          type: 'mesh-fwd',
-          bytes: packet.payloadB64.length,
-          summary: `Forwarded sealed mesh packet ${packet.packetId.slice(0, 8)} (hop ${result.forwarded.hopCount}, ttl ${result.forwarded.ttl})`,
-          payload: result.forwarded,
-        });
-      }
-    },
-    [handleIncomingHandshake, handleIncomingEnvelope, pushWireEvent],
-  );
-
-  const initiateHandshakeWithContact = useCallback(
-    (bundle: SignedIdentityBundle, forceRekey = false) => {
-      const currentIdentity = identityRef.current;
-      const existingSession = sessionsRef.current.get(bundle.userId);
-      if (existingSession && !forceRekey) {
-        return;
-      }
-      const nextEpoch = existingSession ? existingSession.getEpoch() + 1 : 1;
-      const { handshake, rootSecret } = createSignedHandshake(currentIdentity, bundle, nextEpoch);
-
-      try {
-        if (existingSession) {
-          existingSession.rekey(rootSecret, nextEpoch);
-          setRatchetSnapshots((prev) => ({
-            ...prev,
-            [bundle.userId]: existingSession.getSnapshot(),
-          }));
-        } else {
-          const session = new RatchetSession(
-            rootSecret,
-            currentIdentity.userId,
-            bundle.userId,
-            nextEpoch,
+        } catch (err) {
+          appendSystem(
+            `Rejected invalid join request: ${err instanceof Error ? err.message : 'verification failed'}`,
+            'warn',
           );
-          sessionsRef.current.set(bundle.userId, session);
-          setRatchetSnapshots((prev) => ({
-            ...prev,
-            [bundle.userId]: session.getSnapshot(),
-          }));
-        }
-
-        // Save sneakernet drop snapshot in case user wants offline export
-        setSneakernetExportText(
-          exportSneakernetDrop({ format: 'cocoon-drop-v3', kind: 'handshake', handshake }),
-        );
-
-        // Prefer direct P2P WebRTC DataChannel, else Relay TEE (which also queues in offline mailbox!)
-        const sentP2p = webrtcRef.current?.send(bundle.userId, {
-          t: 'handshake',
-          from: currentIdentity.userId,
-          handshake,
-        });
-        if (sentP2p) {
-          pushWireEvent({
-            id: nextWireFrameId(),
-            ts: Date.now(),
-            direction: 'tx',
-            transport: 'p2p',
-            type: 'handshake',
-            bytes: JSON.stringify(handshake).length,
-            summary: `Direct P2P hybrid X25519+ML-KEM-1024 handshake (Epoch ${nextEpoch})`,
-            payload: handshake,
-          });
-          appendContactMessage(
-            bundle.userId,
-            {
-              id: `sys-${Date.now()}-${Math.random()}`,
-              ts: Date.now(),
-              kind: 'sys',
-              text: `${existingSession ? 'Rekeyed' : 'Started'} Epoch ${nextEpoch} over Direct P2P WebRTC`,
-            },
-            { transport: 'webrtc-p2p', hopCount: 0 },
-          );
-        } else if (relayRef.current.sendHandshake(bundle.userId, handshake)) {
-          appendContactMessage(bundle.userId, {
-            id: `sys-${Date.now()}-${Math.random()}`,
-            ts: Date.now(),
-            kind: 'sys',
-            text: `${existingSession ? 'Rekeyed' : 'Started'} Epoch ${nextEpoch} (X25519 + ML-KEM-1024, ML-DSA-87 signed)`,
-          });
-          void webrtcRef.current?.connectPeer(bundle.userId);
-        } else {
-          appendContactMessage(bundle.userId, {
-            id: `sys-${Date.now()}-${Math.random()}`,
-            ts: Date.now(),
-            kind: 'sys',
-            text: `Prepared offline Epoch ${nextEpoch} handshake — open Sneakernet Drop to export .cocoon`,
-          });
-        }
-      } finally {
-        zeroize(rootSecret);
-      }
-    },
-    [appendContactMessage, pushWireEvent],
-  );
-
-  // Initialize WebRTC P2P Manager & Mesh Router whenever identity changes
-  useEffect(() => {
-    const router = new MeshRouter(identity.userId);
-    router.registerLink('relay-tee', (pkt) => {
-      relayRef.current.sendMeshPacket(pkt);
-    });
-    meshRouterRef.current = router;
-
-    const rtc = new WebRtcPeerManager(identity.userId, {
-      onSignalOut: (peerId, signal) => {
-        relayRef.current.sendSignal(peerId, signal);
-      },
-      onPeerStateChange: (peerId, state) => {
-        setWebrtcStates((prev) => ({ ...prev, [peerId]: state }));
-        if (state === 'connected') {
-          router.registerLink(`p2p:${peerId}`, (pkt) => {
-            rtc.send(peerId, { t: 'mesh', packet: pkt });
-          });
-          setContacts((prev) => {
-            const c = prev[peerId];
-            if (!c) return prev;
-            return {
-              ...prev,
-              [peerId]: { ...c, transport: 'webrtc-p2p', hopCount: 0, online: true },
-            };
-          });
-        } else {
-          router.unregisterLink(`p2p:${peerId}`);
-          setContacts((prev) => {
-            const c = prev[peerId];
-            if (!c || c.transport !== 'webrtc-p2p') return prev;
-            return {
-              ...prev,
-              [peerId]: { ...c, transport: 'relay-tee', hopCount: 1 },
-            };
-          });
         }
       },
-      onDataMessage: (peerId, rawJson) => {
-        try {
-          const frame = JSON.parse(rawJson) as Record<string, unknown>;
-          pushWireEvent({
-            id: nextWireFrameId(),
-            ts: Date.now(),
-            direction: 'rx',
-            transport: 'p2p',
-            type: String(frame.t ?? 'p2p'),
-            bytes: rawJson.length,
-            summary: `Direct P2P WebRTC ${String(frame.t ?? 'frame')} from ${peerId}`,
-            payload: frame,
-          });
-          if (frame.t === 'handshake' && frame.handshake) {
-            handleIncomingHandshake(peerId, frame.handshake as SignedHandshake, 'p2p', false, 0);
-          } else if (frame.t === 'msg' && frame.envelope) {
-            handleIncomingEnvelope(peerId, frame.envelope as WireEnvelope, 'p2p', false, 0);
-          } else if (frame.t === 'mesh' && frame.packet) {
-            handleIncomingMeshPacket(frame.packet as MeshPacket, `p2p:${peerId}`);
-          }
-        } catch {
-          // ignore malformed peer frame
-        }
-      },
-    });
-    webrtcRef.current = rtc;
-    return () => {
-      rtc.closeAll();
-    };
-  }, [identity.userId, handleIncomingHandshake, handleIncomingEnvelope, handleIncomingMeshPacket, pushWireEvent]);
+      onRoomCommit: (_rt: string, _fromConnId: string, commitObj: Record<string, unknown>) => {
+        const commitJson = JSON.stringify(commitObj);
 
-  const connectToRelay = useCallback(
-    (activeId: IdentityKeys, targetUrl: string, overridePin?: PinnedRelayRecord | null) => {
-      const bundle = createSignedBundle(activeId);
-      const pinToUse =
-        overridePin !== undefined
-          ? overridePin
-          : pinnedRelayRef.current && pinnedRelayRef.current.relayUrl === targetUrl
-            ? pinnedRelayRef.current
-            : null;
-
-      relayRef.current.connect(targetUrl, activeId, bundle, {
-        pinnedRelay: pinToUse,
-        onStateChange: (state, detail) => {
-          setConnState(state);
-          if (detail) setConnDetail(detail);
-        },
-        onAttestation: (result) => {
-          setAttestation(result);
-          if (result.valid && result.quote && !pinToUse) {
-            const newPin = createPinnedRelayRecord(targetUrl, result.quote);
-            pinnedRelayRef.current = newPin;
-            setPinnedRelay(newPin);
-          }
-          if (result.pinMismatch) {
-            setModal('tee-inspector');
-          }
-        },
-        onAuthenticated: (_uid, _onlineCount, queuedDelivered) => {
-          // If user arrived via a 1-click #invite=... link, add contact & initiate hybrid handshake automatically!
-          const pending = pendingAutoInviteRef.current;
-          if (pending && pending.bundle.userId !== activeId.userId) {
-            pendingAutoInviteRef.current = null;
-            upsertContact(pending.bundle, false, 'relay-tee');
-            setActiveThread(pending.bundle.userId);
-            initiateHandshakeWithContact(pending.bundle, false);
-            // Clear URL hash cleanly so reload doesn't re-trigger
-            if (typeof window !== 'undefined' && window.location.hash.includes('invite=')) {
-              window.history.replaceState(null, '', window.location.pathname + window.location.search);
-            }
-          }
-          if (queuedDelivered > 0) {
-            setConnDetail(`Connected · Flushed ${queuedDelivered} offline mailbox frame(s)`);
-          }
-        },
-        onPeers: (peers) => {
-          setOnlinePeers(peers);
-          setContacts((prev) => {
-            const next = { ...prev };
-            let changed = false;
-            for (const uid of Object.keys(next)) {
-              const isOnline = peers.includes(uid);
-              if (next[uid].online !== isOnline) {
-                next[uid] = { ...next[uid], online: isOnline };
-                changed = true;
-              }
-            }
-            return changed ? next : prev;
-          });
-        },
-        onBundle: (uid, online, bundleData) => {
-          if (!verifySignedBundle(bundleData, uid)) {
-            setAddError(`SECURITY ALERT: Relay returned forged ML-DSA-87 bundle for "${uid}"`);
+        // Case 1: Pending joiner receiving initial Welcome commit
+        if (pendingJoinRef.current && !roomRef.current) {
+          try {
+            const joined = pendingJoinRef.current.complete_join(commitJson, Date.now());
+            pendingJoinRef.current.free();
+            pendingJoinRef.current = null;
+            roomRef.current = joined;
+            setWaitingAdmission(false);
+            const snap = syncRoomSnapshot(joined);
+            appendSystem(
+              `Joined "${snap.room_name}" · End-to-end encrypted (Epoch ${snap.epoch}). Earlier messages are unreadable by design.`,
+            );
+            return;
+          } catch {
+            // Commit may be for a different joiner; keep waiting
             return;
           }
-          upsertContact(bundleData, online, 'relay-tee');
-          setActiveThread(uid);
-          setAddError(null);
-          setAddPeerIdInput('');
-          setModal(null);
-          initiateHandshakeWithContact(bundleData, false);
-        },
-        onHandshake: (from, hs, queued) => handleIncomingHandshake(from, hs, 'relay', queued, 1),
-        onEnvelope: (from, env, queued) => handleIncomingEnvelope(from, env, 'relay', queued, 1),
-        onQueued: (to, frameType, queuedCount) => {
-          if (frameType === 'msg') {
-            setContacts((prev) => {
-              const c = prev[to];
-              if (!c || c.messages.length === 0) return prev;
-              const msgs = [...c.messages];
-              for (let i = msgs.length - 1; i >= 0; i--) {
-                if (msgs[i].kind === 'out') {
-                  msgs[i] = { ...msgs[i], delivery: 'QUEUED' };
-                  break;
-                }
-              }
-              return { ...prev, [to]: { ...c, messages: msgs } };
-            });
+        }
+
+        // Case 2: Active room member applying Epoch Commit (add / remove / rekey / terminate)
+        const room = roomRef.current;
+        if (!room) return;
+        try {
+          const prevSnap = JSON.parse(room.snapshot_json()) as RoomSnapshot;
+          const nextSnapJson = room.apply_commit_json(commitJson, Date.now());
+          const nextSnap = JSON.parse(nextSnapJson) as RoomSnapshot;
+          setRoomSnapshot(nextSnap);
+          setRoomSafetyFp(room.room_safety_fingerprint());
+
+          if (nextSnap.terminated) {
+            appendSystem('Room ended by host. All keys wiped from memory.', 'warn');
+            transportRef.current.disconnect();
+          } else if (nextSnap.members.length > prevSnap.members.length) {
+            appendSystem(`A participant joined (keys rotated to Epoch ${nextSnap.epoch}).`);
+          } else if (nextSnap.members.length < prevSnap.members.length) {
+            appendSystem(`A participant was removed (keys rotated to Epoch ${nextSnap.epoch}).`);
           } else {
-            appendContactMessage(to, {
-              id: `sys-${Date.now()}-${Math.random()}`,
-              ts: Date.now(),
-              kind: 'sys',
-              text: `Recipient offline — handshake queued in zero-knowledge mailbox (${queuedCount} waiting)`,
-            });
+            appendSystem(`Room keys rotated for forward secrecy (Epoch ${nextSnap.epoch}).`);
           }
-        },
-        onSignal: (from, sig) => {
-          void webrtcRef.current?.handleSignal(from, sig);
-        },
-        onMeshPacket: (pkt) => handleIncomingMeshPacket(pkt, 'relay-tee'),
-        onBeacon: (beacon) => {
-          if (!verifySignedBeacon(beacon)) return;
-          setPublicBeacons((prev) => {
-            if (prev.some((b) => b.id === beacon.id)) return prev;
-            return [...prev, beacon].slice(-80);
-          });
-          if (activeThreadRef.current !== PUBLIC_MESH_CHANNEL && beacon.from !== activeId.userId) {
-            setPublicUnread((n) => n + 1);
-          }
-        },
-        onBeacons: (beacons) => {
-          const verified = beacons.filter((b) => verifySignedBeacon(b));
-          setPublicBeacons(verified);
-        },
-        onError: (code, error) => {
-          if (code === 'not_found') {
-            setAddError(error);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Commit rejected';
+          if (msg.toLowerCase().includes('removed')) {
+            const snap = JSON.parse(room.snapshot_json()) as RoomSnapshot;
+            setRoomSnapshot(snap);
+            appendSystem('You were removed from this room. Local encryption keys wiped.', 'err');
+            transportRef.current.disconnect();
           } else {
-            setConnDetail(`Relay [${code}]: ${error}`);
+            appendSystem(`Ignored invalid or stale room update: ${msg}`, 'warn');
           }
-        },
-        onWireFrame: pushWireEvent,
-      });
+        }
+      },
+      onRoomMsg: (_rt: string, _fromConnId: string, envelopeObj: Record<string, unknown>) => {
+        const room = roomRef.current;
+        if (!room) return;
+        try {
+          const payloadJson = room.decrypt_envelope_json(JSON.stringify(envelopeObj), Date.now());
+          const payload = JSON.parse(payloadJson) as RoomAppPayload;
+          const senderId = String(envelopeObj.sender_member_id ?? '');
+
+          if (payload.kind === 'delivery_ack') {
+            setMessages((prev) =>
+              prev.map((m) => (m.id === payload.msg_id ? { ...m, delivered: true } : m)),
+            );
+            return;
+          }
+          if (payload.kind === 'rename') {
+            syncRoomSnapshot(room);
+            appendSystem(`A participant changed their name to "${payload.display_name}".`);
+            return;
+          }
+          if (payload.kind === 'text') {
+            if (seenMsgIdsRef.current.has(payload.msg_id)) return;
+            seenMsgIdsRef.current.add(payload.msg_id);
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: payload.msg_id,
+                ts: payload.sent_at_ms || Date.now(),
+                kind: 'in',
+                senderId,
+                senderName: payload.display_name,
+                text: payload.text,
+                attachment: payload.attachment,
+              },
+            ]);
+            // Send encrypted delivery ACK back through the room
+            try {
+              const ackEnvJson = room.encrypt_payload_json(
+                JSON.stringify({ kind: 'delivery_ack', msg_id: payload.msg_id }),
+                Date.now(),
+              );
+              transportRef.current.send({
+                t: 'room_msg',
+                routing_token: room.routing_token(),
+                envelope: JSON.parse(ackEnvJson),
+              });
+            } catch {
+              // ignore ack failure
+            }
+          }
+        } catch (err) {
+          appendSystem(
+            `Rejected tampered or stale message: ${err instanceof Error ? err.message : 'decrypt error'}`,
+            'warn',
+          );
+        }
+      },
+      onRoomExpired: () => {
+        if (roomRef.current) {
+          roomRef.current.leave_and_wipe();
+          syncRoomSnapshot(roomRef.current);
+        }
+        setWaitingAdmission(false);
+        appendSystem('Room expired and purged from relay. Local keys wiped.', 'warn');
+      },
+      onError: (code: string, error: string) => {
+        if (code === 'not_found' || code === 'invalid_invite' || code === 'invite_used' || code === 'expired') {
+          setWaitingAdmission(false);
+          setLandingError(error);
+        }
+        appendSystem(`Connection notice: ${error}`, 'warn');
+      },
+      onWireTap: pushWireTap,
+    }),
+    [appendSystem, pushWireTap, syncRoomSnapshot],
+  );
+
+  // ============================================================================
+  // Primary User Actions: Create Room, Join Room, Approve/Remove, Send, Leave
+  // ============================================================================
+
+  const handleCreateRoom = useCallback(
+    (overrideRelayUrl?: string) => {
+      if (!wasmReady) return;
+      setLandingError(null);
+      setBusy(true);
+      const targetUrl = (overrideRelayUrl ?? relayUrl).trim();
+      try {
+        const room = new WasmRoom(
+          roomNameInput.trim() || 'Private Room',
+          displayNameInput.trim() || undefined,
+          ttlMinutes * 60_000,
+          requireApproval,
+          Date.now(),
+        );
+        const created = JSON.parse(room.take_creation_bundle_json()) as CreatedRoomBundle;
+        roomRef.current = room;
+        setRoomSnapshot(created.snapshot);
+        setRoomSafetyFp(created.room_safety_fingerprint);
+        setLocalFp(room.local_fingerprint());
+        setActiveInviteToken(created.invite_fragment_token);
+        setActiveInviteSingleUse(false);
+        setRelayUrl(targetUrl);
+        setMessages([
+          {
+            id: randomMsgId(),
+            ts: Date.now(),
+            kind: 'sys',
+            level: 'info',
+            text: `Encrypted room "${created.snapshot.room_name}" ready. Share the invite link or QR code to add people.`,
+          },
+        ]);
+
+        transportRef.current.connect(
+          targetUrl,
+          buildTransportHandlers(() => {
+            transportRef.current.send({
+              t: 'create_room',
+              routing_token: created.snapshot.routing_token,
+              expires_at_ms: created.snapshot.expires_at_ms,
+              invite_auth_token: created.invite_auth_token,
+              invite_single_use: created.invite_single_use,
+              invite_expires_at_ms: created.invite_expires_at_ms,
+            });
+          }, targetUrl),
+        );
+      } catch (err) {
+        setLandingError(err instanceof Error ? err.message : 'Failed to create room');
+      } finally {
+        setBusy(false);
+      }
     },
     [
-      upsertContact,
-      initiateHandshakeWithContact,
-      handleIncomingHandshake,
-      handleIncomingEnvelope,
-      handleIncomingMeshPacket,
-      appendContactMessage,
-      pushWireEvent,
+      wasmReady,
+      relayUrl,
+      roomNameInput,
+      displayNameInput,
+      ttlMinutes,
+      requireApproval,
+      buildTransportHandlers,
     ],
   );
 
-  // Gentle peer presence polling while connected (every 12s)
-  useEffect(() => {
-    if (connState !== 'connected') return;
-    const timer = setInterval(() => {
-      relayRef.current.listPeers();
-    }, 12_000);
-    return () => clearInterval(timer);
-  }, [connState]);
-
-  // 1-Click Onboarding: Create Identity & Enter Messenger
-  const enterWithUrl = useCallback(
-    (targetUrl: string) => {
-      const clean = handleInput.trim();
-      if (!isValidUserId(clean)) {
-        setOnboardingError('Handle must be 1-48 chars using letters, numbers, ".", "_", or "-"');
+  const handleJoinRoom = useCallback(
+    (overrideRelayUrl?: string) => {
+      if (!wasmReady) return;
+      const raw = joinInput.trim();
+      if (!raw) {
+        setLandingError('Paste an invite link or room code to join.');
         return;
       }
-      setOnboardingError(null);
-      const old = identityRef.current;
-      const fresh = generateIdentity(clean);
-      destroyIdentity(old);
-      identityRef.current = fresh;
-      setIdentity(fresh);
-      setWsUrl(targetUrl);
-      setCustodyMode('ram-only');
-      setOnboarded(true);
-      connectToRelay(fresh, targetUrl);
+      setLandingError(null);
+      setBusy(true);
+      const targetUrl = (overrideRelayUrl ?? relayUrl).trim();
+      try {
+        const preview = inspectInviteToken(raw);
+        if (preview.expires_at_ms <= Date.now()) {
+          throw new Error('This invitation link has already expired.');
+        }
+        const pending = new WasmPendingJoin(
+          raw,
+          displayNameInput.trim() || undefined,
+          Date.now(),
+        );
+        const bundle = JSON.parse(pending.join_bundle_json()) as PendingJoinBundle;
+        pendingJoinRef.current = pending;
+        setWaitingAdmission(true);
+        setRelayUrl(targetUrl);
+        setMessages([
+          {
+            id: randomMsgId(),
+            ts: Date.now(),
+            kind: 'sys',
+            level: 'info',
+            text: 'Encrypted join request sent. Waiting for room host to establish session keys…',
+          },
+        ]);
+
+        transportRef.current.connect(
+          targetUrl,
+          buildTransportHandlers(() => {
+            transportRef.current.send({
+              t: 'join_request',
+              routing_token: bundle.routing_token,
+              invite_auth_token: bundle.invite_auth_token,
+              sealed_join_blob: bundle.sealed_join_blob,
+            });
+          }, targetUrl),
+        );
+      } catch (err) {
+        setWaitingAdmission(false);
+        setLandingError(err instanceof Error ? err.message : 'Invalid invite link');
+      } finally {
+        setBusy(false);
+      }
     },
-    [handleInput, connectToRelay],
+    [wasmReady, joinInput, relayUrl, displayNameInput, buildTransportHandlers],
   );
 
-  const handleEnterMessenger = useCallback(() => {
-    enterWithUrl(wsUrl.trim());
-  }, [enterWithUrl, wsUrl]);
-
-  const handleEnterLocalMeshDemo = useCallback(() => {
-    enterWithUrl(LOCAL_MESH_URL);
-  }, [enterWithUrl]);
-
-  const handleSwitchToLocalMesh = useCallback(() => {
-    setWsUrl(LOCAL_MESH_URL);
-    connectToRelay(identityRef.current, LOCAL_MESH_URL);
-  }, [connectToRelay]);
-
-  const handleOpenPairedTab = useCallback(() => {
-    const base = typeof window !== 'undefined' ? window.location.href : 'http://localhost:8787';
-    const url = createInviteUrl(createSignedBundle(identityRef.current), base, wsUrl.trim());
-    window.open(url, '_blank', 'noopener');
-  }, [wsUrl]);
-
-  const handleUnlockLocalVaultOnStart = useCallback(async () => {
-    if (!storedLocalVault) return;
-    setUnlockBusy(true);
-    setOnboardingError(null);
-    try {
-      let restored: IdentityKeys;
-      if (storedLocalVault.kind === 'passkey-prf') {
-        restored = await unlockWebAuthnPrfVault(storedLocalVault.vault);
-        setCustodyMode('idb-passkey-prf');
-      } else {
-        restored = await importEncryptedVault(storedLocalVault.vault, unlockPassphrase);
-        setCustodyMode('idb-passphrase');
-      }
-      const old = identityRef.current;
-      destroyIdentity(old);
-      identityRef.current = restored;
-      setIdentity(restored);
-      setHandleInput(restored.userId);
-      setUnlockPassphrase('');
-      setOnboarded(true);
-      connectToRelay(restored, wsUrl.trim());
-    } catch (err) {
-      setOnboardingError(err instanceof Error ? err.message : 'Failed to unlock local vault');
-    } finally {
-      setUnlockBusy(false);
-    }
-  }, [storedLocalVault, unlockPassphrase, wsUrl, connectToRelay]);
-
-  const handleSelectThread = useCallback((threadId: string) => {
-    setActiveThread(threadId);
-    if (threadId === PUBLIC_MESH_CHANNEL) {
-      setPublicUnread(0);
-    } else {
-      setContacts((prev) => {
-        const c = prev[threadId];
-        if (!c || c.unread === 0) return prev;
-        return { ...prev, [threadId]: { ...c, unread: 0 } };
-      });
-    }
-  }, []);
-
-  const handleImportInviteModal = useCallback(() => {
-    try {
-      const parsed = parseInviteInput(addInviteText);
-      if (parsed.bundle.userId === identityRef.current.userId) {
-        setAddError('That invite belongs to your own identity');
-        return;
-      }
-      upsertContact(parsed.bundle, onlinePeers.includes(parsed.bundle.userId), 'relay-tee');
-      setActiveThread(parsed.bundle.userId);
-      setAddInviteText('');
-      setAddError(null);
-      setModal(null);
-      initiateHandshakeWithContact(parsed.bundle, false);
-    } catch (err) {
-      setAddError(err instanceof Error ? err.message : 'Invalid invite link');
-    }
-  }, [addInviteText, onlinePeers, upsertContact, initiateHandshakeWithContact]);
-
-  const handleLookupRelayPeerModal = useCallback(() => {
-    const uid = addPeerIdInput.trim();
-    if (!isValidUserId(uid)) {
-      setAddError('Invalid peer handle');
-      return;
-    }
-    if (uid === identityRef.current.userId) {
-      setAddError('Cannot add yourself as a contact');
-      return;
-    }
-    setAddError(null);
-    if (!relayRef.current.lookupPeer(uid)) {
-      setAddError('Connect to relay first, or paste an invite link');
-    }
-  }, [addPeerIdInput]);
-
-  const handleAttachFile = useCallback((file: File | null | undefined) => {
-    if (!file) return;
-    if (file.size > MAX_ATTACHMENT_BYTES) {
-      setConnDetail(`Attachment exceeds ${formatBytes(MAX_ATTACHMENT_BYTES)} limit`);
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (reader.result instanceof ArrayBuffer) {
-        setPendingAttachment({
-          name: file.name,
-          mime: file.type || 'application/octet-stream',
-          size: file.size,
-          dataB64: toBase64(new Uint8Array(reader.result)),
+  const handleApprovePending = useCallback(
+    (item: PendingApproval) => {
+      const room = roomRef.current;
+      if (!room) return;
+      try {
+        const commitJson = room.admit_member_json(
+          item.keyPackageJson,
+          item.inviteIdHex || undefined,
+          Date.now(),
+        );
+        const commitObj = JSON.parse(commitJson) as Record<string, unknown>;
+        const updated = syncRoomSnapshot(room);
+        transportRef.current.send({
+          t: 'room_commit',
+          routing_token: updated.routing_token,
+          commit: commitObj,
+          terminate: false,
         });
+        setPendingApprovals((prev) => prev.filter((p) => p.memberId !== item.memberId));
+        appendSystem(`Admitted ${item.displayName} (Epoch ${updated.epoch}).`);
+      } catch (err) {
+        appendSystem(err instanceof Error ? err.message : 'Failed to admit participant', 'err');
       }
-    };
-    reader.readAsArrayBuffer(file);
+    },
+    [appendSystem, syncRoomSnapshot],
+  );
+
+  const handleDenyPending = useCallback((memberId: string) => {
+    setPendingApprovals((prev) => prev.filter((p) => p.memberId !== memberId));
   }, []);
+
+  const handleRemoveMember = useCallback(
+    (member: RoomMemberPublic) => {
+      const room = roomRef.current;
+      if (!room) return;
+      try {
+        const commitJson = room.remove_member_json(member.member_id, Date.now());
+        const commitObj = JSON.parse(commitJson) as Record<string, unknown>;
+        const updated = syncRoomSnapshot(room);
+        transportRef.current.send({
+          t: 'room_commit',
+          routing_token: updated.routing_token,
+          commit: commitObj,
+          terminate: false,
+        });
+        appendSystem(
+          `Removed ${member.display_name}. Room cryptographically rekeyed to Epoch ${updated.epoch}.`,
+          'warn',
+        );
+      } catch (err) {
+        appendSystem(err instanceof Error ? err.message : 'Could not remove participant', 'err');
+      }
+    },
+    [appendSystem, syncRoomSnapshot],
+  );
+
+  const handleRekeyRoom = useCallback(() => {
+    const room = roomRef.current;
+    if (!room) return;
+    try {
+      const commitJson = room.rekey_room_json(Date.now());
+      const commitObj = JSON.parse(commitJson) as Record<string, unknown>;
+      const updated = syncRoomSnapshot(room);
+      transportRef.current.send({
+        t: 'room_commit',
+        routing_token: updated.routing_token,
+        commit: commitObj,
+        terminate: false,
+      });
+      appendSystem(`Rotated room encryption keys (Epoch ${updated.epoch}).`);
+    } catch (err) {
+      appendSystem(err instanceof Error ? err.message : 'Rekey failed', 'err');
+    }
+  }, [appendSystem, syncRoomSnapshot]);
+
+  const handleMintInvite = useCallback(
+    (singleUse: boolean) => {
+      const room = roomRef.current;
+      if (!room || !roomSnapshot) return;
+      try {
+        const minted = JSON.parse(
+          room.mint_invite_json(singleUse, Math.min(30 * 60_000, roomSnapshot.expires_at_ms - Date.now()), Date.now()),
+        ) as MintedInvite;
+        setActiveInviteToken(minted.invite_fragment_token);
+        setActiveInviteSingleUse(minted.single_use);
+        transportRef.current.send({
+          t: 'register_invite',
+          routing_token: roomSnapshot.routing_token,
+          invite_auth_token: minted.invite_auth_token,
+          single_use: minted.single_use,
+          expires_at_ms: minted.expires_at_ms,
+        });
+        syncRoomSnapshot(room);
+      } catch (err) {
+        appendSystem(err instanceof Error ? err.message : 'Failed to create invite', 'err');
+      }
+    },
+    [roomSnapshot, appendSystem, syncRoomSnapshot],
+  );
 
   const handleSendMessage = useCallback(() => {
-    const text = draftMessage.trim();
+    const room = roomRef.current;
+    if (!room || !roomSnapshot || roomSnapshot.terminated) return;
+    const text = draft.trim();
     if (!text && !pendingAttachment) return;
 
-    // Case 1: #public-mesh ML-DSA-87 signed broadcast channel
-    if (activeThread === PUBLIC_MESH_CHANNEL) {
-      if (!text) return;
-      try {
-        const beacon = createSignedBeacon(identityRef.current, text);
-        const sent = relayRef.current.sendBeacon(beacon);
-        if (!sent) {
-          // Local echo even if relay offline
-          setPublicBeacons((prev) => [...prev, beacon].slice(-80));
-        }
-        setDraftMessage('');
-      } catch (err) {
-        setConnDetail(err instanceof Error ? err.message : 'Beacon signing failed');
-      }
-      return;
-    }
-
-    // Case 2: Direct E2EE Ratcheted Chat
-    const contact = contactsRef.current[activeThread];
-    if (!contact) return;
-
-    let session = sessionsRef.current.get(activeThread);
-    if (!session) {
-      initiateHandshakeWithContact(contact.bundle, false);
-      session = sessionsRef.current.get(activeThread);
-    }
-    if (!session) return;
+    const me = roomSnapshot.members.find((m) => m.member_id === roomSnapshot.local_member_id);
+    const msgId = randomMsgId();
+    const sentAt = Date.now();
+    const payload: RoomAppPayload = {
+      kind: 'text',
+      msg_id: msgId,
+      text,
+      display_name: me?.display_name ?? 'Me',
+      sent_at_ms: sentAt,
+      ...(pendingAttachment ? { attachment: pendingAttachment } : {}),
+    };
 
     try {
-      const payloadBytes = encodeMessagePayload(text, pendingAttachment ?? undefined);
-      const envelope = encryptRatchetedMessage(session, payloadBytes, myIdHash);
-      setRatchetSnapshots((prev) => ({ ...prev, [activeThread]: session!.getSnapshot() }));
-
-      // Save latest outbound encrypted packet for Sneakernet .cocoon export
-      setSneakernetExportText(
-        exportSneakernetDrop({ format: 'cocoon-drop-v3', kind: 'envelope', envelope }),
+      const envJson = room.encrypt_payload_json(JSON.stringify(payload), sentAt);
+      const envObj = JSON.parse(envJson) as Record<string, unknown>;
+      setSneakernetExport(
+        JSON.stringify({ format: 'cocoon-v4-drop', kind: 'envelope', envelope: envObj }, null, 2),
       );
-
-      let delivery: DeliveryState = 'QUEUED';
-      let transport: TransportKind = contact.transport;
-
-      // 1. Try direct P2P WebRTC DataChannel first (zero relay hop, no VPN!)
-      const sentP2p = webrtcRef.current?.send(activeThread, {
-        t: 'msg',
-        from: identityRef.current.userId,
-        envelope,
+      transportRef.current.send({
+        t: 'room_msg',
+        routing_token: roomSnapshot.routing_token,
+        envelope: envObj,
       });
-
-      if (sentP2p) {
-        delivery = 'P2P DIRECT';
-        transport = 'webrtc-p2p';
-        pushWireEvent({
-          id: nextWireFrameId(),
-          ts: Date.now(),
-          direction: 'tx',
-          transport: 'p2p',
-          type: 'msg',
-          bytes: JSON.stringify(envelope).length,
-          summary: `Direct P2P XChaCha20-Poly1305 (E${envelope.epoch} #${envelope.seq})`,
-          payload: envelope,
-        });
-      } else if (loraBridgeRef.current.isConnected()) {
-        // 2. Or connected USB LoRa TNC radio bridge
-        const packet = meshRouterRef.current.createPacket(
-          activeThread,
-          'envelope',
-          utf8Encode(JSON.stringify({ t: 'msg', from: identityRef.current.userId, envelope })),
-        );
-        void loraBridgeRef.current.sendPayload(utf8Encode(JSON.stringify(packet)));
-        delivery = 'LORA 230B';
-        transport = 'lora-230b';
-      } else if (relayRef.current.sendEnvelope(activeThread, envelope)) {
-        // 3. Fallback seamlessly to Zero-Knowledge Relay (auto-queues if offline)
-        delivery = contact.online ? 'RELAYED' : 'QUEUED';
-        transport = 'relay-tee';
-      } else {
-        delivery = 'QUEUED';
-        transport = 'sneakernet';
-      }
-
-      appendContactMessage(
-        activeThread,
+      seenMsgIdsRef.current.add(msgId);
+      setMessages((prev) => [
+        ...prev,
         {
-          id: `out-${Date.now()}-${envelope.epoch}-${envelope.seq}`,
-          ts: Date.now(),
+          id: msgId,
+          ts: sentAt,
           kind: 'out',
-          from: identityRef.current.userId,
+          senderId: roomSnapshot.local_member_id,
+          senderName: me?.display_name ?? 'You',
           text,
           attachment: pendingAttachment ?? undefined,
-          epoch: envelope.epoch,
-          seq: envelope.seq,
-          delivery,
+          delivered: false,
         },
-        { transport },
-      );
-      setDraftMessage('');
+      ]);
+      setDraft('');
       setPendingAttachment(null);
     } catch (err) {
-      appendContactMessage(activeThread, {
-        id: `sys-${Date.now()}-${Math.random()}`,
-        ts: Date.now(),
-        kind: 'sys',
-        level: 'error',
-        text: `Encryption error: ${err instanceof Error ? err.message : 'failed'}`,
-      });
+      appendSystem(err instanceof Error ? err.message : 'Encryption failed', 'err');
     }
-  }, [
-    draftMessage,
-    pendingAttachment,
-    activeThread,
-    myIdHash,
-    initiateHandshakeWithContact,
-    appendContactMessage,
-    pushWireEvent,
-  ]);
+  }, [draft, pendingAttachment, roomSnapshot, appendSystem]);
 
-  const handleSimulateLoraHop = useCallback(() => {
-    const samplePayload = activeContact
-      ? utf8Encode(
-          JSON.stringify(
-            meshRouterRef.current.createPacket(
-              activeContact.userId,
-              'handshake',
-              utf8Encode(JSON.stringify(myBundle)),
-              { includeRouteTrace: true },
-            ),
-          ),
-        )
-      : utf8Encode(JSON.stringify(myBundle));
-
-    const sim = simulateLoraHop(samplePayload, { shuffle: true, injectCorruptCopy: true });
-    setLastLoraSim(sim);
-    setMeshStatsTick((t) => t + 1);
-    pushWireEvent({
-      id: nextWireFrameId(),
-      ts: Date.now(),
-      direction: 'tx',
-      transport: 'lora',
-      type: 'lora-230b',
-      bytes: sim.totalBytes,
-      summary: `LoRa 230B MTU sim: ${sim.chunkCount} chunks (max ${sim.maxChunkBytes}B, ${sim.corruptedFramesDropped} bad CRC dropped)`,
-      payload: {
-        totalBytes: sim.totalBytes,
-        chunkCount: sim.chunkCount,
-        maxChunkBytes: sim.maxChunkBytes,
-        crcChecksPassed: sim.crcChecksPassed,
-        corruptedFramesDropped: sim.corruptedFramesDropped,
-        airtimeEstimateMs: sim.airtimeEstimateMs,
-      },
-    });
-    if (activeContact) {
-      setContacts((prev) => {
-        const c = prev[activeContact.userId];
-        if (!c) return prev;
-        return {
-          ...prev,
-          [activeContact.userId]: { ...c, transport: 'lora-230b', hopCount: 1 },
-        };
-      });
-    }
-  }, [activeContact, myBundle, pushWireEvent]);
-
-  const handleToggleLoraSerial = useCallback(async () => {
-    if (loraBridgeRef.current.isConnected()) {
-      await loraBridgeRef.current.disconnect();
-      setLoraSerialConnected(false);
-      return;
-    }
+  const handleRenameSelf = useCallback(() => {
+    const room = roomRef.current;
+    if (!room || !roomSnapshot || !renameValue.trim()) return;
     try {
-      await loraBridgeRef.current.connect(
-        (payload, chunks) => {
-          pushWireEvent({
-            id: nextWireFrameId(),
-            ts: Date.now(),
-            direction: 'rx',
-            transport: 'lora',
-            type: 'lora-rx',
-            bytes: payload.length,
-            summary: `Reassembled ${payload.length}B from ${chunks} LoRa 230B serial chunks`,
-            payload: { bytes: payload.length, chunks },
-          });
-          try {
-            const packet = JSON.parse(utf8Decode(payload)) as MeshPacket;
-            handleIncomingMeshPacket(packet, 'lora-serial');
-          } catch {
-            // ignore non-mesh serial payload
-          }
-        },
-        (err) => setConnDetail(`LoRa serial: ${err}`),
-      );
-      setLoraSerialConnected(true);
+      const envJson = room.set_display_name_json(renameValue.trim(), Date.now());
+      syncRoomSnapshot(room);
+      transportRef.current.send({
+        t: 'room_msg',
+        routing_token: roomSnapshot.routing_token,
+        envelope: JSON.parse(envJson),
+      });
+      setRenameValue('');
+      appendSystem('Updated your display name without changing your cryptographic identity.');
     } catch (err) {
-      setConnDetail(err instanceof Error ? err.message : 'USB LoRa Serial connection cancelled');
+      appendSystem(err instanceof Error ? err.message : 'Rename failed', 'err');
     }
-  }, [handleIncomingMeshPacket, pushWireEvent]);
+  }, [renameValue, roomSnapshot, syncRoomSnapshot, appendSystem]);
+
+  const handleLeaveOrEndRoom = useCallback(
+    (terminateForAll: boolean) => {
+      const room = roomRef.current;
+      if (room && roomSnapshot && terminateForAll && roomSnapshot.is_host && !roomSnapshot.terminated) {
+        try {
+          const termJson = room.terminate_room_json(Date.now());
+          transportRef.current.send({
+            t: 'room_commit',
+            routing_token: roomSnapshot.routing_token,
+            commit: JSON.parse(termJson),
+            terminate: true,
+          });
+        } catch {
+          // ignore
+        }
+      } else if (roomSnapshot) {
+        transportRef.current.send({
+          t: 'leave_room',
+          routing_token: roomSnapshot.routing_token,
+        });
+      }
+      transportRef.current.disconnect();
+      if (roomRef.current) {
+        roomRef.current.leave_and_wipe();
+        roomRef.current.free();
+        roomRef.current = null;
+      }
+      if (pendingJoinRef.current) {
+        pendingJoinRef.current.free();
+        pendingJoinRef.current = null;
+      }
+      seenMsgIdsRef.current.clear();
+      setRoomSnapshot(null);
+      setWaitingAdmission(false);
+      setMessages([]);
+      setPendingApprovals([]);
+      setActiveInviteToken('');
+      setInviteModalOpen(false);
+      setMembersOpen(false);
+      setSelectedPeerSafety(null);
+    },
+    [roomSnapshot],
+  );
+
+  const handleAttachFile = useCallback(
+    (file: File | null | undefined) => {
+      if (!file) return;
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        appendSystem(`Attachment exceeds ${formatBytes(MAX_ATTACHMENT_BYTES)} limit.`, 'warn');
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (reader.result instanceof ArrayBuffer) {
+          setPendingAttachment({
+            name: file.name,
+            mime: file.type || 'application/octet-stream',
+            size: file.size,
+            data_b64: bytesToBase64(new Uint8Array(reader.result)),
+          });
+        }
+      };
+      reader.readAsArrayBuffer(file);
+    },
+    [appendSystem],
+  );
 
   const handleCopy = useCallback(async (label: string, value: string) => {
     try {
       await navigator.clipboard.writeText(value);
       setCopiedFlag(label);
-      setTimeout(() => setCopiedFlag((curr) => (curr === label ? null : curr)), 1800);
+      window.setTimeout(() => setCopiedFlag((c) => (c === label ? null : c)), 1800);
     } catch {
-      setConnDetail('Clipboard write blocked by browser');
+      appendSystem('Clipboard access was blocked by the browser.', 'warn');
     }
-  }, []);
+  }, [appendSystem]);
 
-  const handleResetRelayPin = useCallback(() => {
-    pinnedRelayRef.current = null;
-    setPinnedRelay(null);
-    setModal(null);
-    connectToRelay(identityRef.current, wsUrl.trim(), null);
-  }, [wsUrl, connectToRelay]);
+  const handleOpenPairedTab = useCallback(() => {
+    if (!inviteUrl) return;
+    window.open(inviteUrl, '_blank', 'noopener,noreferrer');
+  }, [inviteUrl]);
 
-  // Vault / Custody handlers
-  const handleSaveLocalPassphraseVault = useCallback(async () => {
-    setVaultBusy(true);
-    setVaultStatus(null);
+  const handleSimulateLora = useCallback(() => {
+    const sample = new TextEncoder().encode(
+      sneakernetExport || JSON.stringify(roomSnapshot ?? { demo: 'cocoon-v4-lora-payload' }).repeat(4),
+    );
     try {
-      const vault = await exportEncryptedVault(identityRef.current, vaultPassphrase);
-      const record: StoredLocalVault = {
-        kind: 'passphrase',
-        savedAt: Date.now(),
-        userIdHint: identityRef.current.userId,
-        vault,
-      };
-      await saveVaultToIndexedDb(record);
-      setStoredLocalVault(record);
-      setCustodyMode('idb-passphrase');
-      setVaultPassphrase('');
-      setVaultStatus({
-        kind: 'ok',
-        msg: 'Encrypted vault saved to IndexedDB (PBKDF2-SHA-384 200k + AES-256-GCM). Zero raw keys in localStorage.',
-      });
+      setLastLoraSim(simulateLoraHopWasm(sample));
     } catch (err) {
-      setVaultStatus({ kind: 'err', msg: err instanceof Error ? err.message : 'Failed to save vault' });
-    } finally {
-      setVaultBusy(false);
+      appendSystem(err instanceof Error ? err.message : 'LoRa simulation failed', 'err');
     }
-  }, [vaultPassphrase]);
+  }, [sneakernetExport, roomSnapshot, appendSystem]);
 
-  const handleSaveLocalPasskeyVault = useCallback(async () => {
-    setVaultBusy(true);
-    setVaultStatus(null);
+  const handleToggleLoraSerial = useCallback(async () => {
+    if (loraPortRef.current) {
+      try {
+        await loraPortRef.current.close();
+      } catch {
+        // ignore
+      }
+      loraPortRef.current = null;
+      loraCodecRef.current?.free();
+      loraCodecRef.current = null;
+      setLoraSerialConnected(false);
+      return;
+    }
     try {
-      const prfVault = await createWebAuthnPrfVault(identityRef.current);
-      const record: StoredLocalVault = {
-        kind: 'passkey-prf',
-        savedAt: Date.now(),
-        userIdHint: identityRef.current.userId,
-        vault: prfVault,
-      };
-      await saveVaultToIndexedDb(record);
-      setStoredLocalVault(record);
-      setCustodyMode('idb-passkey-prf');
-      setVaultStatus({
-        kind: 'ok',
-        msg: 'Hardware-bound WebAuthn Passkey PRF vault saved to IndexedDB.',
-      });
+      const serial = (navigator as unknown as { serial?: { requestPort: () => Promise<SerialPortLike> } }).serial;
+      if (!serial) return;
+      const port = await serial.requestPort();
+      await port.open({ baudRate: 115200 });
+      loraPortRef.current = port;
+      loraCodecRef.current = new WasmLoraBridgeCodec();
+      setLoraSerialConnected(true);
+      if (sneakernetExport && port.writable) {
+        const frames = chunkLoraSlipWasm(new TextEncoder().encode(sneakernetExport));
+        const writer = port.writable.getWriter();
+        try {
+          for (const f of frames) await writer.write(f);
+        } finally {
+          writer.releaseLock();
+        }
+      }
     } catch (err) {
-      setVaultStatus({ kind: 'err', msg: err instanceof Error ? err.message : 'Passkey PRF failed' });
-    } finally {
-      setVaultBusy(false);
+      appendSystem(err instanceof Error ? err.message : 'USB LoRa Serial cancelled', 'warn');
     }
-  }, []);
+  }, [sneakernetExport, appendSystem]);
 
-  const handleClearLocalVault = useCallback(async () => {
-    setVaultBusy(true);
-    try {
-      await clearVaultFromIndexedDb();
-      setStoredLocalVault(null);
-      setCustodyMode('ram-only');
-      setVaultStatus({ kind: 'ok', msg: 'IndexedDB encrypted vault wiped. Returned to RAM-Only mode.' });
-    } finally {
-      setVaultBusy(false);
-    }
-  }, []);
-
-  const handleExportVaultFile = useCallback(async () => {
-    setVaultBusy(true);
-    setVaultStatus(null);
-    try {
-      const vault = await exportEncryptedVault(identityRef.current, vaultPassphrase);
-      const blob = new Blob([JSON.stringify(vault, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${identityRef.current.userId}.cocoon-v2.vault.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-      setVaultPassphrase('');
-      setVaultStatus({ kind: 'ok', msg: 'Encrypted .vault.json exported (PBKDF2-SHA-384 + AES-256-GCM).' });
-    } catch (err) {
-      setVaultStatus({ kind: 'err', msg: err instanceof Error ? err.message : 'Export failed' });
-    } finally {
-      setVaultBusy(false);
-    }
-  }, [vaultPassphrase]);
-
-  const handleImportVaultFile = useCallback(async () => {
-    setVaultBusy(true);
-    setVaultStatus(null);
-    try {
-      const parsed = JSON.parse(vaultImportText) as EncryptedVault;
-      const restored = await importEncryptedVault(parsed, vaultPassphrase);
-      relayRef.current.disconnect();
-      for (const s of sessionsRef.current.values()) s.destroy();
-      sessionsRef.current.clear();
-      setRatchetSnapshots({});
-      destroyIdentity(identityRef.current);
-      identityRef.current = restored;
-      setIdentity(restored);
-      setVaultPassphrase('');
-      setVaultImportText('');
-      setModal(null);
-      connectToRelay(restored, wsUrl.trim());
-    } catch (err) {
-      setVaultStatus({ kind: 'err', msg: err instanceof Error ? err.message : 'Import failed' });
-    } finally {
-      setVaultBusy(false);
-    }
-  }, [vaultImportText, vaultPassphrase, wsUrl, connectToRelay]);
-
-  const handleImportSneakernetDrop = useCallback(() => {
-    setSneakernetStatus(null);
-    try {
-      const drop = parseSneakernetDrop(sneakernetImportText);
-      if (drop.kind === 'invite') {
-        upsertContact(drop.bundle, false, 'sneakernet');
-        setActiveThread(drop.bundle.userId);
-        setSneakernetStatus({ kind: 'ok', msg: `Verified offline invite for @${drop.bundle.userId}` });
-      } else if (drop.kind === 'handshake') {
-        handleIncomingHandshake(drop.handshake.from, drop.handshake, 'sneakernet', false, 0);
-        setActiveThread(drop.handshake.from);
+  const handleImportSneakernet = useCallback(
+    (raw: string) => {
+      setSneakernetStatus(null);
+      try {
+        const parsed = JSON.parse(raw.trim()) as {
+          format?: string;
+          kind?: string;
+          commit?: Record<string, unknown>;
+          envelope?: Record<string, unknown>;
+        };
+        if (parsed.format !== 'cocoon-v4-drop') {
+          throw new Error('Expected cocoon-v4-drop JSON packet');
+        }
+        if (parsed.kind === 'commit' && parsed.commit && roomRef.current) {
+          roomRef.current.apply_commit_json(JSON.stringify(parsed.commit), Date.now());
+          syncRoomSnapshot(roomRef.current);
+          setSneakernetStatus({ kind: 'ok', text: 'Applied offline signed room commit.' });
+        } else if (parsed.kind === 'envelope' && parsed.envelope && roomRef.current) {
+          const ptJson = roomRef.current.decrypt_envelope_json(JSON.stringify(parsed.envelope), Date.now());
+          const payload = JSON.parse(ptJson) as RoomAppPayload;
+          if (payload.kind === 'text') {
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: payload.msg_id,
+                ts: payload.sent_at_ms || Date.now(),
+                kind: 'in',
+                senderName: `${payload.display_name} (offline)`,
+                text: payload.text,
+                attachment: payload.attachment,
+              },
+            ]);
+          }
+          setSneakernetStatus({ kind: 'ok', text: 'Decrypted offline envelope.' });
+        } else {
+          throw new Error('Join or create a room before importing this offline packet.');
+        }
+      } catch (err) {
         setSneakernetStatus({
-          kind: 'ok',
-          msg: `Accepted offline Epoch ${drop.handshake.epoch} handshake from @${drop.handshake.from}`,
-        });
-      } else if (drop.kind === 'envelope') {
-        handleIncomingEnvelope(drop.envelope.from, drop.envelope, 'sneakernet', false, 0);
-        setActiveThread(drop.envelope.from);
-        setSneakernetStatus({
-          kind: 'ok',
-          msg: `Decrypted offline envelope #${drop.envelope.seq} from @${drop.envelope.from}`,
+          kind: 'err',
+          text: err instanceof Error ? err.message : 'Failed to import offline packet',
         });
       }
-      setSneakernetImportText('');
-    } catch (err) {
-      setSneakernetStatus({
-        kind: 'err',
-        msg: err instanceof Error ? err.message : 'Failed to process .cocoon packet',
-      });
-    }
-  }, [sneakernetImportText, upsertContact, handleIncomingHandshake, handleIncomingEnvelope]);
-
-  const handleDownloadSneakernetDrop = useCallback(() => {
-    if (!sneakernetExportText) return;
-    const blob = new Blob([sneakernetExportText], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `packet-${Date.now()}.cocoon`;
-    a.click();
-    URL.revokeObjectURL(url);
-  }, [sneakernetExportText]);
-
-  const filteredContacts = useMemo(() => {
-    const q = contactSearch.trim().toLowerCase();
-    return Object.values(contacts)
-      .filter((c) => !q || c.userId.toLowerCase().includes(q))
-      .sort((a, b) => b.lastTs - a.lastTs);
-  }, [contacts, contactSearch]);
+    },
+    [syncRoomSnapshot],
+  );
 
   // ============================================================================
-  // 1-Click Onboarding View (Chiral Library v2)
+  // Landing View: Create or Join an Encrypted Disposable Room in 1–2 Clicks
   // ============================================================================
-  if (!onboarded) {
+  if (!roomSnapshot && !waitingAdmission) {
     return (
-      <div className="onboard-shell">
-        <div className="onboard-card reticle-host">
-          <Reticle />
-          <div className="onboard-brand">
-            <span className="brand-mark">
+      <main className="landing-shell">
+        <div className="landing-card">
+          <header className="brand-header">
+            <span className="brand-icon" aria-hidden="true">
               <CocoonArchMark size={24} />
             </span>
             <div>
-              <div className="brand-title">COCOON</div>
-              <div className="onboard-sub">v3 · POST-QUANTUM MESH + TEE + E2EE · ZERO VPN</div>
+              <h1 className="brand-name">COCOON</h1>
+              <p className="brand-tagline">Disposable encrypted rooms. No accounts. Leaves no trace.</p>
             </div>
-          </div>
+          </header>
 
-          {initialInvite && (
-            <div className="notice ok">
-              <ShieldCheckIcon size={16} />
-              <div>
-                <strong>1-Click Verified Invite from @{initialInvite.bundle.userId}</strong>
-                <div className="muted">
-                  ML-DSA-87 signature verified. Choose a handle below to establish an X25519 + ML-KEM-1024 chat immediately.
-                </div>
-              </div>
+          {wasmError && (
+            <div className="callout err" role="alert">
+              <AlertIcon size={15} />
+              <span>{wasmError}</span>
             </div>
           )}
 
-          <div className="field">
-            <label htmlFor="onboard-handle">Choose Your Display Handle</label>
-            <input
-              id="onboard-handle"
-              type="text"
-              className="mono"
-              value={handleInput}
-              onChange={(e) => setHandleInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') handleEnterMessenger();
-              }}
-              placeholder="alice"
-              autoFocus
-            />
-          </div>
+          {initialFragmentInvite && (
+            <div className="callout ok">
+              <ShieldCheckIcon size={15} />
+              <span>
+                Encrypted room invitation loaded from link and scrubbed from browser history.
+              </span>
+            </div>
+          )}
 
-          <div className="cta-pad" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div className="segmented" role="tablist" aria-label="Room action">
             <button
-              className="btn chip on reticle-host"
-              style={{ width: '100%', padding: '11px 16px', fontSize: 13.5 }}
-              onClick={handleEnterMessenger}
+              type="button"
+              role="tab"
+              aria-selected={landingTab === 'create'}
+              className={`seg-btn ${landingTab === 'create' ? 'active' : ''}`}
+              onClick={() => {
+                setLandingTab('create');
+                setLandingError(null);
+              }}
             >
-              <Reticle />
-              <LockIcon size={14} />
-              {initialInvite
-                ? `Enter & Connect to @${initialInvite.bundle.userId}`
-                : wsUrl.trim() === LOCAL_MESH_URL
-                  ? 'Enter Instant Browser Mesh (Zero Server)'
-                  : 'Enter COCOON (RAM-Only Identity)'}
+              <PlusIcon size={14} /> Create Room
             </button>
-
-            {wsUrl.trim() !== LOCAL_MESH_URL && !initialInvite && (
-              <button
-                className="btn"
-                style={{ width: '100%', padding: '9px 14px', fontSize: 12.5 }}
-                onClick={handleEnterLocalMeshDemo}
-                title="Run 100% real ML-KEM-1024 + ML-DSA-87 chat across browser tabs with zero relay server"
-              >
-                <RadioIcon size={13} />
-                Try Instant Demo Without Running a Server
-              </button>
-            )}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={landingTab === 'join'}
+              className={`seg-btn ${landingTab === 'join' ? 'active' : ''}`}
+              onClick={() => {
+                setLandingTab('join');
+                setLandingError(null);
+              }}
+            >
+              <ShareLinkIcon size={14} /> Join Room
+            </button>
           </div>
 
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11.5 }}>
-            <span className="muted mono-sm">
-              Transport: {wsUrl.trim() === LOCAL_MESH_URL ? 'Zero-Server Browser Mesh' : wsUrl.trim()}
+          {landingTab === 'create' ? (
+            <form
+              className="stack"
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleCreateRoom();
+              }}
+            >
+              <div className="field">
+                <label htmlFor="room-name">Room name</label>
+                <input
+                  id="room-name"
+                  type="text"
+                  maxLength={48}
+                  value={roomNameInput}
+                  onChange={(e) => setRoomNameInput(e.target.value)}
+                  placeholder="Private Room"
+                />
+              </div>
+
+              <div className="field-row">
+                <div className="field">
+                  <label htmlFor="creator-name">Your name (optional)</label>
+                  <input
+                    id="creator-name"
+                    type="text"
+                    maxLength={48}
+                    value={displayNameInput}
+                    onChange={(e) => setDisplayNameInput(e.target.value)}
+                    placeholder="Auto-generated anonymous name"
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="room-ttl">Room expires after</label>
+                  <select
+                    id="room-ttl"
+                    value={ttlMinutes}
+                    onChange={(e) => setTtlMinutes(Number(e.target.value))}
+                  >
+                    <option value={15}>15 minutes</option>
+                    <option value={60}>1 hour</option>
+                    <option value={360}>6 hours</option>
+                    <option value={1440}>24 hours</option>
+                  </select>
+                </div>
+              </div>
+
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={requireApproval}
+                  onChange={(e) => setRequireApproval(e.target.checked)}
+                />
+                <span>Require my approval before invited participants enter</span>
+              </label>
+
+              <button
+                type="submit"
+                className="btn btn-primary btn-lg"
+                disabled={!wasmReady || busy}
+              >
+                <LockIcon size={15} />
+                {!wasmReady ? 'Loading Rust/WASM Engine…' : 'Create Encrypted Room'}
+              </button>
+
+              {relayUrl !== LOCAL_MESH_URL && (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={!wasmReady || busy}
+                  onClick={() => handleCreateRoom(LOCAL_MESH_URL)}
+                >
+                  <RadioIcon size={14} /> Try Offline Multi-Tab Demo (Zero Server)
+                </button>
+              )}
+            </form>
+          ) : (
+            <form
+              className="stack"
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleJoinRoom();
+              }}
+            >
+              <div className="field">
+                <label htmlFor="invite-input">Invite link or room code</label>
+                <textarea
+                  id="invite-input"
+                  rows={3}
+                  className="mono-input"
+                  value={joinInput}
+                  onChange={(e) => setJoinInput(e.target.value)}
+                  placeholder="Paste https://…/#room=… or compact room code"
+                  autoFocus
+                />
+              </div>
+
+              <div className="field">
+                <label htmlFor="joiner-name">Your name (optional)</label>
+                <input
+                  id="joiner-name"
+                  type="text"
+                  maxLength={48}
+                  value={displayNameInput}
+                  onChange={(e) => setDisplayNameInput(e.target.value)}
+                  placeholder="Auto-generated anonymous name"
+                />
+              </div>
+
+              <button
+                type="submit"
+                className="btn btn-primary btn-lg"
+                disabled={!wasmReady || busy || !joinInput.trim()}
+              >
+                <LockIcon size={15} />
+                {!wasmReady ? 'Loading Rust/WASM Engine…' : 'Join Encrypted Room'}
+              </button>
+            </form>
+          )}
+
+          {landingError && (
+            <div className="callout err" role="alert">
+              <AlertIcon size={14} />
+              <span>{landingError}</span>
+            </div>
+          )}
+
+          <div className="conn-footer">
+            <span className="muted-text">
+              Relay: <code>{relayUrl === LOCAL_MESH_URL ? 'Local Browser Mesh' : relayUrl}</code>
             </span>
             <button
               type="button"
-              className="btn"
-              style={{ padding: '3px 8px', fontSize: 11 }}
-              onClick={() => setShowRelayConfig((v) => !v)}
+              className="link-btn"
+              onClick={() => setShowConnectionConfig((v) => !v)}
             >
-              {showRelayConfig ? 'Hide Relay' : 'Change Relay'}
+              {showConnectionConfig ? 'Hide settings' : 'Connection'}
             </button>
           </div>
 
-          {showRelayConfig && (
+          {showConnectionConfig && (
             <div className="field">
-              <label htmlFor="onboard-relay">Relay Endpoint (or local://browser-mesh for zero-server)</label>
+              <label htmlFor="relay-url">Relay WebSocket URL (or local://browser-mesh)</label>
               <input
-                id="onboard-relay"
+                id="relay-url"
                 type="text"
-                className="mono"
-                value={wsUrl}
-                onChange={(e) => setWsUrl(e.target.value)}
+                className="mono-input"
+                value={relayUrl}
+                onChange={(e) => setRelayUrl(e.target.value)}
               />
             </div>
           )}
 
-          {storedLocalVault && (
-            <div className="onboard-unlock">
-              <div className="divider-label">OR UNLOCK SAVED LOCAL VAULT (@{storedLocalVault.userIdHint})</div>
-              {storedLocalVault.kind === 'passphrase' && (
-                <input
-                  type="password"
-                  value={unlockPassphrase}
-                  onChange={(e) => setUnlockPassphrase(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') void handleUnlockLocalVaultOnStart();
-                  }}
-                  placeholder="Enter vault passphrase..."
-                />
-              )}
-              <button
-                className="btn"
-                disabled={unlockBusy}
-                onClick={() => void handleUnlockLocalVaultOnStart()}
-              >
-                <KeyIcon size={14} />
-                {storedLocalVault.kind === 'passkey-prf'
-                  ? `Unlock @${storedLocalVault.userIdHint} with Passkey PRF`
-                  : `Unlock @${storedLocalVault.userIdHint} from IndexedDB`}
-              </button>
-            </div>
-          )}
-
-          {onboardingError && (
-            <div className="notice err">
-              <AlertIcon size={14} />
-              <span>{onboardingError}</span>
-            </div>
-          )}
-
-          <div className="onboard-foot">
-            <span>X25519 + ML-KEM-1024</span>
-            <span>ML-DSA-87</span>
-            <span>XChaCha20-Poly1305</span>
-            <span>NO LOCALSTORAGE KEYS</span>
-          </div>
+          <footer className="trust-strip">
+            <span>End-to-End Post-Quantum</span>
+            <span>Rust + WebAssembly</span>
+            <span>IP Hidden (Relay-Only)</span>
+            <span>RAM-Only Keys</span>
+          </footer>
         </div>
-      </div>
+      </main>
     );
   }
 
   // ============================================================================
-  // Main 3-Column Daily-Usable Messenger Shell
+  // Active Disposable Encrypted Room View
   // ============================================================================
-  const activeRatchet = activeContact ? ratchetSnapshots[activeContact.userId] ?? null : null;
-  const activeWebRtc = activeContact ? webrtcStates[activeContact.userId] ?? 'idle' : 'idle';
-  const meshStats = meshRouterRef.current.getStats();
-  void meshStatsTick;
-
-  const isLocalMesh = wsUrl.trim() === LOCAL_MESH_URL;
-
-  const teeBadgeClass = isLocalMesh
-    ? 'tee-btn dev'
-    : attestation?.pinMismatch
-      ? 'tee-btn mismatch'
-      : attestation?.valid && attestation.mode === 'HARDWARE_TEE'
-        ? 'tee-btn hw'
-        : attestation?.valid
-          ? 'tee-btn dev'
-          : 'tee-btn';
-
-  const teeBadgeLabel = isLocalMesh
-    ? 'ZERO-SERVER MESH'
-    : attestation?.pinMismatch
-      ? 'TEE KEY MISMATCH'
-      : attestation?.valid && attestation.mode === 'HARDWARE_TEE'
-        ? 'TEE ATTESTED'
-        : attestation?.valid
-          ? 'LOCAL DEV QUOTE'
-          : 'TEE PENDING';
+  const countdown = roomSnapshot ? formatCountdown(roomSnapshot.expires_at_ms, nowMs) : '…';
+  const expiredOrEnded = Boolean(roomSnapshot?.terminated);
+  const localMember = roomSnapshot?.members.find((m) => m.member_id === roomSnapshot.local_member_id);
 
   return (
-    <div className="app-shell">
-      {/* Architectural Topbar */}
-      <header className="telemetry-bar">
-        <div className="brand-group">
-          <span className="brand-mark">
-            <CocoonArchMark size={20} />
+    <div className="room-shell">
+      <header className="topbar">
+        <div className="topbar-left">
+          <span className="brand-icon-sm" aria-hidden="true">
+            <CocoonArchMark size={18} />
           </span>
-          <span className="brand-title">COCOON</span>
-          <span className="brand-version">v3</span>
-          <span className="handle-chip" title={`ML-DSA-87 Fingerprint: ${myFingerprint}`}>
-            @{identity.userId}
-          </span>
+          <div className="room-heading">
+            <strong>{roomSnapshot ? roomSnapshot.room_name : 'Joining Encrypted Room…'}</strong>
+            <div className="status-row">
+              <span className={`status-pill ${expiredOrEnded ? 'err' : 'ok'}`}>
+                <LockIcon size={11} />
+                {expiredOrEnded ? 'Room Ended' : 'Encrypted'}
+              </span>
+              {roomSnapshot && (
+                <span className="status-pill muted" title="Room auto-expiration countdown">
+                  Expires in {countdown}
+                </span>
+              )}
+              <span className="status-pill muted" title={connDetail}>
+                {connState === 'connected'
+                  ? transportKind === 'local-mesh'
+                    ? 'Local Mesh'
+                    : 'Connected'
+                  : connDetail}
+              </span>
+            </div>
+          </div>
         </div>
 
-        <div className="telemetry-metrics">
-          <button
-            className={teeBadgeClass}
-            onClick={() => setModal('tee-inspector')}
-            title="Inspect Relay TEE Attestation Quote (ML-DSA-87 + PCR0/MRTD)"
-          >
-            <CpuIcon size={13} />
-            <strong>{teeBadgeLabel}</strong>
-          </button>
-
-          <div className="telemetry-chip" title={connDetail}>
-            <span className={`dot-live ${connState}`} aria-hidden="true" />
-            <strong>{connState.toUpperCase()}</strong>
-          </div>
-
-          {connState === 'error' && !isLocalMesh && (
+        <div className="topbar-actions">
+          {roomSnapshot && (
             <button
-              className="btn chip on"
-              style={{ padding: '5px 10px', fontSize: 11.5 }}
-              onClick={handleSwitchToLocalMesh}
-              title="No local relay detected — switch to zero-server Browser Mesh across tabs"
+              type="button"
+              className="btn"
+              onClick={() => setMembersOpen((v) => !v)}
+              aria-expanded={membersOpen}
             >
-              <RadioIcon size={12} />
-              Use Browser Mesh
+              People ({roomSnapshot.members.length} · {onlineSlots} live)
             </button>
           )}
-
+          {roomSnapshot?.is_host && !expiredOrEnded && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setInviteModalOpen(true)}
+            >
+              <ShareLinkIcon size={14} /> Invite
+            </button>
+          )}
           <button
-            className="btn chip on"
-            style={{ padding: '5px 11px', fontSize: 12 }}
-            onClick={() => setModal('share-invite')}
-            title="Share 1-Click Signed Invite Link & QR Code"
-          >
-            <ShareLinkIcon size={13} />
-            Share Invite
-          </button>
-
-          <button
-            className={`btn ${inspectorOpen ? 'inspector-toggle-on' : ''}`}
-            style={{ padding: '5px 10px', fontSize: 12 }}
+            type="button"
+            className={`btn ${inspectorOpen ? 'active' : ''}`}
             onClick={() => setInspectorOpen((v) => !v)}
-            title="Toggle Mesh Route, PQC Telemetry, Safety Number & Wire Inspector"
+            aria-expanded={inspectorOpen}
+            title="Inspect encryption, relay attestation, LoRa 230B, and wire frames"
           >
-            <SlidersIcon size={13} />
-            Inspector
+            <SlidersIcon size={14} /> Inspector
           </button>
-        </div>
-
-        <div className="topbar-hairline" aria-hidden="true">
-          <span className="nub-l" />
-          <span className="nub-r" />
+          <button
+            type="button"
+            className="btn btn-danger"
+            onClick={() => handleLeaveOrEndRoom(Boolean(roomSnapshot?.is_host))}
+          >
+            {roomSnapshot?.is_host && !expiredOrEnded ? 'End Room' : 'Leave'}
+          </button>
         </div>
       </header>
 
-      {/* Responsive 3-Column Messenger Body */}
-      <div className={`messenger-grid ${inspectorOpen ? 'with-inspector' : ''}`}>
-        {/* Column 1: Contacts & Mesh Channels Rail */}
-        <aside className="contacts-rail">
-          <div className="rail-controls">
-            <div className="search-wrap">
-              <SearchIcon size={14} />
-              <input
-                type="text"
-                value={contactSearch}
-                onChange={(e) => setContactSearch(e.target.value)}
-                placeholder="Search contacts..."
-                aria-label="Search contacts"
-              />
-            </div>
-            <button
-              className="btn chip on"
-              style={{ padding: '7px 10px' }}
-              onClick={() => {
-                setAddError(null);
-                setModal('add-contact');
-              }}
-              title="Add Contact via Invite Link or Relay Lookup"
-            >
-              <PlusIcon size={14} />
-            </button>
-          </div>
-
-          <div className="rail-scroll">
-            <div className="rail-section-label">MESH CHANNELS</div>
-            <button
-              className={`contact-row ${activeThread === PUBLIC_MESH_CHANNEL ? 'active' : ''}`}
-              onClick={() => handleSelectThread(PUBLIC_MESH_CHANNEL)}
-            >
-              <div className="contact-row-top">
-                <span className="contact-name">
-                  <HashIcon size={13} /> public-mesh
-                </span>
-                {publicUnread > 0 && <span className="unread-badge">{publicUnread}</span>}
-              </div>
-              <div className="contact-row-sub">
-                <span>ML-DSA-87 signed beacons</span>
-                <span className="transport-pill mesh-gossip">BROADCAST</span>
-              </div>
-            </button>
-
-            <div className="rail-section-label">
-              DIRECT CHATS ({filteredContacts.length})
-            </div>
-
-            {filteredContacts.length === 0 ? (
-              <div className="rail-empty">
-                <p>No direct contacts yet. Open a paired tab to test live E2EE in one click:</p>
-                <div className="btn-row" style={{ flexWrap: 'wrap' }}>
-                  <button
-                    className="btn chip on"
-                    style={{ fontSize: 11.5, width: '100%' }}
-                    onClick={handleOpenPairedTab}
-                    title="Opens a second tab pre-loaded with your signed ML-DSA-87 invite link"
-                  >
-                    <PlusIcon size={12} /> Open Paired 2nd Tab
-                  </button>
-                  <button
-                    className="btn"
-                    style={{ fontSize: 11.5 }}
-                    onClick={() => setModal('share-invite')}
-                  >
-                    <ShareLinkIcon size={12} /> Share Link
-                  </button>
-                  <button
-                    className="btn"
-                    style={{ fontSize: 11.5 }}
-                    onClick={() => setModal('add-contact')}
-                  >
-                    <PlusIcon size={12} /> Add Peer
-                  </button>
-                </div>
-              </div>
-            ) : (
-              filteredContacts.map((c) => (
-                <button
-                  key={c.userId}
-                  className={`contact-row ${activeThread === c.userId ? 'active' : ''}`}
-                  onClick={() => handleSelectThread(c.userId)}
-                >
-                  <div className="contact-row-top">
-                    <span className="contact-name">
-                      <span className={`dot-live ${c.online ? 'connected' : ''}`} />
-                      @{c.userId}
-                    </span>
-                    {c.unread > 0 && <span className="unread-badge">{c.unread}</span>}
-                  </div>
-                  <div className="contact-row-sub">
-                    <span className="contact-preview">{c.lastPreview}</span>
-                    <span className={`transport-pill ${c.transport}`}>
-                      {transportBadgeText(c.transport, c.hopCount)}
-                    </span>
-                  </div>
-                </button>
-              ))
-            )}
-
-            {onlinePeers.filter((p) => !contacts[p]).length > 0 && (
-              <>
-                <div className="rail-section-label">DISCOVERED ON RELAY</div>
-                <div className="peer-pills" style={{ padding: '4px 12px 10px' }}>
-                  {onlinePeers
-                    .filter((p) => !contacts[p])
-                    .map((peerId) => (
-                      <button
-                        key={peerId}
-                        className="peer-pill"
-                        onClick={() => relayRef.current.lookupPeer(peerId)}
-                        title={`Add @${peerId} and verify ML-DSA-87 bundle`}
-                      >
-                        + @{peerId}
-                      </button>
-                    ))}
-                </div>
-              </>
-            )}
-          </div>
-
-          <div className="rail-footer">
-            <button
-              className="btn"
-              style={{ flex: 1, fontSize: 11.5 }}
-              onClick={() => {
-                setVaultStatus(null);
-                setModal('custody');
-              }}
-              title="Manage RAM-Only / IndexedDB Passkey PRF / Encrypted Vault"
-            >
-              <KeyIcon size={13} />
-              {custodyMode === 'ram-only' ? 'RAM-Only' : 'Vault Saved'}
-            </button>
-            <button
-              className="btn"
-              style={{ flex: 1, fontSize: 11.5 }}
-              onClick={() => {
-                setSneakernetStatus(null);
-                setModal('sneakernet');
-              }}
-              title="Export or import offline .cocoon encrypted packet drops"
-            >
-              <PackageIcon size={13} /> Sneakernet
-            </button>
-          </div>
-        </aside>
-
-        {/* Column 2: Clean Chat Thread */}
-        <main
-          className={`chat-stage ${dragActive ? 'drag-over' : ''}`}
-          onDragOver={(e) => {
-            if (activeThread === PUBLIC_MESH_CHANNEL) return;
-            e.preventDefault();
-            setDragActive(true);
-          }}
-          onDragLeave={() => setDragActive(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setDragActive(false);
-            if (activeThread === PUBLIC_MESH_CHANNEL) return;
-            handleAttachFile(e.dataTransfer.files?.[0]);
-          }}
-        >
-          {/* Thread Header */}
-          <div className="session-header">
-            {activeThread === PUBLIC_MESH_CHANNEL ? (
-              <div className="session-peer">
-                <span className="session-peer-name">
-                  <HashIcon size={14} /> public-mesh
-                </span>
-                <span className="badge azure">ML-DSA-87 SIGNED BEACONS</span>
-                <span className="muted" style={{ fontSize: 12 }}>
-                  {onlinePeers.length + (connState === 'connected' ? 1 : 0)} node(s) on mesh
-                </span>
-              </div>
-            ) : activeContact ? (
-              <>
-                <div className="session-peer">
-                  <span className={`dot-live ${activeContact.online ? 'connected' : ''}`} />
-                  <span className="session-peer-name">@{activeContact.userId}</span>
-                  <span className={`transport-pill ${activeContact.transport}`}>
-                    {transportBadgeText(activeContact.transport, activeContact.hopCount)}
+      <div className="workspace-body">
+        <section className="chat-column" aria-label="Encrypted room conversation">
+          {pendingApprovals.length > 0 && (
+            <div className="approval-banner" role="region" aria-label="Pending participant approvals">
+              {pendingApprovals.map((p) => (
+                <div key={p.memberId} className="approval-item">
+                  <span>
+                    <strong>{p.displayName}</strong> wants to join this room
                   </span>
-                  <button
-                    className={`badge ${isActiveSafetyVerified ? 'verified' : 'unverified'}`}
-                    style={{ cursor: 'pointer' }}
-                    onClick={() => setModal('safety-qr')}
-                    title="View 12x5-digit Safety Number & QR"
-                  >
-                    {isActiveSafetyVerified ? 'SAFETY VERIFIED' : 'VERIFY SAFETY #'}
-                  </button>
+                  <div className="btn-group">
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => handleApprovePending(p)}
+                    >
+                      Approve
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={() => handleDenyPending(p.memberId)}
+                    >
+                      Deny
+                    </button>
+                  </div>
                 </div>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <button
-                    className="btn"
-                    style={{ padding: '5px 10px', fontSize: 11.5 }}
-                    disabled={connState !== 'connected'}
-                    onClick={() => void webrtcRef.current?.connectPeer(activeContact.userId)}
-                    title="Establish direct P2P WebRTC DataChannel (no VPN)"
-                  >
-                    <RadioIcon size={12} />
-                    {activeWebRtc === 'connected' ? 'P2P Linked' : 'Dial P2P'}
-                  </button>
-                </div>
-              </>
-            ) : null}
-          </div>
-
-          {dragActive && (
-            <div className="drop-overlay">
-              <div className="drop-box reticle-host">
-                <Reticle />
-                <PaperclipIcon size={22} />
-                <span>Drop image or file to encrypt client-side with XChaCha20-Poly1305</span>
-              </div>
+              ))}
             </div>
           )}
 
-          {/* Message Stream */}
-          <div className="message-stream">
-            {activeThread === PUBLIC_MESH_CHANNEL ? (
-              publicBeacons.length === 0 ? (
-                <div className="empty-state reticle-host">
-                  <Reticle />
-                  <div className="empty-eyebrow">
-                    <span className="dot-atlas" /> LOCAL MESH BROADCAST
-                  </div>
-                  <h3>#public-mesh</h3>
-                  <p>
-                    Broadcast authenticated presence beacons signed with your <strong>ML-DSA-87</strong> identity key, or click{' '}
-                    <strong>Share Invite</strong> in the topbar to open a private hybrid-encrypted 1-on-1 chat.
-                  </p>
-                </div>
-              ) : (
-                publicBeacons.map((b) => {
-                  const isMine = b.from === identity.userId;
+          {membersOpen && roomSnapshot && (
+            <div className="members-panel" role="region" aria-label="Room participants">
+              <div className="panel-row">
+                <span className="eyebrow">Participants ({roomSnapshot.members.length})</span>
+                <button type="button" className="icon-btn" onClick={() => setMembersOpen(false)}>
+                  <CloseIcon size={14} />
+                </button>
+              </div>
+              <div className="member-list">
+                {roomSnapshot.members.map((m) => {
+                  const isMe = m.member_id === roomSnapshot.local_member_id;
                   return (
-                    <div key={b.id} className={`msg-row ${isMine ? 'out' : 'in'}`}>
-                      <div className="msg-bubble">
-                        {!isMine && (
-                          <div className="beacon-author">
-                            <span>@{b.from}</span>
-                            <span className="badge verified" style={{ padding: '1px 5px', fontSize: 9 }}>
-                              ML-DSA-87
-                            </span>
-                          </div>
-                        )}
-                        {b.text}
+                    <div key={m.member_id} className="member-row">
+                      <div>
+                        <strong>
+                          {m.display_name} {isMe ? '(You)' : ''}
+                        </strong>
+                        <span className="member-meta">
+                          {m.is_host ? 'Host · ' : ''}
+                          ID {m.member_id.slice(0, 10)}…
+                        </span>
                       </div>
-                      <div className="msg-meta">
-                        <span>{formatTime(b.ts)}</span>
-                        <span>SIGNED BEACON</span>
+                      <div className="btn-group">
+                        {!isMe && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => {
+                              if (!roomRef.current) return;
+                              const safety = JSON.parse(
+                                roomRef.current.safety_number_with_json(m.member_id),
+                              ) as SafetyNumber;
+                              setSelectedPeerSafety({ name: m.display_name, safety });
+                              setInspectorOpen(true);
+                            }}
+                          >
+                            Verify
+                          </button>
+                        )}
+                        {roomSnapshot.is_host && !isMe && !expiredOrEnded && (
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-sm"
+                            onClick={() => handleRemoveMember(m)}
+                          >
+                            Remove
+                          </button>
+                        )}
                       </div>
                     </div>
                   );
-                })
-              )
-            ) : activeContact ? (
-              activeContact.messages.length === 0 ? (
-                <div className="empty-state reticle-host">
-                  <Reticle />
-                  <div className="empty-eyebrow">
-                    <span className="dot-atlas" /> END-TO-END ENCRYPTED
-                  </div>
-                  <h3>Chat with @{activeContact.userId}</h3>
-                  <p>
-                    Messages and files are encrypted client-side with <strong>X25519 + ML-KEM-1024</strong> &amp;{' '}
-                    <strong>XChaCha20-Poly1305</strong>. If @{activeContact.userId} is offline, frames queue safely in the zero-knowledge mailbox.
-                  </p>
-                </div>
-              ) : (
-                activeContact.messages.map((m) => (
-                  <div
-                    key={m.id}
-                    className={`msg-row ${m.kind}${m.level === 'error' ? ' error' : ''}`}
-                  >
-                    <div className="msg-bubble">
-                      {m.attachment && (
-                        <div className="attachment-card">
-                          {isSafeImageMime(m.attachment.mime) ? (
-                            <img
-                              src={`data:${m.attachment.mime};base64,${m.attachment.dataB64}`}
-                              alt={m.attachment.name}
-                              className="attachment-img"
-                            />
-                          ) : (
-                            <div className="attachment-file-row">
-                              <FileIcon size={16} />
-                              <div style={{ minWidth: 0, flex: 1 }}>
-                                <div className="attachment-name">{m.attachment.name}</div>
-                                <div className="muted" style={{ fontSize: 11 }}>
-                                  {formatBytes(m.attachment.size)} · E2EE
-                                </div>
-                              </div>
-                            </div>
-                          )}
-                          <a
-                            href={`data:${m.attachment.mime};base64,${m.attachment.dataB64}`}
-                            download={m.attachment.name}
-                            className="btn"
-                            style={{ padding: '4px 9px', fontSize: 11, textDecoration: 'none' }}
-                          >
-                            <DownloadIcon size={12} /> Save {m.attachment.name}
-                          </a>
-                        </div>
-                      )}
-                      {m.text}
-                    </div>
-                    {m.kind !== 'sys' && (
-                      <div className="msg-meta">
-                        <span>{formatTime(m.ts)}</span>
-                        {m.epoch !== undefined && m.seq !== undefined && (
-                          <span>
-                            E{m.epoch}·#{m.seq}
-                          </span>
-                        )}
-                        {m.delivery && <span className="delivery-tag">{m.delivery}</span>}
-                      </div>
-                    )}
-                  </div>
-                ))
-              )
-            ) : null}
-            <div ref={streamEndRef} />
-          </div>
-
-          {/* Pending attachment chip */}
-          {pendingAttachment && (
-            <div className="pending-attachment-bar">
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                <PaperclipIcon size={14} />
-                <strong>{pendingAttachment.name}</strong>
-                <span className="muted">({formatBytes(pendingAttachment.size)} · will encrypt with XChaCha20-Poly1305)</span>
-              </span>
-              <button className="btn btn-icon" onClick={() => setPendingAttachment(null)}>
-                <CloseIcon size={13} />
-              </button>
+                })}
+              </div>
+              {!expiredOrEnded && (
+                <form
+                  className="rename-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleRenameSelf();
+                  }}
+                >
+                  <input
+                    type="text"
+                    maxLength={48}
+                    value={renameValue}
+                    onChange={(e) => setRenameValue(e.target.value)}
+                    placeholder={`Change your name (${localMember?.display_name ?? 'anonymous'})`}
+                  />
+                  <button type="submit" className="btn btn-sm" disabled={!renameValue.trim()}>
+                    Update Name
+                  </button>
+                </form>
+              )}
             </div>
           )}
 
-          {/* Clean Bottom Composer */}
-          <div className="composer">
-            {activeThread !== PUBLIC_MESH_CHANNEL && (
-              <>
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  style={{ display: 'none' }}
-                  onChange={(e) => {
-                    handleAttachFile(e.target.files?.[0]);
-                    e.target.value = '';
-                  }}
-                />
-                <button
-                  className="btn btn-icon"
-                  style={{ height: 42, width: 42 }}
-                  onClick={() => fileInputRef.current?.click()}
-                  title="Attach encrypted file or image (max 256 KiB)"
-                >
-                  <PaperclipIcon size={16} />
-                </button>
-              </>
+          <div className="message-stream" role="log" aria-live="polite">
+            {waitingAdmission && (
+              <div className="sys-msg info">
+                Waiting for the host to admit you and deliver fresh post-quantum room keys…
+              </div>
             )}
-
-            <textarea
-              rows={1}
-              value={draftMessage}
-              onChange={(e) => setDraftMessage(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  handleSendMessage();
-                }
-              }}
-              placeholder={
-                activeThread === PUBLIC_MESH_CHANNEL
-                  ? 'Broadcast ML-DSA-87 signed message to #public-mesh (Enter to send)...'
-                  : activeContact
-                    ? `Encrypted message to @${activeContact.userId} (Enter to send, drop files here)...`
-                    : 'Select a contact...'
-              }
-            />
-
-            <button
-              className="btn chip on reticle-host"
-              style={{ height: 42, padding: '0 16px' }}
-              disabled={!draftMessage.trim() && !pendingAttachment}
-              onClick={handleSendMessage}
-            >
-              <Reticle />
-              <SendIcon size={14} /> Send
-            </button>
+            {messages.map((m) =>
+              m.kind === 'sys' ? (
+                <div key={m.id} className={`sys-msg ${m.level ?? 'info'}`}>
+                  {m.text}
+                </div>
+              ) : (
+                <article key={m.id} className={`msg-bubble ${m.kind}`}>
+                  <div className="msg-head">
+                    <span className="msg-author">{m.senderName ?? 'Participant'}</span>
+                    <span className="msg-time">
+                      {formatClock(m.ts)}
+                      {m.kind === 'out' && m.delivered ? ' · Delivered' : ''}
+                    </span>
+                  </div>
+                  {m.text && <p className="msg-text">{m.text}</p>}
+                  {m.attachment && <SafeAttachmentCard attachment={m.attachment} />}
+                </article>
+              ),
+            )}
+            <div ref={messagesEndRef} />
           </div>
-        </main>
 
-        {/* Column 3: Collapsible Inspector Drawer (Off by default!) */}
-        {inspectorOpen && (
-          <InspectorDrawer
-            localUserId={identity.userId}
-            peerUserId={activeContact?.userId ?? null}
-            activeTransport={activeContact?.transport ?? 'relay-tee'}
-            webrtcState={activeWebRtc}
-            relayConnected={connState === 'connected'}
-            loraSerialConnected={loraSerialConnected}
-            loraSerialSupported={isWebSerialSupported()}
-            lastLoraSim={lastLoraSim}
-            meshStats={meshStats}
-            hopCount={activeContact?.hopCount ?? 1}
-            ratchetSnapshot={activeRatchet}
-            safetyNumber={activeSafetyNumber}
-            isSafetyVerified={isActiveSafetyVerified}
-            attestation={attestation}
-            wireEvents={wireEvents}
-            onClose={() => setInspectorOpen(false)}
-            onDialWebRtc={() => {
-              if (activeContact) void webrtcRef.current?.connectPeer(activeContact.userId);
-            }}
-            onSimulateLora={handleSimulateLoraHop}
-            onToggleLoraSerial={() => void handleToggleLoraSerial()}
-            onRekeyEpoch={() => {
-              if (activeContact) initiateHandshakeWithContact(activeContact.bundle, true);
-            }}
-            onToggleSafetyVerified={() => {
-              if (!activeContact || !activeSafetyNumber) return;
-              setVerifiedPeers((prev) => {
-                const next = { ...prev };
-                if (next[activeContact.userId] === activeSafetyNumber.digestHex) {
-                  delete next[activeContact.userId];
-                } else {
-                  next[activeContact.userId] = activeSafetyNumber.digestHex;
+          <footer className="composer-bar">
+            {pendingAttachment && (
+              <div className="pending-file">
+                <span>
+                  <FileIcon size={13} /> {pendingAttachment.name} ({formatBytes(pendingAttachment.size)})
+                </span>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => setPendingAttachment(null)}
+                  aria-label="Remove attachment"
+                >
+                  <CloseIcon size={13} />
+                </button>
+              </div>
+            )}
+            <form
+              className="composer-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleSendMessage();
+              }}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                className="sr-only"
+                onChange={(e) => {
+                  handleAttachFile(e.target.files?.[0]);
+                  e.target.value = '';
+                }}
+              />
+              <button
+                type="button"
+                className="icon-btn"
+                disabled={expiredOrEnded || waitingAdmission}
+                onClick={() => fileInputRef.current?.click()}
+                title="Attach encrypted file (max 256 KiB)"
+                aria-label="Attach encrypted file"
+              >
+                <PaperclipIcon size={16} />
+              </button>
+              <input
+                type="text"
+                className="composer-input"
+                disabled={expiredOrEnded || waitingAdmission}
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                placeholder={
+                  expiredOrEnded
+                    ? 'Room has ended — keys wiped'
+                    : waitingAdmission
+                      ? 'Waiting for room admission…'
+                      : 'Write an encrypted message…'
                 }
-                return next;
-              });
+              />
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={expiredOrEnded || waitingAdmission || (!draft.trim() && !pendingAttachment)}
+              >
+                <SendIcon size={14} /> Send
+              </button>
+            </form>
+          </footer>
+        </section>
+
+        {inspectorOpen && (
+          <SecurityDrawer
+            protocolInfo={protocolInfo}
+            room={roomSnapshot}
+            roomSafetyFingerprint={roomSafetyFp}
+            localFingerprint={localFp}
+            transportKind={transportKind}
+            relayUrl={relayUrl}
+            attestation={attestation}
+            attestationQuote={attestationQuote}
+            pinnedRelay={pinnedRelay}
+            wireTap={wireTap}
+            lastLoraSim={lastLoraSim}
+            loraSerialSupported={loraSerialSupported}
+            loraSerialConnected={loraSerialConnected}
+            selfTestResult={selfTestResult}
+            selectedPeerSafety={selectedPeerSafety}
+            sneakernetExport={sneakernetExport}
+            sneakernetStatus={sneakernetStatus}
+            onClose={() => setInspectorOpen(false)}
+            onRekeyRoom={handleRekeyRoom}
+            onRunSelfTest={() => setSelfTestResult(runWasmSelfTest())}
+            onResetRelayPin={() => {
+              pinnedRelayRef.current = null;
+              setPinnedRelay(null);
             }}
-            onOpenSafetyQr={() => setModal('safety-qr')}
-            onOpenTeeModal={() => setModal('tee-inspector')}
-            onClearWire={() => setWireEvents([])}
+            onSimulateLora={handleSimulateLora}
+            onToggleLoraSerial={() => void handleToggleLoraSerial()}
+            onDownloadSneakernet={() => {
+              if (!sneakernetExport) return;
+              const blob = new Blob([sneakernetExport], { type: 'application/json' });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = `cocoon-v4-${Date.now()}.cocoon`;
+              a.click();
+              window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+            }}
+            onImportSneakernet={handleImportSneakernet}
+            onClearWireTap={() => setWireTap([])}
           />
         )}
       </div>
 
-      {/* Modals */}
-      <Modals
-        modal={modal}
-        onClose={() => setModal(null)}
-        attestation={attestation}
-        pinnedRelay={pinnedRelay}
-        wsUrl={wsUrl}
-        onResetRelayPin={handleResetRelayPin}
-        myBundle={myBundle}
-        inviteUrl={inviteUrl}
-        inviteDeepUri={inviteDeepUri}
-        qrDataUrl={qrDataUrl}
-        copiedFlag={copiedFlag}
-        onCopy={(l, v) => void handleCopy(l, v)}
-        onOpenPairedTab={handleOpenPairedTab}
-        addPeerIdInput={addPeerIdInput}
-        onChangeAddPeerId={setAddPeerIdInput}
-        addInviteText={addInviteText}
-        onChangeAddInviteText={setAddInviteText}
-        addError={addError}
-        relayConnected={connState === 'connected'}
-        onLookupRelayPeer={handleLookupRelayPeerModal}
-        onImportInviteText={handleImportInviteModal}
-        safetyNumber={activeSafetyNumber}
-        peerUserId={activeContact?.userId ?? null}
-        custodyMode={custodyMode}
-        storedLocalVault={storedLocalVault}
-        webAuthnSupported={isWebAuthnSupported()}
-        vaultPassphrase={vaultPassphrase}
-        onChangeVaultPassphrase={setVaultPassphrase}
-        vaultImportText={vaultImportText}
-        onChangeVaultImportText={setVaultImportText}
-        vaultStatus={vaultStatus}
-        vaultBusy={vaultBusy}
-        onSaveLocalPassphraseVault={() => void handleSaveLocalPassphraseVault()}
-        onSaveLocalPasskeyVault={() => void handleSaveLocalPasskeyVault()}
-        onClearLocalVault={() => void handleClearLocalVault()}
-        onExportVaultFile={() => void handleExportVaultFile()}
-        onImportVaultFile={() => void handleImportVaultFile()}
-        onVaultFileSelect={(ev) => {
-          const file = ev.target.files?.[0];
-          if (!file) return;
-          const reader = new FileReader();
-          reader.onload = () => {
-            if (typeof reader.result === 'string') setVaultImportText(reader.result);
-          };
-          reader.readAsText(file);
-        }}
-        sneakernetExportText={sneakernetExportText}
-        sneakernetImportText={sneakernetImportText}
-        onChangeSneakernetImportText={setSneakernetImportText}
-        sneakernetStatus={sneakernetStatus}
-        onDownloadSneakernetDrop={handleDownloadSneakernetDrop}
-        onImportSneakernetDrop={handleImportSneakernetDrop}
-        onSneakernetFileSelect={(ev) => {
-          const file = ev.target.files?.[0];
-          if (!file) return;
-          const reader = new FileReader();
-          reader.onload = () => {
-            if (typeof reader.result === 'string') setSneakernetImportText(reader.result);
-          };
-          reader.readAsText(file);
-        }}
-      />
+      {inviteModalOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Share room invitation"
+          onClick={() => setInviteModalOpen(false)}
+        >
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="panel-row">
+              <h3>Invite to {roomSnapshot?.room_name}</h3>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setInviteModalOpen(false)}
+                aria-label="Close invite dialog"
+              >
+                <CloseIcon size={15} />
+              </button>
+            </div>
+
+            <p className="caption">
+              The invite secret stays strictly in the URL fragment (<code>#room=…</code>) and is
+              never sent to HTTP servers. New participants cannot read earlier messages.
+            </p>
+
+            <div className="qr-box">
+              {qrDataUrl ? (
+                <img src={qrDataUrl} alt="Scannable encrypted room invite QR code" />
+              ) : (
+                <span className="muted-text">Generating QR…</span>
+              )}
+              <span className="badge info">
+                {activeInviteSingleUse ? 'SINGLE-USE INVITE' : 'ROOM INVITE'} · EXPIRES {countdown}
+              </span>
+            </div>
+
+            <div className="btn-group">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void handleCopy('url', inviteUrl)}
+              >
+                {copiedFlag === 'url' ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+                {copiedFlag === 'url' ? 'Copied Invite Link' : 'Copy Invite Link'}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void handleCopy('code', activeInviteToken)}
+              >
+                {copiedFlag === 'code' ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+                Copy Short Code
+              </button>
+            </div>
+
+            <div className="btn-group">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => handleMintInvite(true)}
+              >
+                Generate Single-Use Link
+              </button>
+              <button type="button" className="btn" onClick={handleOpenPairedTab}>
+                <ShareLinkIcon size={14} /> Open Paired 2nd Tab
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

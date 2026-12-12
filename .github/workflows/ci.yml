@@ -1,22 +1,43 @@
-name: ci
-on: [push, pull_request]
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
 jobs:
-  verify:
+  rust-wasm-and-web:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+
+      - name: Install Rust + wasm32 target
+        uses: dtolnay/rust-toolchain@stable
         with:
-          node-version: '22'
-      - name: Install server dependencies
-        run: npm --prefix server ci
-      - name: Install app dependencies
-        run: npm --prefix app ci
-      - name: Test crypto core (app)
-        run: npm --prefix app run test
-      - name: Test authenticated relay E2E (server)
-        run: npm --prefix server run test
-      - name: Build server
-        run: npm --prefix server run build
-      - name: Typecheck & build app
-        run: npm --prefix app run build
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-bindgen-cli
+        run: cargo install --locked wasm-bindgen-cli --version 0.2.130
+
+      - name: Test Rust cryptographic core & live zero-knowledge relay
+        run: cargo test --workspace --locked
+
+      - name: Build release WASM module & single-binary relay
+        run: |
+          cargo build -p cocoon-wasm --target wasm32-unknown-unknown --release --locked
+          wasm-bindgen --target web --out-dir app/src/wasm target/wasm32-unknown-unknown/release/cocoon_wasm.wasm
+          cargo build -p cocoon-relay --release --locked
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install, build, test, and package portable release
+        run: |
+          npm --prefix app ci
+          npm --prefix app run build
+          npm --prefix app run test
+          npm --prefix app audit --omit=dev
+          node scripts/package-portable.mjs
+          (cd dist-portable && sha256sum -c SHA256SUMS.txt)

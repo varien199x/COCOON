@@ -1,16 +1,6 @@
-﻿# Node
-node_modules/
-dist/
-build/
-npm-debug.log*
-.pnpm-store/
+﻿node_modules/
+app/dist/
+dist-portable/
+target/
 *.log
-
-# Editor/OS
-.DS_Store
-*.swp
-.idea/
-.vscode/
-
-# Env
 .env

@@ -1,28 +1,28 @@
-FROM node:22-alpine AS builder
+# Stage 1: Build Rust WASM core + native zero-knowledge relay
+FROM rust:1.86-slim AS rust-builder
 WORKDIR /src
+RUN rustup target add wasm32-unknown-unknown && cargo install --locked wasm-bindgen-cli --version 0.2.130
+COPY Cargo.toml Cargo.lock .cargo/ ./
+COPY crates/ crates/
+RUN cargo build -p cocoon-wasm --target wasm32-unknown-unknown --release --locked \
+ && wasm-bindgen --target web --out-dir /wasm-out target/wasm32-unknown-unknown/release/cocoon_wasm.wasm \
+ && cargo build -p cocoon-relay --release --locked
 
-COPY server/package*.json server/
-RUN npm --prefix server ci
-COPY server server
-RUN npm --prefix server run build
+# Stage 2: Build thin static frontend bundle
+FROM node:22-slim AS web-builder
+WORKDIR /src/app
+COPY app/package.json app/package-lock.json ./
+RUN npm ci
+COPY app/ ./
+COPY --from=rust-builder /wasm-out ./src/wasm
+RUN npm run build
 
-COPY app/package*.json app/
-RUN npm --prefix app ci
-COPY app app
-RUN npm --prefix app run build
-
-FROM node:22-alpine
+# Stage 3: Minimal runtime image (~25 MiB)
+FROM debian:bookworm-slim
 WORKDIR /app
-ENV NODE_ENV=production
-ENV PORT=8787
-ENV HOST=0.0.0.0
-ENV STATIC_DIR=/app/public
-
-COPY server/package*.json ./
-RUN npm ci --omit=dev
-COPY --from=builder /src/server/dist ./dist
-COPY --from=builder /src/app/dist ./public
-
+COPY --from=rust-builder /src/target/release/cocoon-relay /app/cocoon-relay
+COPY --from=web-builder /src/app/dist /app/client
+ENV HOST=0.0.0.0 PORT=8787 STATIC_DIR=/app/client
 EXPOSE 8787
-HEALTHCHECK --interval=30s --timeout=3s CMD wget -qO- http://127.0.0.1:8787/health || exit 1
-CMD ["node", "dist/relay.js"]
+USER nobody
+ENTRYPOINT ["/app/cocoon-relay"]

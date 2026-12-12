@@ -1,14 +1,17 @@
 {
   "name": "cocoon-pqc-messenger",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "private": true,
-  "description": "COCOON v3 — Zero-VPN Post-Quantum Mesh + TEE + E2EE Messenger (X25519 + ML-KEM-1024, ML-DSA-87, XChaCha20-Poly1305)",
+  "description": "COCOON v4 — Rust + WebAssembly Disposable Encrypted Rooms (X25519 + ML-KEM-1024, ML-DSA-87, XChaCha20-Poly1305, HKDF-SHA-384)",
   "scripts": {
+    "build:wasm": "cargo build -p cocoon-wasm --target wasm32-unknown-unknown --release && wasm-bindgen --target web --out-dir app/src/wasm target/wasm32-unknown-unknown/release/cocoon_wasm.wasm",
+    "build:relay": "cargo build -p cocoon-relay --release",
+    "build:app": "npm --prefix app run build",
+    "build": "npm run build:wasm && npm run build:relay && npm run build:app",
+    "test:rust": "cargo test --workspace",
+    "test:app": "npm --prefix app run test",
+    "test": "npm run test:rust && npm run test:app",
     "start": "node scripts/start.mjs",
-    "dev": "node scripts/start.mjs --dev",
-    "dev:relay": "npm --prefix server run dev",
-    "dev:app": "npm --prefix app run dev",
-    "build": "npm --prefix server run build && npm --prefix app run build",
-    "test": "npm --prefix app run test && npm --prefix server run test"
+    "package:portable": "node scripts/package-portable.mjs"
   }
 }

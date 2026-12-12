@@ -1,0 +1,631 @@
+use crate::attestation::{
+    expected_tee_report_data, sign_relay_quote, verify_relay_attestation, AttestationTrustLevel,
+    PinnedRelay, SEV_SNP_REPORT_MIN_BYTES,
+};
+use crate::identity::{
+    compute_safety_number, EphemeralPrekey, IdentityKeypair,
+};
+use crate::lora::{
+    chunk_for_lora, crc16_ccitt, decode_lora_frame, simulate_lora_hop, slip_encode,
+    LoraReassembler, SlipDecoder, LORA_MAX_MTU,
+};
+use crate::mesh::{MeshDecision, MeshRouter};
+use crate::padding::{pad_plaintext, unpad_plaintext, MIN_BUCKET_BYTES};
+use crate::primitives::{
+    aead_decrypt, aead_encrypt, b64_decode, b64_encode, hybrid_decapsulate, hybrid_encapsulate,
+    ml_dsa87_verify, ml_kem1024_encapsulate_deterministic, DsaKeypair, MlKemKeypair,
+    X25519Keypair, ML_DSA_87_PUB_BYTES, ML_DSA_87_SIG_BYTES, ML_KEM_1024_CT_BYTES,
+    ML_KEM_1024_PUB_BYTES,
+};
+use crate::ratchet::{
+    simultaneous_init_local_wins, TripleRatchetSession, MAX_SKIP_PER_CHAIN,
+    PQ_REKEY_TURN_INTERVAL,
+};
+use crate::room::{InviteCapability, RoomAppPayload, RoomSession};
+use crate::vault::{export_encrypted_vault, import_encrypted_vault};
+use crate::{CocoonError, PROTOCOL_VERSION};
+
+#[test]
+fn kat_deterministic_primitives_and_crc() {
+    // Standard CRC-16/CCITT-FALSE check value for ASCII "123456789" is 0x29B1
+    assert_eq!(crc16_ccitt(b"123456789"), 0x29B1);
+
+    // Deterministic ML-DSA-87 FIPS 204 roundtrip & context separation
+    let dsa = DsaKeypair::from_seed([0x11u8; 32]);
+    assert_eq!(dsa.public_key().len(), ML_DSA_87_PUB_BYTES);
+    let sig1 = dsa.sign_deterministic(b"cocoon-kat-msg", b"ctx-a").unwrap();
+    let sig2 = dsa.sign_deterministic(b"cocoon-kat-msg", b"ctx-a").unwrap();
+    assert_eq!(sig1.len(), ML_DSA_87_SIG_BYTES);
+    assert_eq!(sig1, sig2, "deterministic ML-DSA-87 must be reproducible");
+    ml_dsa87_verify(dsa.public_key(), b"cocoon-kat-msg", b"ctx-a", &sig1).unwrap();
+    assert!(ml_dsa87_verify(dsa.public_key(), b"cocoon-kat-msg", b"ctx-b", &sig1).is_err());
+
+    // Deterministic ML-KEM-1024 FIPS 203 roundtrip
+    let kem = MlKemKeypair::from_seed([0x22u8; 64]);
+    assert_eq!(kem.public_key().len(), ML_KEM_1024_PUB_BYTES);
+    let (ct, ss_enc) = ml_kem1024_encapsulate_deterministic(kem.public_key(), &[0x33u8; 32]).unwrap();
+    assert_eq!(ct.len(), ML_KEM_1024_CT_BYTES);
+    let ss_dec = kem.decapsulate(&ct).unwrap();
+    assert_eq!(&*ss_enc, &*ss_dec);
+
+    // XChaCha20-Poly1305 AEAD tamper rejection
+    let key = [0x44u8; 32];
+    let nonce = [0x55u8; 24];
+    let ct = aead_encrypt(&key, &nonce, b"aad-v4", b"secret-plaintext").unwrap();
+    assert_eq!(aead_decrypt(&key, &nonce, b"aad-v4", &ct).unwrap(), b"secret-plaintext");
+    assert!(aead_decrypt(&key, &nonce, b"aad-wrong", &ct).is_err());
+    let mut bad = ct.clone();
+    bad[0] ^= 0x01;
+    assert!(aead_decrypt(&key, &nonce, b"aad-v4", &bad).is_err());
+}
+
+#[test]
+fn hybrid_kem_roundtrip_and_adversarial_rejections() {
+    let rx = X25519Keypair::generate().unwrap();
+    let rk = MlKemKeypair::generate().unwrap();
+
+    let enc = hybrid_encapsulate(&rx.public_bytes(), rk.public_key()).unwrap();
+    let dec = hybrid_decapsulate(&enc.ephemeral_x25519_pub, &enc.ml_kem_ciphertext, &rx, &rk).unwrap();
+    assert_eq!(&*enc.shared_secret, &*dec);
+
+    // Low-order all-zero X25519 public key MUST be rejected
+    assert_eq!(
+        hybrid_encapsulate(&[0u8; 32], rk.public_key()).err(),
+        Some(CocoonError::LowOrderPoint)
+    );
+
+    // Implicit rejection on tampered ML-KEM ciphertext yields different combined secret
+    let mut bad_ct = enc.ml_kem_ciphertext.clone();
+    bad_ct[0] ^= 0xFF;
+    let dec_bad = hybrid_decapsulate(&enc.ephemeral_x25519_pub, &bad_ct, &rx, &rk).unwrap();
+    assert_ne!(&*enc.shared_secret, &*dec_bad);
+}
+
+#[test]
+fn traffic_analysis_padding_hides_message_length_buckets() {
+    let p_short = pad_plaintext(b"ok").unwrap();
+    let p_med = pad_plaintext(&vec![b'a'; 200]).unwrap();
+    assert_eq!(p_short.len(), MIN_BUCKET_BYTES);
+    assert_eq!(p_med.len(), MIN_BUCKET_BYTES);
+    assert_eq!(unpad_plaintext(&p_short).unwrap(), b"ok");
+    assert_eq!(unpad_plaintext(&p_med).unwrap(), vec![b'a'; 200]);
+
+    let p_big = pad_plaintext(&vec![b'z'; 300]).unwrap();
+    assert_eq!(p_big.len(), 512);
+    assert_eq!(unpad_plaintext(&p_big).unwrap(), vec![b'z'; 300]);
+}
+
+#[test]
+fn triple_ratchet_handshake_dh_and_automatic_sparse_pq_rekey_with_adversarial_checks() {
+    let now = 1_750_000_000_000u64;
+    let scope = "dm-scope-01";
+    let alice_id = IdentityKeypair::generate(Some("alice"), now).unwrap();
+    let bob_id = IdentityKeypair::generate(Some("bob"), now).unwrap();
+    let mallory_id = IdentityKeypair::generate(Some("mallory"), now).unwrap();
+
+    let bob_prekey = EphemeralPrekey::generate(now, 3_600_000).unwrap();
+    let bob_pkg = bob_prekey.sign_public_package(&bob_id, scope).unwrap();
+
+    // Verify deterministic simultaneous-init tie-breaking is asymmetric
+    assert_ne!(
+        simultaneous_init_local_wins(alice_id.member_id(), bob_id.member_id()),
+        simultaneous_init_local_wins(bob_id.member_id(), alice_id.member_id())
+    );
+
+    let (mut alice_sess, hs_init) =
+        TripleRatchetSession::initiate(&alice_id, &bob_pkg, scope, now).unwrap();
+
+    // Tampered handshake signature or version downgrade MUST fail
+    let mut downgraded = hs_init.clone();
+    downgraded.v = 3;
+    assert!(matches!(
+        TripleRatchetSession::accept(&bob_id, &bob_prekey, &downgraded, None),
+        Err(CocoonError::DowngradeOrVersionMismatch(_))
+    ));
+
+    // Pinned identity mismatch MUST fail
+    assert!(matches!(
+        TripleRatchetSession::accept(&bob_id, &bob_prekey, &hs_init, Some(mallory_id.dsa_public_key())),
+        Err(CocoonError::IdentityMismatch(_))
+    ));
+
+    let (mut bob_sess, hs_ack) =
+        TripleRatchetSession::accept(&bob_id, &bob_prekey, &hs_init, Some(alice_id.dsa_public_key()))
+            .unwrap();
+
+    // Tampered confirmation MAC MUST fail before committing
+    let mut bad_ack = hs_ack.clone();
+    bad_ack.confirmation_mac_b64 = b64_encode(&[0u8; 48]);
+    assert_eq!(
+        alice_sess.process_ack(&bad_ack).err(),
+        Some(CocoonError::KeyConfirmationFailed)
+    );
+
+    alice_sess.process_ack(&hs_ack).unwrap();
+    assert!(alice_sess.snapshot().confirmed);
+    assert_eq!(alice_sess.snapshot().pq_epoch, 2);
+    assert_eq!(bob_sess.snapshot().pq_epoch, 2);
+
+    // Out-of-order burst + replay rejection + tampered ciphertext non-mutation
+    let m0 = alice_sess.encrypt(b"msg-0").unwrap();
+    let m1 = alice_sess.encrypt(b"msg-1").unwrap();
+    let m2 = alice_sess.encrypt(b"msg-2").unwrap();
+
+    // Ciphertext lengths identical due to 256B bucket padding
+    assert_eq!(b64_decode(&m0.ct_b64).unwrap().len(), b64_decode(&m2.ct_b64).unwrap().len());
+
+    // Tampered m2 must fail AND not corrupt bob's state
+    let mut tampered = m2.clone();
+    let mut ct_bytes = b64_decode(&tampered.ct_b64).unwrap();
+    ct_bytes[5] ^= 0x80;
+    tampered.ct_b64 = b64_encode(&ct_bytes);
+    assert_eq!(bob_sess.decrypt(&tampered).err(), Some(CocoonError::AeadFailure));
+
+    // Out-of-order delivery succeeds
+    assert_eq!(bob_sess.decrypt(&m2).unwrap(), b"msg-2");
+    assert_eq!(bob_sess.decrypt(&m0).unwrap(), b"msg-0");
+    assert_eq!(bob_sess.decrypt(&m1).unwrap(), b"msg-1");
+
+    // Replay rejected
+    assert!(matches!(
+        bob_sess.decrypt(&m1),
+        Err(CocoonError::ReplayDetected(_))
+    ));
+
+    // Skip window DoS cap enforced
+    let mut far = m2.clone();
+    far.header.n = MAX_SKIP_PER_CHAIN + 10;
+    assert!(matches!(
+        bob_sess.decrypt(&far),
+        Err(CocoonError::OutOfWindow { .. })
+    ));
+
+    // Alternating conversation triggers automatic Sparse PQ ML-KEM-1024 ratchet without manual intervention!
+    for turn in 0..(PQ_REKEY_TURN_INTERVAL + 4) {
+        let ping = format!("ping-{turn}");
+        let pong = format!("pong-{turn}");
+        let c1 = bob_sess.encrypt(ping.as_bytes()).unwrap();
+        assert_eq!(alice_sess.decrypt(&c1).unwrap(), ping.as_bytes());
+        let c2 = alice_sess.encrypt(pong.as_bytes()).unwrap();
+        assert_eq!(bob_sess.decrypt(&c2).unwrap(), pong.as_bytes());
+    }
+
+    assert!(
+        alice_sess.snapshot().pq_epoch >= 3 && bob_sess.snapshot().pq_epoch >= 3,
+        "Sparse PQ ML-KEM-1024 ratchet should automatically advance pq_epoch (got alice={}, bob={})",
+        alice_sess.snapshot().pq_epoch,
+        bob_sess.snapshot().pq_epoch
+    );
+    assert_eq!(alice_sess.snapshot().pq_epoch, bob_sess.snapshot().pq_epoch);
+}
+
+#[test]
+fn disposable_room_lifecycle_exclusion_no_history_and_expiration() {
+    let now = 1_750_000_000_000u64;
+    let ttl = 600_000u64; // 10 min
+
+    let (mut host, _create_commit, initial_invite) =
+        RoomSession::create("Incident Bridge", Some("Host"), ttl, false, now).unwrap();
+
+    // Compact invite capability roundtrip (fits cleanly in small QR code!)
+    let frag = initial_invite.encode_fragment_token();
+    assert!(frag.len() <= 96, "compact invite token should be <= 96 chars, got {}", frag.len());
+    let decoded_cap =
+        InviteCapability::decode_fragment_token(&format!("https://cocoon.invalid/#room={frag}"))
+            .unwrap();
+    assert_eq!(decoded_cap.room_id, initial_invite.room_id);
+    assert_eq!(decoded_cap.invite_secret, initial_invite.invite_secret);
+
+    // Host sends a pre-join message in Epoch 1 (future joiners MUST NOT be able to decrypt this!)
+    let pre_join_env = host
+        .encrypt_message(
+            &RoomAppPayload::Text {
+                msg_id: "m-pre".into(),
+                text: "HOST-ONLY-EPOCH-1-SECRET".into(),
+                display_name: "Host".into(),
+                sent_at_ms: now + 100,
+                attachment: None,
+            },
+            now + 100,
+        )
+        .unwrap();
+
+    // Mint a single-use invite for Alice
+    let single_inv = host.create_invite(true, 120_000, now + 200).unwrap();
+    let (alice_pending, _alice_pkg, alice_sealed_join) =
+        RoomSession::prepare_join(&single_inv, Some("Alice"), now + 300).unwrap();
+    let unwrapped_alice_pkg = host.unwrap_join_request(&alice_sealed_join, now + 400).unwrap();
+    let commit_e2 = host
+        .add_member(&unwrapped_alice_pkg, Some(&single_inv.invite_id_hex()), now + 500)
+        .unwrap();
+    assert_eq!(commit_e2.epoch, 2);
+
+    // Reusing single-use invite MUST fail!
+    assert!(matches!(
+        host.add_member(&unwrapped_alice_pkg, Some(&single_inv.invite_id_hex()), now + 600),
+        Err(CocoonError::ReplayDetected(_))
+    ));
+
+    let mut alice = alice_pending.complete_join(&commit_e2, now + 550).unwrap();
+    assert_eq!(alice.epoch(), 2);
+
+    // Alice CANNOT decrypt Epoch 1 historical message!
+    assert!(matches!(
+        alice.decrypt_message(&pre_join_env, now + 560),
+        Err(CocoonError::StaleEpoch { got: 1, current: 2 })
+    ));
+
+    // Bob joins via multi-use initial invite (Epoch 3)
+    let (bob_pending, _bob_pkg, bob_sealed_join) =
+        RoomSession::prepare_join(&decoded_cap, Some("Bob"), now + 700).unwrap();
+    let unwrapped_bob_pkg = host.unwrap_join_request(&bob_sealed_join, now + 750).unwrap();
+    let commit_e3 = host
+        .add_member(&unwrapped_bob_pkg, Some(&decoded_cap.invite_id_hex()), now + 800)
+        .unwrap();
+    assert_eq!(commit_e3.epoch, 3);
+
+    alice.apply_commit(&commit_e3, now + 850).unwrap();
+    let mut bob = bob_pending.complete_join(&commit_e3, now + 850).unwrap();
+
+    // All three members agree on room safety fingerprint and pairwise safety numbers
+    assert_eq!(host.room_safety_fingerprint(), alice.room_safety_fingerprint());
+    assert_eq!(alice.room_safety_fingerprint(), bob.room_safety_fingerprint());
+    let sn_ab = alice.safety_number_with(bob.local_member_id()).unwrap();
+    let sn_ba = bob.safety_number_with(alice.local_member_id()).unwrap();
+    assert_eq!(sn_ab, sn_ba);
+
+    // Alice changes display name without changing cryptographic identity
+    let old_alice_id = alice.local_member_id().to_string();
+    let rename_env = alice.set_local_display_name("Alice-Updated", now + 900).unwrap();
+    assert_eq!(alice.local_member_id(), old_alice_id);
+    bob.decrypt_message(&rename_env, now + 910).unwrap();
+    let bob_view_of_alice = bob
+        .snapshot()
+        .members
+        .into_iter()
+        .find(|m| m.member_id == old_alice_id)
+        .unwrap();
+    assert_eq!(bob_view_of_alice.display_name, "Alice-Updated");
+
+    // Non-host (Bob) forging a RemoveMember commit MUST be rejected
+    assert!(matches!(
+        bob.remove_member(alice.local_member_id(), now + 950),
+        Err(CocoonError::Unauthorized(_))
+    ));
+
+    // Host cryptographically removes Alice -> Epoch 4!
+    let commit_e4 = host
+        .remove_member(alice.local_member_id(), now + 1_000)
+        .unwrap();
+    assert_eq!(commit_e4.epoch, 4);
+    assert!(
+        commit_e4
+            .key_wraps
+            .iter()
+            .all(|w| w.recipient_member_id != alice.local_member_id()),
+        "removed member must NOT receive a key wrap in Epoch 4"
+    );
+
+    // Bob applies Epoch 4 cleanly
+    bob.apply_commit(&commit_e4, now + 1_050).unwrap();
+    assert_eq!(bob.epoch(), 4);
+
+    // Host sends post-removal secret in Epoch 4
+    let post_removal_env = host
+        .encrypt_message(
+            &RoomAppPayload::Text {
+                msg_id: "m-post".into(),
+                text: "POST-REMOVAL-SECRET-ONLY-HOST-AND-BOB".into(),
+                display_name: "Host".into(),
+                sent_at_ms: now + 1_100,
+                attachment: None,
+            },
+            now + 1_100,
+        )
+        .unwrap();
+
+    // Bob decrypts it cleanly
+    let dec_bob = bob.decrypt_message(&post_removal_env, now + 1_150).unwrap();
+    match dec_bob {
+        RoomAppPayload::Text { text, .. } => assert_eq!(text, "POST-REMOVAL-SECRET-ONLY-HOST-AND-BOB"),
+        _ => panic!("expected text payload"),
+    }
+
+    // Alice CANNOT decrypt Epoch 4 message even BEFORE receiving the removal commit!
+    assert!(alice.decrypt_message(&post_removal_env, now + 1_160).is_err());
+
+    // And when Alice receives the removal commit, her state is wiped and rejected
+    assert!(matches!(
+        alice.apply_commit(&commit_e4, now + 1_170),
+        Err(CocoonError::Unauthorized(_))
+    ));
+    assert!(alice.snapshot().terminated);
+
+    // Protocol-level room expiration enforces closure automatically
+    assert_eq!(
+        bob.encrypt_message(
+            &RoomAppPayload::Text {
+                msg_id: "m-exp".into(),
+                text: "too late".into(),
+                display_name: "Bob".into(),
+                sent_at_ms: now + ttl + 1,
+                attachment: None,
+            },
+            now + ttl + 1,
+        )
+        .err(),
+        Some(CocoonError::ExpiredOrTerminated)
+    );
+    assert!(bob.snapshot().terminated);
+
+    // Explicit host termination also works before expiration
+    let (mut host2, _, _) =
+        RoomSession::create("Temp", Some("H"), ttl, false, now).unwrap();
+    let term_commit = host2.terminate_room(now + 500).unwrap();
+    assert_eq!(term_commit.epoch, 2);
+    assert!(host2.snapshot().terminated);
+}
+
+#[test]
+fn honest_relay_attestation_never_fakes_hardware_tee() {
+    let now = 1_750_000_000_000u64;
+    let dsa = DsaKeypair::generate().unwrap();
+    let kem = MlKemKeypair::generate().unwrap();
+    let nonce = "challenge-nonce-32-bytes-abcdef0123456789";
+    let code_hash = "a".repeat(96);
+
+    // 1. Software-only self-signed quote -> SoftwareSelfSigned (NEVER HardwareTeeVerified)
+    let sw_quote = sign_relay_quote(
+        &dsa,
+        kem.public_key(),
+        "SOFTWARE_SELF_SIGNED",
+        "rust-relay (windows/x86_64)",
+        &code_hash,
+        nonce,
+        None,
+        now,
+        120_000,
+    )
+    .unwrap();
+    let sw_res = verify_relay_attestation(&sw_quote, nonce, None, None, None, now + 100);
+    assert!(sw_res.signature_valid);
+    assert_eq!(sw_res.trust_level, AttestationTrustLevel::SoftwareSelfSigned);
+
+    // 2. Arbitrary fake hardware bytes (v3 attack!) MUST be rejected!
+    let fake_hw = sign_relay_quote(
+        &dsa,
+        kem.public_key(),
+        "HARDWARE_TEE",
+        "fake-snp",
+        &code_hash,
+        nonce,
+        Some(b"FAKE-REPORT-BYTES"),
+        now,
+        120_000,
+    )
+    .unwrap();
+    let fake_res = verify_relay_attestation(&fake_hw, nonce, None, None, None, now + 100);
+    assert!(!fake_res.signature_valid);
+
+    // 3. Structurally valid AMD SEV-SNP report with DEBUG=0 and bound report_data
+    let mut snp_report = vec![0u8; SEV_SNP_REPORT_MIN_BYTES];
+    snp_report[0..4].copy_from_slice(&2u32.to_le_bytes()); // version = 2
+    // policy at 0x08 = 0 (DEBUG bit 19 == 0)
+    let expected_rd = expected_tee_report_data(nonce, dsa.public_key(), kem.public_key());
+    snp_report[0x50..0x90].copy_from_slice(&expected_rd);
+    let measurement = [0xABu8; 48];
+    snp_report[0x90..0xC0].copy_from_slice(&measurement);
+    let measurement_hex = hex::encode(measurement);
+
+    let hw_quote = sign_relay_quote(
+        &dsa,
+        kem.public_key(),
+        "AMD_SEV_SNP",
+        "linux-tsm-amd-sev-snp",
+        &code_hash,
+        nonce,
+        Some(&snp_report),
+        now,
+        120_000,
+    )
+    .unwrap();
+
+    // Without manufacturer PKI verifier + expected measurement, MUST stay HardwareReportUnverifiedChain
+    let unverified_chain = verify_relay_attestation(&hw_quote, nonce, None, None, None, now + 100);
+    assert!(unverified_chain.signature_valid);
+    assert_eq!(
+        unverified_chain.trust_level,
+        AttestationTrustLevel::HardwareReportUnverifiedChain
+    );
+
+    // With BOTH verified manufacturer chain AND matching measurement -> HardwareTeeVerified
+    let ok_chain = |_: &[u8]| true;
+    let full_verified = verify_relay_attestation(
+        &hw_quote,
+        nonce,
+        None,
+        Some(&measurement_hex),
+        Some(&ok_chain),
+        now + 100,
+    );
+    assert!(full_verified.signature_valid);
+    assert_eq!(full_verified.trust_level, AttestationTrustLevel::HardwareTeeVerified);
+
+    // DEBUG=1 SEV-SNP report MUST be rejected
+    let mut debug_report = snp_report.clone();
+    debug_report[0x08..0x10].copy_from_slice(&(1u64 << 19).to_le_bytes());
+    let debug_quote = sign_relay_quote(
+        &dsa,
+        kem.public_key(),
+        "AMD_SEV_SNP",
+        "linux-tsm-amd-sev-snp",
+        &code_hash,
+        nonce,
+        Some(&debug_report),
+        now,
+        120_000,
+    )
+    .unwrap();
+    assert!(!verify_relay_attestation(&debug_quote, nonce, None, Some(&measurement_hex), Some(&ok_chain), now + 100).signature_valid);
+
+    // Key pinning mismatch detection
+    let pin = PinnedRelay {
+        relay_url: "wss://relay.example".into(),
+        relay_id: sw_quote.relay_id.clone(),
+        attestation_dsa_pub_b64: sw_quote.attestation_dsa_pub_b64.clone(),
+        code_measurement_sha384: sw_quote.code_measurement_sha384.clone(),
+        pinned_at_ms: now,
+    };
+    let rogue_dsa = DsaKeypair::generate().unwrap();
+    let rogue_quote = sign_relay_quote(
+        &rogue_dsa,
+        kem.public_key(),
+        "SOFTWARE_SELF_SIGNED",
+        "rogue",
+        &code_hash,
+        nonce,
+        None,
+        now,
+        120_000,
+    )
+    .unwrap();
+    let pin_fail = verify_relay_attestation(&rogue_quote, nonce, Some(&pin), None, None, now + 100);
+    assert!(!pin_fail.signature_valid);
+    assert!(pin_fail.pin_mismatch);
+}
+
+#[test]
+fn lora_binary_framing_sack_retransmission_mesh_gossip_and_vault() {
+    // 1. LoRa 230B MTU binary framing + CRC + SACK retransmission
+    let payload: Vec<u8> = (0..1900).map(|i| (i % 251) as u8).collect();
+    let chunks = chunk_for_lora(&payload, Some(0x1234_5678)).unwrap();
+    assert!(chunks.len() >= 9);
+    for c in &chunks {
+        assert!(c.len() <= LORA_MAX_MTU);
+        assert!(decode_lora_frame(c).is_ok());
+    }
+
+    let sim = simulate_lora_hop(&payload).unwrap();
+    assert!(sim.byte_exact_match);
+    assert_eq!(sim.corrupted_frames_dropped, 1);
+    assert_eq!(sim.retransmitted_chunks, 1);
+    assert!(sim.max_chunk_bytes <= LORA_MAX_MTU);
+
+    // SLIP roundtrip with special bytes
+    let tricky = vec![0x01, 0xC0, 0x02, 0xDB, 0x03, 0xDC, 0xDD];
+    let encoded = slip_encode(&tricky);
+    let mut dec = SlipDecoder::default();
+    let frames = dec.push(&encoded);
+    assert_eq!(frames, vec![tricky]);
+
+    // Malformed / truncated LoRa packets never panic
+    let mut reasm = LoraReassembler::new(4, 60_000);
+    assert!(reasm.push_frame(&[], 1).is_err());
+    assert!(reasm.push_frame(&[0x43, 0x4E, 0x40, 0, 0, 0, 1, 0, 1, 0, 0, 0, 99], 1).is_err());
+
+    // 2. Sealed-sender mesh gossip routing + loop drop + TTL drop
+    let mut alice_r = MeshRouter::new("room-alpha", 64);
+    let mut relay_r = MeshRouter::new("relay-node", 64);
+    let mut bob_r = MeshRouter::new("room-beta", 64);
+    bob_r.subscribe_scope("room-alpha");
+
+    let pkt = alice_r
+        .create_packet("room-alpha", b"opaque-e2ee-ciphertext", 3, 4, 1000)
+        .unwrap();
+    let fwd = match relay_r.ingest(&pkt) {
+        MeshDecision::Forward(f) => f,
+        other => panic!("expected Forward, got {other:?}"),
+    };
+    assert_eq!(fwd.ttl, 2);
+    assert_eq!(fwd.hop_count, 1);
+    assert_eq!(relay_r.ingest(&pkt), MeshDecision::DropDuplicate);
+    assert_eq!(
+        bob_r.ingest(&fwd),
+        MeshDecision::DeliverLocal(b"opaque-e2ee-ciphertext".to_vec())
+    );
+
+    // 3. Optional encrypted backup vault roundtrip
+    let id = IdentityKeypair::generate(Some("vault-user"), 12345).unwrap();
+    let vault = export_encrypted_vault(&id, "correct-horse-battery-staple").unwrap();
+    assert_eq!(vault.v, PROTOCOL_VERSION);
+    let restored = import_encrypted_vault(&vault, "correct-horse-battery-staple").unwrap();
+    assert_eq!(restored.member_id(), id.member_id());
+    assert_eq!(restored.dsa_public_key(), id.dsa_public_key());
+    assert!(import_encrypted_vault(&vault, "wrong-passphrase-123").is_err());
+
+    // 4. Safety numbers are symmetric and 12x5 digits
+    let id2 = IdentityKeypair::generate(Some("peer"), 12345).unwrap();
+    let sn1 = compute_safety_number(id.dsa_public_key(), id2.dsa_public_key());
+    let sn2 = compute_safety_number(id2.dsa_public_key(), id.dsa_public_key());
+    assert_eq!(sn1, sn2);
+    assert_eq!(sn1.blocks.len(), 12);
+}
+
+#[test]
+fn adversarial_parser_fuzzing_and_post_compromise_recovery_invariants() {
+    use crate::attestation::inspect_sev_snp_report;
+    use crate::mesh::MeshPacket;
+    use crate::padding::unpad_plaintext;
+    use crate::room::RoomCommit;
+
+    // 1. Deterministic fuzz corpus across all wire parsers: must NEVER panic
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    for case in 0..250usize {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let len = (state as usize) % 260;
+        let mut bytes = vec![0u8; len];
+        for b in &mut bytes {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (state >> 56) as u8;
+        }
+
+        let _ = decode_lora_frame(&bytes);
+        let _ = unpad_plaintext(&bytes);
+        let _ = inspect_sev_snp_report(&bytes, &[0u8; 64]);
+        let s = String::from_utf8_lossy(&bytes);
+        let _ = InviteCapability::decode_fragment_token(&s);
+        let _ = serde_json::from_str::<RoomCommit>(&s);
+        let _ = serde_json::from_str::<MeshPacket>(&s);
+        if case % 25 == 0 {
+            let mut dec = SlipDecoder::default();
+            let _ = dec.push(&bytes);
+        }
+    }
+
+    // 2. Simultaneous handshake tie-breaking & key-compromise healing check
+    let now = 1_750_000_000_000u64;
+    let a = IdentityKeypair::generate(Some("peer-a"), now).unwrap();
+    let b = IdentityKeypair::generate(Some("peer-b"), now).unwrap();
+    let a_pk = EphemeralPrekey::generate(now, 600_000).unwrap();
+    let b_pk = EphemeralPrekey::generate(now, 600_000).unwrap();
+    let a_pkg = a_pk.sign_public_package(&a, "sim").unwrap();
+    let b_pkg = b_pk.sign_public_package(&b, "sim").unwrap();
+
+    // Both initiate simultaneously; deterministic winner keeps their initiation, loser accepts winner's!
+    let (_a_init_s, a_init) = TripleRatchetSession::initiate(&a, &b_pkg, "sim", now).unwrap();
+    let (_b_init_s, b_init) = TripleRatchetSession::initiate(&b, &a_pkg, "sim", now).unwrap();
+
+    let (mut winner_s, mut loser_s) = if simultaneous_init_local_wins(a.member_id(), b.member_id()) {
+        let (mut ws, init) = (_a_init_s, a_init);
+        let (ls, ack) = TripleRatchetSession::accept(&b, &b_pk, &init, Some(a.dsa_public_key())).unwrap();
+        ws.process_ack(&ack).unwrap();
+        (ws, ls)
+    } else {
+        let (mut ws, init) = (_b_init_s, b_init);
+        let (ls, ack) = TripleRatchetSession::accept(&a, &a_pk, &init, Some(b.dsa_public_key())).unwrap();
+        ws.process_ack(&ack).unwrap();
+        (ws, ls)
+    };
+
+    // Trigger manual PQ rekey on both sides concurrently -> must converge cleanly without deadlock!
+    winner_s.trigger_pq_rekey().unwrap();
+    loser_s.trigger_pq_rekey().unwrap();
+    let m1 = winner_s.encrypt(b"concurrent-rekey-1").unwrap();
+    assert_eq!(loser_s.decrypt(&m1).unwrap(), b"concurrent-rekey-1");
+    let m2 = loser_s.encrypt(b"concurrent-rekey-2").unwrap();
+    assert_eq!(winner_s.decrypt(&m2).unwrap(), b"concurrent-rekey-2");
+    let m3 = winner_s.encrypt(b"concurrent-rekey-3").unwrap();
+    assert_eq!(loser_s.decrypt(&m3).unwrap(), b"concurrent-rekey-3");
+    assert_eq!(winner_s.snapshot().pq_epoch, loser_s.snapshot().pq_epoch);
+    assert!(winner_s.snapshot().pq_epoch >= 3);
+}

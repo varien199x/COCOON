@@ -1,0 +1,334 @@
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use cocoon_core::attestation::{verify_relay_attestation, AttestationTrustLevel};
+use cocoon_core::room::{RoomAppPayload, RoomCommit, RoomMessageEnvelope, RoomSession, SealedInviteBlob};
+use futures_util::{SinkExt, StreamExt};
+use tokio::time::timeout;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::state::{now_ms, ClientFrame, RelayConfig, ServerFrame};
+use crate::{start_relay_server, RelayServerOptions, STRICT_CSP};
+
+async fn next_server_frame(
+    stream: &mut futures_util::stream::SplitStream<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    >,
+) -> ServerFrame {
+    let msg = timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("ws frame timeout")
+        .expect("ws stream ended")
+        .expect("ws read error");
+    match msg {
+        Message::Text(txt) => serde_json::from_str(&txt).expect("valid ServerFrame JSON"),
+        other => panic!("expected text frame, got {other:?}"),
+    }
+}
+
+async fn send_client_frame(
+    sink: &mut futures_util::stream::SplitSink<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        Message,
+    >,
+    frame: &ClientFrame,
+) {
+    let txt = serde_json::to_string(frame).unwrap();
+    sink.send(Message::Text(txt.into())).await.unwrap();
+}
+
+#[tokio::test]
+async fn e2e_disposable_room_single_use_invite_removal_and_active_expiration() {
+    let relay = start_relay_server(RelayServerOptions {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        sweep_interval_ms: 200,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // 1. Host connects & verifies honest ML-DSA-87 software quote
+    let (host_ws, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (mut host_tx, mut host_rx) = host_ws.split();
+    let host_hello = next_server_frame(&mut host_rx).await;
+    let (host_conn_id, host_nonce, host_att) = match host_hello {
+        ServerFrame::Hello {
+            conn_id,
+            nonce,
+            attestation,
+        } => (conn_id, nonce, attestation),
+        other => panic!("expected Hello, got {other:?}"),
+    };
+    assert!(!host_conn_id.is_empty());
+    let ver = verify_relay_attestation(&host_att, &host_nonce, None, None, None, now_ms());
+    assert!(ver.signature_valid);
+    assert_eq!(ver.trust_level, AttestationTrustLevel::SoftwareSelfSigned);
+
+    // 2. Host creates disposable room in cocoon-core and registers opaque routing token on relay
+    let now = now_ms();
+    let (mut host_room, _c1, init_inv) =
+        RoomSession::create("Zero-Knowledge Room", Some("Host"), 60_000, false, now).unwrap();
+    let single_inv = host_room.create_invite(true, 60_000, now).unwrap();
+
+    send_client_frame(
+        &mut host_tx,
+        &ClientFrame::CreateRoom {
+            routing_token: host_room.routing_token().to_string(),
+            expires_at_ms: host_room.snapshot().expires_at_ms,
+            invite_auth_token: init_inv.invite_auth_token(),
+            invite_single_use: false,
+            invite_expires_at_ms: init_inv.expires_at_ms,
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_server_frame(&mut host_rx).await,
+        ServerFrame::RoomReady { online_slots: 1, .. }
+    ));
+
+    send_client_frame(
+        &mut host_tx,
+        &ClientFrame::RegisterInvite {
+            routing_token: host_room.routing_token().to_string(),
+            invite_auth_token: single_inv.invite_auth_token(),
+            single_use: true,
+            expires_at_ms: single_inv.expires_at_ms,
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_server_frame(&mut host_rx).await,
+        ServerFrame::InviteRegistered { .. }
+    ));
+
+    // 3. Alice joins via single-use invite; relay never sees her display name or ML-DSA-87 key!
+    let (alice_ws, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (mut alice_tx, mut alice_rx) = alice_ws.split();
+    let _alice_hello = next_server_frame(&mut alice_rx).await;
+
+    let (alice_pending, _alice_pkg, alice_blob) =
+        RoomSession::prepare_join(&single_inv, Some("Alice-Secret-Name"), now_ms()).unwrap();
+    let blob_json_val = serde_json::to_value(&alice_blob).unwrap();
+    assert!(!blob_json_val.to_string().contains("Alice-Secret-Name"));
+
+    send_client_frame(
+        &mut alice_tx,
+        &ClientFrame::JoinRequest {
+            routing_token: single_inv.room_routing_token(),
+            invite_auth_token: single_inv.invite_auth_token(),
+            sealed_join_blob: blob_json_val.clone(),
+        },
+    )
+    .await;
+
+    assert!(matches!(
+        next_server_frame(&mut alice_rx).await,
+        ServerFrame::RoomReady { online_slots: 2, .. }
+    ));
+    let _alice_slot = next_server_frame(&mut alice_rx).await;
+
+    // Host receives opaque JoinRequest, unwraps with invite_secret, admits Alice in Epoch 2
+    let host_join_evt = next_server_frame(&mut host_rx).await;
+    let (alice_conn_id, recv_blob) = match host_join_evt {
+        ServerFrame::JoinRequest {
+            from_conn_id,
+            sealed_join_blob,
+            ..
+        } => (
+            from_conn_id,
+            serde_json::from_value::<SealedInviteBlob>(sealed_join_blob).unwrap(),
+        ),
+        other => panic!("expected JoinRequest, got {other:?}"),
+    };
+    let _host_slot = next_server_frame(&mut host_rx).await;
+
+    let pkg = host_room.unwrap_join_request(&recv_blob, now_ms()).unwrap();
+    let commit_e2 = host_room
+        .add_member(&pkg, Some(&single_inv.invite_id_hex()), now_ms())
+        .unwrap();
+
+    send_client_frame(
+        &mut host_tx,
+        &ClientFrame::RoomCommit {
+            routing_token: host_room.routing_token().to_string(),
+            commit: serde_json::to_value(&commit_e2).unwrap(),
+            target_conn_id: Some(alice_conn_id),
+            terminate: false,
+        },
+    )
+    .await;
+
+    let alice_commit_evt = next_server_frame(&mut alice_rx).await;
+    let recv_commit: RoomCommit = match alice_commit_evt {
+        ServerFrame::RoomCommit { commit, .. } => serde_json::from_value(commit).unwrap(),
+        other => panic!("expected RoomCommit, got {other:?}"),
+    };
+    let mut alice_room = alice_pending.complete_join(&recv_commit, now_ms()).unwrap();
+
+    // 4. Reusing single-use invite from an attacker MUST be rejected by the relay immediately
+    let (eve_ws, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (mut eve_tx, mut eve_rx) = eve_ws.split();
+    let _ = next_server_frame(&mut eve_rx).await;
+    send_client_frame(
+        &mut eve_tx,
+        &ClientFrame::JoinRequest {
+            routing_token: single_inv.room_routing_token(),
+            invite_auth_token: single_inv.invite_auth_token(),
+            sealed_join_blob: blob_json_val,
+        },
+    )
+    .await;
+    match next_server_frame(&mut eve_rx).await {
+        ServerFrame::Err { code, .. } => assert_eq!(code, "invite_used"),
+        other => panic!("expected invite_used error, got {other:?}"),
+    }
+
+    // 5. Encrypted message exchange with zero plaintext visible on the wire
+    let secret_text = "ULTRA-CONFIDENTIAL-RUST-WASM-MESSAGE-42";
+    let env = host_room
+        .encrypt_message(
+            &RoomAppPayload::Text {
+                msg_id: "msg-1".into(),
+                text: secret_text.into(),
+                display_name: "Host".into(),
+                sent_at_ms: now_ms(),
+                attachment: None,
+            },
+            now_ms(),
+        )
+        .unwrap();
+    let env_val = serde_json::to_value(&env).unwrap();
+    assert!(!env_val.to_string().contains(secret_text));
+
+    send_client_frame(
+        &mut host_tx,
+        &ClientFrame::RoomMsg {
+            routing_token: host_room.routing_token().to_string(),
+            envelope: env_val,
+        },
+    )
+    .await;
+
+    let alice_msg = next_server_frame(&mut alice_rx).await;
+    let recv_env: RoomMessageEnvelope = match alice_msg {
+        ServerFrame::RoomMsg { envelope, .. } => serde_json::from_value(envelope).unwrap(),
+        other => panic!("expected RoomMsg, got {other:?}"),
+    };
+    let decrypted = alice_room.decrypt_message(&recv_env, now_ms()).unwrap();
+    match decrypted {
+        RoomAppPayload::Text { text, .. } => assert_eq!(text, secret_text),
+        _ => panic!("expected Text payload"),
+    }
+
+    // 6. Explicit room termination immediately purges room from relay
+    let term_commit = host_room.terminate_room(now_ms()).unwrap();
+    send_client_frame(
+        &mut host_tx,
+        &ClientFrame::RoomCommit {
+            routing_token: host_room.routing_token().to_string(),
+            commit: serde_json::to_value(&term_commit).unwrap(),
+            target_conn_id: None,
+            terminate: true,
+        },
+    )
+    .await;
+    let _ = next_server_frame(&mut alice_rx).await; // RoomCommit
+    assert!(matches!(
+        next_server_frame(&mut alice_rx).await,
+        ServerFrame::RoomExpired { .. }
+    ));
+
+    let metrics = relay.metrics().await;
+    assert_eq!(metrics.active_rooms, 0);
+    assert!(metrics.expired_rooms_purged >= 1);
+    assert_eq!(metrics.relayed_messages, 1);
+
+    relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn adversarial_relay_enforces_ip_limits_malformed_frames_active_ttl_and_csp_headers() {
+    let mut cfg = RelayConfig::default();
+    cfg.max_conns_per_ip = 2;
+    cfg.max_rooms = 1;
+
+    let relay = start_relay_server(RelayServerOptions {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        config: cfg,
+        sweep_interval_ms: 150,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // 1. Check strict HTTP security headers on /health via raw TCP HTTP GET
+    let mut stream = tokio::net::TcpStream::connect(relay.local_addr).await.unwrap();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw_resp = String::new();
+    stream.read_to_string(&mut raw_resp).await.unwrap();
+    assert!(raw_resp.contains("200 OK"));
+    assert!(raw_resp.contains(STRICT_CSP));
+    assert!(raw_resp.to_lowercase().contains("referrer-policy: no-referrer"));
+    assert!(raw_resp.to_lowercase().contains("x-frame-options: deny"));
+    assert!(raw_resp.to_lowercase().contains("x-content-type-options: nosniff"));
+
+    // 2. Per-IP connection cap (2 allowed, 3rd rejected cleanly with ip_limit)
+    let (ws1, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (mut tx1, mut rx1) = ws1.split();
+    let _ = next_server_frame(&mut rx1).await;
+
+    let (ws2, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (_tx2, mut rx2) = ws2.split();
+    let _ = next_server_frame(&mut rx2).await;
+
+    let (ws3, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (_tx3, mut rx3) = ws3.split();
+    match next_server_frame(&mut rx3).await {
+        ServerFrame::Err { code, .. } => assert_eq!(code, "ip_limit"),
+        other => panic!("expected ip_limit, got {other:?}"),
+    }
+
+    // 3. Malformed JSON frame rejected without dropping healthy connection
+    tx1.send(Message::Text("{not-valid-json".into())).await.unwrap();
+    match next_server_frame(&mut rx1).await {
+        ServerFrame::Err { code, .. } => assert_eq!(code, "malformed_frame"),
+        other => panic!("expected malformed_frame, got {other:?}"),
+    }
+
+    // 4. Short-lived room is actively purged by background sweeper without user activity
+    let rt = "a".repeat(64);
+    let inv = "b".repeat(64);
+    send_client_frame(
+        &mut tx1,
+        &ClientFrame::CreateRoom {
+            routing_token: rt.clone(),
+            expires_at_ms: now_ms() + 300,
+            invite_auth_token: inv,
+            invite_single_use: false,
+            invite_expires_at_ms: now_ms() + 300,
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_server_frame(&mut rx1).await,
+        ServerFrame::RoomReady { .. }
+    ));
+
+    // Wait for background sweeper to fire and push RoomExpired
+    assert!(matches!(
+        next_server_frame(&mut rx1).await,
+        ServerFrame::RoomExpired { .. }
+    ));
+    assert_eq!(relay.metrics().await.active_rooms, 0);
+
+    relay.shutdown().await;
+}
