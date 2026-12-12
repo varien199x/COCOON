@@ -31,6 +31,7 @@ pub struct AppContext {
     pub enclave: RelayEnclave,
     pub state: Mutex<RelayState>,
     pub static_dir: Option<PathBuf>,
+    pub loopback_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -87,10 +88,12 @@ pub async fn start_relay_server(opts: RelayServerOptions) -> std::io::Result<Run
         }
     });
 
+    let loopback_only = opts.bind_addr.ip().is_loopback();
     let ctx = Arc::new(AppContext {
         enclave,
         state: Mutex::new(RelayState::new(opts.config)),
         static_dir: canonical_static,
+        loopback_only,
     });
 
     // Active expiration sweeper: purges expired rooms & queued ciphertext independently of user activity
@@ -190,6 +193,7 @@ async fn health_handler(State(ctx): State<Arc<AppContext>>) -> Response {
         "relay_id": ctx.enclave.relay_id,
         "claimed_mode": ctx.enclave.claimed_mode,
         "serving_app": ctx.static_dir.is_some(),
+        "loopback_only": ctx.loopback_only,
     });
     let mut resp = (StatusCode::OK, axum::Json(body)).into_response();
     apply_security_headers(resp.headers_mut(), true);

@@ -150,7 +150,8 @@ pub struct EphemeralPrekey {
 impl EphemeralPrekey {
     pub fn generate(now_ms: u64, ttl_ms: u64) -> Result<Self> {
         let id_bytes = random_bytes::<8>()?;
-        let key_id = u64::from_be_bytes(id_bytes);
+        // Mask to 52 bits (< Number.MAX_SAFE_INTEGER) so JSON interop with JavaScript is 100% lossless.
+        let key_id = (u64::from_be_bytes(id_bytes) & 0x000F_FFFF_FFFF_FFFF).max(1);
         let x25519 = X25519Keypair::generate()?;
         let ml_kem = MlKemKeypair::generate()?;
         Ok(Self {

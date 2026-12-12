@@ -85,7 +85,15 @@ export class WasmRoom {
 
 export function chunk_lora_slip_bytes(payload: Uint8Array | number[]): Array<any>;
 
+export function export_archive_passphrase_json(payload_json: string, passphrase: string): string;
+
+export function export_archive_recovery_json(payload_json: string, recovery_secret: string): string;
+
+export function generate_archive_recovery_secret(): string;
+
 export function inspect_invite_token_json(raw_input: string): string;
+
+export function open_archive_json(archive_json: string, secret: string): string;
 
 export function protocol_info_json(): string;
 
@@ -108,7 +116,11 @@ export interface InitOutput {
     readonly __wbg_wasmpendingjoin_free: (a: number, b: number) => void;
     readonly __wbg_wasmroom_free: (a: number, b: number) => void;
     readonly chunk_lora_slip_bytes: (a: number, b: number, c: number) => void;
+    readonly export_archive_passphrase_json: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly export_archive_recovery_json: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly generate_archive_recovery_secret: (a: number) => void;
     readonly inspect_invite_token_json: (a: number, b: number, c: number) => void;
+    readonly open_archive_json: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly protocol_info_json: (a: number) => void;
     readonly run_wasm_crypto_selftest_json: (a: number, b: number) => void;
     readonly simulate_lora_hop_json: (a: number, b: number, c: number) => void;

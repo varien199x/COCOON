@@ -1,0 +1,60 @@
+name: Build Portable Releases (Windows / macOS / Linux)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: cocoon-v4-linux-x86_64
+            ext: tar.gz
+          - os: macos-14
+            artifact: cocoon-v4-macos-arm64
+            ext: tar.gz
+          - os: windows-latest
+            artifact: cocoon-v4-windows-x86_64
+            ext: zip
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - run: cargo install --locked wasm-bindgen-cli --version 0.2.130
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build WASM, native relay, web client, and portable bundle
+        shell: bash
+        run: |
+          cargo build -p cocoon-wasm --target wasm32-unknown-unknown --release --locked
+          wasm-bindgen --target web --out-dir app/src/wasm target/wasm32-unknown-unknown/release/cocoon_wasm.wasm
+          cargo build -p cocoon-relay --release --locked
+          npm --prefix app ci
+          npm --prefix app run build
+          npm --prefix app run test
+          node scripts/package-portable.mjs
+
+      - name: Archive portable bundle
+        shell: bash
+        run: |
+          if [ "${{ matrix.ext }}" = "zip" ]; then
+            powershell -NoProfile -Command "Compress-Archive -Path dist-portable/* -DestinationPath ${{ matrix.artifact }}.zip"
+          else
+            chmod +x dist-portable/start-cocoon.sh dist-portable/cocoon-relay
+            tar -czf "${{ matrix.artifact }}.tar.gz" -C dist-portable .
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}.${{ matrix.ext }}

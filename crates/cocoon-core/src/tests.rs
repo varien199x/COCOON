@@ -629,3 +629,87 @@ fn adversarial_parser_fuzzing_and_post_compromise_recovery_invariants() {
     assert_eq!(winner_s.snapshot().pq_epoch, loser_s.snapshot().pq_epoch);
     assert!(winner_s.snapshot().pq_epoch >= 3);
 }
+
+#[test]
+fn encrypted_cocoon_archive_argon2id_recovery_zero_cleartext_and_dos_bounds() {
+    use crate::archive::{
+        export_archive_with_passphrase, export_archive_with_recovery_secret,
+        generate_recovery_secret, open_archive, ArchiveKdf, ArchiveMessage, ArchivePayload,
+    };
+
+    let payload = ArchivePayload {
+        room_name: "Secret Incident Room".into(),
+        exported_at_ms: 1_750_000_000_000,
+        participants: vec!["Alice-Secret".into(), "Bob-Secret".into()],
+        messages: vec![ArchiveMessage {
+            sender_name: "Alice-Secret".into(),
+            text: "TOP-SECRET-ARCHIVE-PLAINTEXT-2027".into(),
+            sent_at_ms: 1_750_000_000_123,
+            attachment: None,
+        }],
+    };
+
+    // 1. Argon2id passphrase roundtrip & zero cleartext metadata leak
+    let archive = export_archive_with_passphrase(&payload, "correct-horse-battery").unwrap();
+    let serialized = serde_json::to_string(&archive).unwrap();
+    assert!(!serialized.contains("Secret Incident Room"));
+    assert!(!serialized.contains("Alice-Secret"));
+    assert!(!serialized.contains("TOP-SECRET-ARCHIVE-PLAINTEXT-2027"));
+    assert!(!serialized.contains("1750000000000"));
+
+    let opened = open_archive(&archive, "correct-horse-battery").unwrap();
+    assert_eq!(opened.room_name, "Secret Incident Room");
+    assert_eq!(opened.messages.len(), 1);
+    assert_eq!(opened.messages[0].text, "TOP-SECRET-ARCHIVE-PLAINTEXT-2027");
+
+    // Wrong passphrase MUST fail
+    assert_eq!(
+        open_archive(&archive, "wrong-passphrase-123").err(),
+        Some(CocoonError::AeadFailure)
+    );
+
+    // Tampered ciphertext MUST fail
+    let mut bad = archive.clone();
+    let mut ct = b64_decode(&bad.ciphertext_b64).unwrap();
+    ct[0] ^= 0xFF;
+    bad.ciphertext_b64 = b64_encode(&ct);
+    assert_eq!(
+        open_archive(&bad, "correct-horse-battery").err(),
+        Some(CocoonError::AeadFailure)
+    );
+
+    // Malicious Argon2id memory-bomb (2 GiB!) MUST be rejected BEFORE allocation
+    let mut mem_bomb = archive.clone();
+    mem_bomb.kdf = ArchiveKdf::Argon2id {
+        m_cost_kib: 2_097_152,
+        t_cost: 3,
+        p_cost: 1,
+    };
+    assert!(matches!(
+        open_archive(&mem_bomb, "correct-horse-battery"),
+        Err(CocoonError::DowngradeOrVersionMismatch(_))
+    ));
+
+    // Malicious Argon2id downgrade (1 MiB!) MUST be rejected
+    let mut downgrade = archive.clone();
+    downgrade.kdf = ArchiveKdf::Argon2id {
+        m_cost_kib: 1024,
+        t_cost: 1,
+        p_cost: 1,
+    };
+    assert!(matches!(
+        open_archive(&downgrade, "correct-horse-battery"),
+        Err(CocoonError::DowngradeOrVersionMismatch(_))
+    ));
+
+    // 2. 256-bit generated recovery secret roundtrip
+    let recovery = generate_recovery_secret().unwrap();
+    let rec_archive = export_archive_with_recovery_secret(&payload, &recovery).unwrap();
+    let rec_opened = open_archive(&rec_archive, &recovery).unwrap();
+    assert_eq!(rec_opened.messages[0].text, "TOP-SECRET-ARCHIVE-PLAINTEXT-2027");
+    let other_recovery = generate_recovery_secret().unwrap();
+    assert_eq!(
+        open_archive(&rec_archive, &other_recovery).err(),
+        Some(CocoonError::AeadFailure)
+    );
+}

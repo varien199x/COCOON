@@ -1,0 +1,19 @@
+# Minimal privacy-preserving Caddy reverse proxy for COCOON v4
+# Replace {$COCOON_DOMAIN} with your domain (e.g. cocoon.example.org).
+# Caddy provisions and renews TLS certificates automatically via Let's Encrypt.
+
+{$COCOON_DOMAIN:localhost} {
+	# Discard HTTP access logs by default to avoid retaining client IPs or request timing.
+	log {
+		output discard
+	}
+
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+		-Server
+	}
+
+	reverse_proxy cocoon-relay:8787
+}

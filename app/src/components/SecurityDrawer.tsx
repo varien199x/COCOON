@@ -1,17 +1,11 @@
-import React, { useState } from 'react';
-import type {
-  ActiveTransportKind,
-  WireTapEntry,
-} from '../engine/transport';
-import type {
-  AttestationVerification,
-  LoraSimulationSummary,
-  PinnedRelay,
-  ProtocolInfo,
-  RelayAttestationQuote,
-  RoomSnapshot,
-  SafetyNumber,
-  WasmSelfTestResult,
+import React, { useRef, useState } from 'react';
+import type { SessionState } from '../engine/session';
+import type { PrivacyMode } from '../engine/transport';
+import {
+  chunkLoraSlipWasm,
+  WasmLoraBridgeCodec,
+  type AttestationVerification,
+  type SafetyNumber,
 } from '../engine/wasm';
 import {
   AlertIcon,
@@ -27,31 +21,21 @@ import {
   UploadIcon,
 } from './Icons';
 
+interface SerialPortLike {
+  open(options: { baudRate: number }): Promise<void>;
+  close(): Promise<void>;
+  writable: WritableStream<Uint8Array> | null;
+}
+
 interface SecurityDrawerProps {
-  protocolInfo: ProtocolInfo | null;
-  room: RoomSnapshot | null;
-  roomSafetyFingerprint: string;
-  localFingerprint: string;
-  transportKind: ActiveTransportKind;
-  relayUrl: string;
-  attestation: AttestationVerification | null;
-  attestationQuote: RelayAttestationQuote | null;
-  pinnedRelay: PinnedRelay | null;
-  wireTap: WireTapEntry[];
-  lastLoraSim: LoraSimulationSummary | null;
-  loraSerialSupported: boolean;
-  loraSerialConnected: boolean;
-  selfTestResult: WasmSelfTestResult | null;
+  state: SessionState;
   selectedPeerSafety: { name: string; safety: SafetyNumber } | null;
-  sneakernetExport: string;
-  sneakernetStatus: { kind: 'ok' | 'err'; text: string } | null;
   onClose: () => void;
   onRekeyRoom: () => void;
   onRunSelfTest: () => void;
   onResetRelayPin: () => void;
+  onChangePrivacyMode: (mode: PrivacyMode) => void;
   onSimulateLora: () => void;
-  onToggleLoraSerial: () => void;
-  onDownloadSneakernet: () => void;
   onImportSneakernet: (raw: string) => void;
   onClearWireTap: () => void;
 }
@@ -68,29 +52,80 @@ function formatClock(ts: number): string {
 }
 
 function trustBadge(att: AttestationVerification | null): { cls: string; label: string } {
-  if (!att) return { cls: 'badge muted', label: 'OFFLINE / LOCAL' };
-  if (att.pin_mismatch) return { cls: 'badge err', label: 'PIN MISMATCH' };
+  if (!att) return { cls: 'badge muted', label: 'LOCAL / OFFLINE' };
+  if (att.pin_mismatch) return { cls: 'badge err', label: 'IDENTITY CHANGED' };
   if (!att.signature_valid) return { cls: 'badge err', label: 'INVALID QUOTE' };
-  if (att.trust_level === 'HARDWARE_TEE_VERIFIED') {
-    return { cls: 'badge ok', label: 'HARDWARE TEE VERIFIED' };
-  }
+  if (att.trust_level === 'HARDWARE_TEE_VERIFIED') return { cls: 'badge ok', label: 'HARDWARE TEE VERIFIED' };
   if (att.trust_level === 'HARDWARE_REPORT_UNVERIFIED_CHAIN') {
-    return { cls: 'badge warn', label: 'HW REPORT (UNVERIFIED CHAIN)' };
+    return { cls: 'badge warn', label: 'HW REPORT (UNVERIFIED)' };
   }
-  return { cls: 'badge info', label: 'SOFTWARE RELAY (UNTRUSTED)' };
+  return { cls: 'badge info', label: 'SOFTWARE RELAY' };
 }
 
 export function SecurityDrawer(props: SecurityDrawerProps) {
+  const { state } = props;
   const [tab, setTab] = useState<TabKey>('security');
   const [importText, setImportText] = useState('');
-  const badge = trustBadge(props.attestation);
+  const [loraConnected, setLoraConnected] = useState(false);
+  const [loraStatus, setLoraStatus] = useState<string | null>(null);
+  const portRef = useRef<SerialPortLike | null>(null);
+  const codecRef = useRef<WasmLoraBridgeCodec | null>(null);
+  const serialSupported = typeof navigator !== 'undefined' && 'serial' in navigator;
+  const badge = trustBadge(state.attestation);
+
+  const toggleLoraSerial = async () => {
+    if (portRef.current) {
+      try {
+        await portRef.current.close();
+      } catch {
+        // ignore
+      }
+      portRef.current = null;
+      codecRef.current?.free();
+      codecRef.current = null;
+      setLoraConnected(false);
+      setLoraStatus('USB radio disconnected.');
+      return;
+    }
+    try {
+      const serial = (navigator as unknown as { serial?: { requestPort: () => Promise<SerialPortLike> } }).serial;
+      if (!serial) return;
+      const port = await serial.requestPort();
+      await port.open({ baudRate: 115200 });
+      portRef.current = port;
+      codecRef.current = new WasmLoraBridgeCodec();
+      setLoraConnected(true);
+      setLoraStatus('USB LoRa TNC connected.');
+      if (state.sneakernetExport && port.writable) {
+        const frames = chunkLoraSlipWasm(new TextEncoder().encode(state.sneakernetExport));
+        const writer = port.writable.getWriter();
+        try {
+          for (const f of frames) await writer.write(f);
+        } finally {
+          writer.releaseLock();
+        }
+        setLoraStatus(`Sent ${frames.length} binary 230B LoRa frame(s) over USB Serial.`);
+      }
+    } catch (err) {
+      setLoraStatus(err instanceof Error ? err.message : 'USB LoRa connection cancelled.');
+    }
+  };
+
+  const downloadSneakernet = () => {
+    if (!state.sneakernetExport) return;
+    const url = URL.createObjectURL(new Blob([state.sneakernetExport], { type: 'application/json' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `cocoon-v4-${Date.now()}.cocoon`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
 
   return (
-    <aside className="drawer" aria-label="Security and Network Inspector">
+    <aside className="drawer" aria-label="Advanced Security and Network Inspector">
       <div className="drawer-head">
         <span className="drawer-title">
-          <TerminalIcon size={14} />
-          Security Inspector
+          <TerminalIcon size={14} /> Advanced Inspector
         </span>
         <button type="button" className="icon-btn" onClick={props.onClose} aria-label="Close inspector">
           <CloseIcon size={15} />
@@ -105,7 +140,7 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
           className={`drawer-tab ${tab === 'security' ? 'active' : ''}`}
           onClick={() => setTab('security')}
         >
-          Encryption
+          Security
         </button>
         <button
           type="button"
@@ -114,7 +149,7 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
           className={`drawer-tab ${tab === 'network' ? 'active' : ''}`}
           onClick={() => setTab('network')}
         >
-          Network &amp; LoRa
+          Transport &amp; Radio
         </button>
         <button
           type="button"
@@ -123,7 +158,7 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
           className={`drawer-tab ${tab === 'wire' ? 'active' : ''}`}
           onClick={() => setTab('wire')}
         >
-          Wire ({props.wireTap.length})
+          Wire ({state.wireTap.length})
         </button>
       </div>
 
@@ -132,38 +167,34 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
           <>
             <section className="panel-block">
               <div className="panel-row">
-                <span className="eyebrow">Cryptographic Engine</span>
+                <span className="eyebrow">Cryptographic State</span>
                 <span className="badge ok">RUST / WASM</span>
               </div>
-              <p className="caption">
-                Private keys and ratcheted epoch secrets stay strictly inside WebAssembly linear
-                memory and are zeroized on leave or expiration. Zero plaintext persistence.
-              </p>
-              {props.protocolInfo && (
+              {state.protocolInfo && (
                 <div className="kv-list">
                   <div>
                     <span>Suite</span>
-                    <code>{props.protocolInfo.suite_id}</code>
+                    <code>{state.protocolInfo.suite_id}</code>
                   </div>
                   <div>
-                    <span>Room Epoch</span>
-                    <code>{props.room ? `Epoch ${props.room.epoch}` : 'No active room'}</code>
+                    <span>Epoch</span>
+                    <code>{state.room ? `Epoch ${state.room.epoch}` : '—'}</code>
                   </div>
                   <div>
-                    <span>Your Identity</span>
-                    <code>{props.localFingerprint || '—'}</code>
+                    <span>Your Fingerprint</span>
+                    <code>{state.localFingerprint || '—'}</code>
                   </div>
                   <div>
-                    <span>Room Safety Code</span>
-                    <code>{props.roomSafetyFingerprint || '—'}</code>
+                    <span>Room Fingerprint</span>
+                    <code>{state.roomSafetyFingerprint || '—'}</code>
                   </div>
                 </div>
               )}
 
               <div className="btn-group">
-                {props.room && !props.room.terminated && (
+                {state.room && !state.room.terminated && (
                   <button type="button" className="btn btn-primary" onClick={props.onRekeyRoom}>
-                    <RefreshIcon size={13} /> Rotate Room Keys (PCS)
+                    <RefreshIcon size={13} /> Rotate Keys
                   </button>
                 )}
                 <button type="button" className="btn" onClick={props.onRunSelfTest}>
@@ -171,12 +202,12 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
                 </button>
               </div>
 
-              {props.selfTestResult && (
-                <div className={`callout ${props.selfTestResult.ok ? 'ok' : 'err'}`}>
+              {state.selfTest && (
+                <div className={`callout ${state.selfTest.ok ? 'ok' : 'err'}`}>
                   <CheckIcon size={14} />
                   <span>
-                    Triple Ratchet KAT passed in WASM (PQ epoch {props.selfTestResult.pq_epoch}, padded
-                    ciphertext {props.selfTestResult.padded_ct_bytes}B).
+                    Triple Ratchet KAT passed (PQ epoch {state.selfTest.pq_epoch}, padded ciphertext{' '}
+                    {state.selfTest.padded_ct_bytes}B).
                   </span>
                 </div>
               )}
@@ -184,19 +215,15 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
 
             {props.selectedPeerSafety && (
               <section className="panel-block">
-                <div className="panel-row">
-                  <span className="eyebrow">Safety Number · {props.selectedPeerSafety.name}</span>
-                </div>
+                <span className="eyebrow">Safety Number · {props.selectedPeerSafety.name}</span>
                 <div className="safety-grid">
-                  {props.selectedPeerSafety.safety.blocks.map((b, idx) => (
-                    <span key={idx} className="safety-cell">
+                  {props.selectedPeerSafety.safety.blocks.map((b, i) => (
+                    <span key={i} className="safety-cell">
                       {b}
                     </span>
                   ))}
                 </div>
-                <p className="caption">
-                  Compare these 60 digits out-of-band to verify neither identity key was substituted.
-                </p>
+                <p className="caption">Compare out-of-band to verify no key substitution occurred.</p>
               </section>
             )}
 
@@ -205,43 +232,36 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
                 <span className="eyebrow">Relay Attestation</span>
                 <span className={badge.cls}>{badge.label}</span>
               </div>
-              {props.attestation ? (
+              {state.attestation ? (
                 <>
-                  <div className={`callout ${props.attestation.pin_mismatch ? 'err' : 'info'}`}>
-                    {props.attestation.pin_mismatch ? <AlertIcon size={14} /> : <CpuIcon size={14} />}
-                    <span>{props.attestation.reason}</span>
+                  <div className={`callout ${state.attestation.pin_mismatch ? 'err' : 'info'}`}>
+                    {state.attestation.pin_mismatch ? <AlertIcon size={14} /> : <CpuIcon size={14} />}
+                    <span>{state.attestation.reason}</span>
                   </div>
-                  {props.attestationQuote && (
+                  {state.attestationQuote && (
                     <div className="kv-list">
                       <div>
-                        <span>Endpoint</span>
-                        <code>{props.relayUrl}</code>
-                      </div>
-                      <div>
                         <span>Relay ID</span>
-                        <code>{props.attestationQuote.relay_id}</code>
+                        <code>{state.attestationQuote.relay_id}</code>
                       </div>
                       <div>
                         <span>Platform</span>
-                        <code>{props.attestationQuote.platform}</code>
+                        <code>{state.attestationQuote.platform}</code>
                       </div>
                       <div>
                         <span>Binary SHA-384</span>
-                        <code>{props.attestationQuote.code_measurement_sha384.slice(0, 28)}…</code>
+                        <code>{state.attestationQuote.code_measurement_sha384.slice(0, 24)}…</code>
                       </div>
                     </div>
                   )}
-                  {props.pinnedRelay && (
+                  {state.pinnedRelay && (
                     <button type="button" className="btn btn-danger" onClick={props.onResetRelayPin}>
-                      Clear Relay Key Pin &amp; Reconnect
+                      Clear Relay Key Pin
                     </button>
                   )}
                 </>
               ) : (
-                <p className="caption">
-                  Using local browser mesh or disconnected. End-to-end encryption does not depend on
-                  relay trust.
-                </p>
+                <p className="caption">No remote relay quote (same-device demo or offline).</p>
               )}
             </section>
           </>
@@ -251,43 +271,61 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
           <>
             <section className="panel-block">
               <div className="panel-row">
-                <span className="eyebrow">Active Transport</span>
-                <span className="badge info">{props.transportKind.toUpperCase()}</span>
+                <span className="eyebrow">Transport Policy</span>
+                <span className="badge info">{state.transportKind.toUpperCase()}</span>
               </div>
-              <p className="caption">
-                Relay-only privacy mode is active by default: direct peer IP addresses and third-party
-                STUN servers are never contacted automatically.
-              </p>
+              <fieldset className="radio-fieldset">
+                <legend>Preference (applies to next connection)</legend>
+                <label className="radio-row">
+                  <input
+                    type="radio"
+                    name="drawerPrivacy"
+                    checked={state.privacyMode === 'auto'}
+                    onChange={() => props.onChangePrivacyMode('auto')}
+                  />
+                  <span>
+                    <strong>Automatic connection</strong>
+                    <small>Direct P2P when possible, relay fallback.</small>
+                  </span>
+                </label>
+                <label className="radio-row">
+                  <input
+                    type="radio"
+                    name="drawerPrivacy"
+                    checked={state.privacyMode === 'hide-ip'}
+                    onChange={() => props.onChangePrivacyMode('hide-ip')}
+                  />
+                  <span>
+                    <strong>Hide my IP from other participants</strong>
+                    <small>Relay-only; relay infrastructure can still observe connection metadata.</small>
+                  </span>
+                </label>
+              </fieldset>
             </section>
 
             <section className="panel-block">
               <div className="panel-row">
                 <span className="eyebrow">LoRa / Meshtastic 230B Radio</span>
-                <span className="badge muted">{props.loraSerialConnected ? 'LINKED' : 'OPTIONAL'}</span>
+                <span className="badge muted">{loraConnected ? 'CONNECTED' : 'OPTIONAL'}</span>
               </div>
-              <p className="caption">
-                Compact binary 230-byte MTU framing with CRC-16/CCITT-FALSE and Selective ACK
-                retransmission, running natively inside Rust/WASM.
-              </p>
               <div className="btn-group">
                 <button type="button" className="btn" onClick={props.onSimulateLora}>
-                  <RadioIcon size={13} /> Simulate 230B LoRa Hop
+                  <RadioIcon size={13} /> Simulate 230B Hop
                 </button>
-                {props.loraSerialSupported && (
-                  <button type="button" className="btn" onClick={props.onToggleLoraSerial}>
-                    <RadioIcon size={13} />
-                    {props.loraSerialConnected ? 'Disconnect USB Radio' : 'Connect USB Serial TNC'}
+                {serialSupported && (
+                  <button type="button" className="btn" onClick={() => void toggleLoraSerial()}>
+                    <RadioIcon size={13} /> {loraConnected ? 'Disconnect USB' : 'USB Serial TNC'}
                   </button>
                 )}
               </div>
-              {props.lastLoraSim && (
+              {loraStatus && <p className="caption">{loraStatus}</p>}
+              {state.lastLoraSim && (
                 <div className="callout ok">
                   <CheckIcon size={14} />
                   <span>
-                    {props.lastLoraSim.total_bytes}B → {props.lastLoraSim.chunk_count} frames (max{' '}
-                    {props.lastLoraSim.max_chunk_bytes}B, {props.lastLoraSim.corrupted_frames_dropped}{' '}
-                    corrupt dropped, {props.lastLoraSim.retransmitted_chunks} SACK recovered, ~
-                    {props.lastLoraSim.airtime_estimate_ms}ms airtime).
+                    {state.lastLoraSim.total_bytes}B → {state.lastLoraSim.chunk_count} frames (max{' '}
+                    {state.lastLoraSim.max_chunk_bytes}B, {state.lastLoraSim.corrupted_frames_dropped}{' '}
+                    corrupt dropped, {state.lastLoraSim.retransmitted_chunks} SACK recovered).
                   </span>
                 </div>
               )}
@@ -298,13 +336,9 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
                 <span className="eyebrow">Offline .cocoon Transfer</span>
                 <PackageIcon size={14} />
               </div>
-              <p className="caption">
-                Export or import signed commits and encrypted envelopes offline via USB drive or
-                clipboard.
-              </p>
-              {props.sneakernetExport && (
-                <button type="button" className="btn" onClick={props.onDownloadSneakernet}>
-                  <DownloadIcon size={13} /> Download Latest Encrypted Packet (.cocoon)
+              {state.sneakernetExport && (
+                <button type="button" className="btn" onClick={downloadSneakernet}>
+                  <DownloadIcon size={13} /> Download Latest Packet (.cocoon)
                 </button>
               )}
               <textarea
@@ -312,7 +346,7 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
                 className="mono-input"
                 value={importText}
                 onChange={(e) => setImportText(e.target.value)}
-                placeholder="Paste .cocoon JSON packet to import offline…"
+                placeholder="Paste .cocoon JSON packet…"
               />
               <button
                 type="button"
@@ -325,9 +359,9 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
               >
                 <UploadIcon size={13} /> Import Offline Packet
               </button>
-              {props.sneakernetStatus && (
-                <div className={`callout ${props.sneakernetStatus.kind}`}>
-                  <span>{props.sneakernetStatus.text}</span>
+              {state.sneakernetNotice && (
+                <div className={`callout ${state.sneakernetNotice.kind}`}>
+                  <span>{state.sneakernetNotice.text}</span>
                 </div>
               )}
             </section>
@@ -338,21 +372,17 @@ export function SecurityDrawer(props: SecurityDrawerProps) {
           <section className="panel-block">
             <div className="panel-row">
               <span className="eyebrow">Opaque Wire Frames</span>
-              {props.wireTap.length > 0 && (
+              {state.wireTap.length > 0 && (
                 <button type="button" className="btn btn-sm" onClick={props.onClearWireTap}>
                   Clear
                 </button>
               )}
             </div>
-            <p className="caption">
-              Every frame transmitted over the network contains only opaque routing tokens and
-              padded ciphertext.
-            </p>
-            {props.wireTap.length === 0 ? (
+            {state.wireTap.length === 0 ? (
               <p className="caption">No frames observed yet.</p>
             ) : (
               <div className="wire-list">
-                {props.wireTap.map((entry) => (
+                {state.wireTap.map((entry) => (
                   <div key={entry.id} className="wire-card">
                     <div className="wire-meta">
                       <span className={`wire-dir ${entry.direction}`}>{entry.direction.toUpperCase()}</span>

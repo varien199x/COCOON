@@ -4,7 +4,7 @@
 
 COCOON v4 replaces the legacy JavaScript cryptographic implementation and Node.js relay with a unified **Rust + WebAssembly** architecture:
 
-- **`crates/cocoon-core`**: Pure-Rust (`#![forbid(unsafe_code)]`) protocol and cryptographic engine built on audited RustCrypto FIPS 203/204 crates (`ml-kem 0.3.7`, `ml-dsa 0.1.3`, `x25519-dalek 3.0.0`, `chacha20poly1305 0.11.0`, `hkdf 0.13.0`, `sha2 0.11.3`, `sha3 0.12.0`, `zeroize 1.9.2`, `subtle 2.6.1`).
+- **`crates/cocoon-core`**: Pure-Rust (`#![forbid(unsafe_code)]`) protocol and cryptographic engine built on audited RustCrypto FIPS 203/204 crates (`ml-kem 0.3.7`, `ml-dsa 0.1.3`, `x25519-dalek 3.0.0`, `chacha20poly1305 0.11.0`, `argon2 0.6.0`, `hkdf 0.13.0`, `sha2 0.11.3`, `sha3 0.12.0`, `zeroize 1.9.2`, `subtle 2.6.1`).
 - **`crates/cocoon-wasm`**: `wasm-bindgen` wrapper compiled to `wasm32-unknown-unknown`. All secret keys, ratchet states, and group epoch secrets live exclusively inside WASM linear memory behind opaque handles implementing `Drop` + `Zeroize`; raw secret key material never enters the JavaScript heap.
 - **`crates/cocoon-relay`**: Single-executable zero-knowledge Rust relay (Axum + Tokio) enforcing opaque routing tokens, active background room expiration, global/per-IP connection and memory caps, zero PII logging, and strict HTTP security headers.
 
@@ -20,6 +20,7 @@ Suite identifier: `cocoon-v4/X25519+ML-KEM-1024/ML-DSA-87/XChaCha20-Poly1305/HKD
 | Hybrid Key Encapsulation | `X25519 + ML-KEM-1024` | RFC 7748 + NIST FIPS 203, combined via X-Wing-style `SHA3-256` combiner with contributory low-order rejection |
 | Message AEAD | `XChaCha20-Poly1305` | 192-bit random nonces, canonical length-prefixed binary AAD |
 | Key Derivation & MAC | `HKDF-SHA-384` / `HMAC-SHA-384` | Domain-separated info labels; constant-time MAC verification (`subtle`) |
+| Archive Passphrase KDF | `Argon2id` (`argon2 0.6.0`) | Default `32 MiB`, `t=3`, `p=1`; strict parse bounds (`16..128 MiB`, `t=2..10`, `p=1..4`) |
 | Traffic Size Padding | Bucket Padding | `[u32_be len][plaintext][csprng_pad]` rounded to `256 B .. 512 KiB` powers of two before AEAD |
 
 ### 2.1 Separated Keys & Triple Ratchet (`crates/cocoon-core/src/ratchet.rs`)
@@ -47,6 +48,22 @@ COCOON strictly separates three attestation states and never displays a verified
 2. `HARDWARE_REPORT_UNVERIFIED_CHAIN`: Relay supplied a structurally valid AMD SEV-SNP v2+ binary report (`>=1184 B`, `DEBUG=0`, `report_data == SHA-384(challenge || dsa_pub || kem_pub)`), but no manufacturer VCEK/ARK root-of-trust verifier or pinned measurement was configured.
 3. `HARDWARE_TEE_VERIFIED`: Returned **only** when report structure, `DEBUG=0`, challenge-bound `report_data`, expected workload measurement, AND manufacturer-rooted certificate/signature verification all succeed.
 
+### 2.4 Encrypted `.cocoon` Conversation Archives (`crates/cocoon-core/src/archive.rs`)
+Conversations remain disposable by default, with optional client-side encrypted export (`format: "cocoon-archive-v4"`, `v: 4`):
+- **Independent Archive Key**: Each export generates a fresh random 256-bit `archive_key` inside WASM linear memory. Live room keys, identity keys, and ratchet state are **never** exported.
+- **Key Wrapping Modes**:
+  1. `argon2id`: Wraps `archive_key` with `XChaCha20-Poly1305` under a key derived by `Argon2id` (`32 MiB`, `t=3`, `p=1`, random 16-byte salt). Untrusted archive headers are bounded (`16 MiB <= m <= 128 MiB`, `2 <= t <= 10`, `1 <= p <= 4`, archive `<= 16 MiB`) to prevent KDF memory-bomb DoS.
+  2. `recovery-secret`: Wraps `archive_key` under `HKDF-SHA-384(secret_256bit, salt, "cocoon/v4/archive-recovery-wrap")` using a randomly generated 256-bit secret formatted in 8-hex-char groups.
+- **Zero Cleartext Conversation Metadata**: Room name, participant names, timestamps, messages, and attachments are serialized, bucket-padded, and encrypted inside `payload_ct` with canonical AAD binding `(format, v, mode, kdf_params, salt, wrap_nonce, wrapped_key, payload_nonce)`. Only cryptographic framing parameters appear outside the ciphertext.
+- **Offline Read-Only Viewer**: Archives decrypt entirely locally inside WASM without network requests, automatic media/link fetches, or developer key-recovery paths.
+
+### 2.5 Transport Privacy Policy & Minimal VPS Hosting
+- **Two Connection Modes**:
+  - `Hide my IP from other participants` (default): WebSocket relay only; zero direct WebRTC dialing and zero third-party STUN requests.
+  - `Automatic connection`: Relay rendezvous plus optional direct WebRTC DataChannel (still zero hardcoded third-party STUN servers; direct peers see each other's network address).
+- **Minimal Hosting (`deploy/`)**: Caddy (automatic HTTPS, `log { output discard }`, HSTS) reverse-proxying to a non-root, read-only `cocoon-relay` process (`deploy/docker-compose.vps.yml` and `deploy/cocoon-relay.service`). Zero database, zero conversation logs, and zero privileged decryption path.
+- **Portable Integrity Verification**: Launching `cocoon-relay --verify` verifies every file in `SHA256SUMS.txt` before binding loopback `127.0.0.1` and fails closed (exit code `2`) on any mismatch. Note: verifying against a local `SHA256SUMS.txt` detects accidental corruption or partial tampering; stronger supply-chain assurance requires checking release signatures/checksums against an independently obtained trust root.
+
 ---
 
 ## 3. Verified Security Audit Findings from COCOON v3 & Resolutions
@@ -60,6 +77,7 @@ COCOON strictly separates three attestation states and never displays a verified
 | Missing CSP, `Referrer-Policy`, `Permissions-Policy`, `X-Frame-Options`, and path-traversal prefix check | High | Strict CSP (`'wasm-unsafe-eval'`, zero inline scripts/styles), full security headers, `std::fs::canonicalize` containment |
 | Invite QR code encoded non-functional stub URI instead of working invite | Medium | 88-char compact `#room=` fragment capability fits in a scannable QR code and joins in 1 click |
 | Duplicated JS crypto across client & server; secrets lived in JS GC heap | Medium | Single shared Rust core (`cocoon-core`) compiled to WASM (linear memory + `ZeroizeOnDrop`) and native relay |
+| `EphemeralPrekey::key_id` (`u64`) exceeded JS `Number.MAX_SAFE_INTEGER` in `2da239f`, silently rounding low bits across JSON and breaking `ML-DSA-87` commit verification in browsers | Critical | Masked `key_id` to 52 bits (`& 0x000F_FFFF_FFFF_FFFF`) in `crates/cocoon-core/src/identity.rs`; covered by WASM Vitest regression and live WS delivery benchmark |
 
 ---
 
@@ -69,7 +87,7 @@ COCOON strictly separates three attestation states and never displays a verified
 - **Passive & active network adversaries / Harvest-Now-Decrypt-Later**: Hybrid `X25519 + ML-KEM-1024` key exchange, `ML-DSA-87` authentication, bucket padding, and forward-secret per-message ratchets.
 - **Honest-but-curious or malicious relay operators**: Relay cannot decrypt messages, join requests, display names, or group keys, and cannot forge commits or substitute identities without breaking `ML-DSA-87` verification or key pinning.
 - **Replay, downgrade, key-substitution, and removed-member eavesdropping**: Strict version/suite checks, canonical transcripts, sequence/epoch replay rejection, and cryptographic rekeying on removal.
-- **Unintended browser persistence**: RAM-only by default (zero `localStorage`, `sessionStorage`, or `IndexedDB` writes); URL fragments scrubbed immediately.
+- **Unintended browser persistence**: RAM-only by default (zero `sessionStorage` or `IndexedDB` writes; `localStorage` stores at most a single non-identifying `cocoon_tour_v4=done` boolean flag when the first-use tour is dismissed); URL fragments scrubbed immediately.
 
 ### Explicit Limitations (Not Solved by Protocol Alone)
 - **Compromised endpoints & malicious browser extensions**: Malware, keyloggers, OS screen capture, or privileged browser extensions with DOM/memory read access can observe plaintext on an endpoint.

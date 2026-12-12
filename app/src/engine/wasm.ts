@@ -1,6 +1,10 @@
 import initWasm, {
   chunk_lora_slip_bytes,
+  export_archive_passphrase_json,
+  export_archive_recovery_json,
+  generate_archive_recovery_secret,
   inspect_invite_token_json,
+  open_archive_json,
   protocol_info_json,
   run_wasm_crypto_selftest_json,
   simulate_lora_hop_json,
@@ -216,6 +220,36 @@ export function chunkLoraSlipWasm(payload: Uint8Array): Uint8Array[] {
     out.push(arr[i] as Uint8Array);
   }
   return out;
+}
+
+export interface ArchiveMessage {
+  sender_name: string;
+  text: string;
+  sent_at_ms: number;
+  attachment?: RoomAttachment;
+}
+
+export interface ArchivePayload {
+  room_name: string;
+  exported_at_ms: number;
+  participants: string[];
+  messages: ArchiveMessage[];
+}
+
+export function generateRecoverySecretWasm(): string {
+  return generate_archive_recovery_secret();
+}
+
+export function exportArchivePassphraseWasm(payload: ArchivePayload, passphrase: string): string {
+  return export_archive_passphrase_json(JSON.stringify(payload), passphrase);
+}
+
+export function exportArchiveRecoveryWasm(payload: ArchivePayload, recoverySecret: string): string {
+  return export_archive_recovery_json(JSON.stringify(payload), recoverySecret);
+}
+
+export function openArchiveWasm(archiveJson: string, secret: string): ArchivePayload {
+  return JSON.parse(open_archive_json(archiveJson, secret)) as ArchivePayload;
 }
 
 export function runWasmSelfTest(): WasmSelfTestResult {

@@ -1,0 +1,33 @@
+# Standalone Linux systemd service for COCOON v4 (pair with Caddy or nginx TLS reverse proxy)
+# Copy cocoon-relay + client/ to /opt/cocoon/, then install this unit in /etc/systemd/system/.
+
+[Unit]
+Description=COCOON v4 Zero-Knowledge Encrypted Room Relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+WorkingDirectory=/opt/cocoon
+Environment=HOST=127.0.0.1
+Environment=PORT=8787
+Environment=STATIC_DIR=/opt/cocoon/client
+Environment=COCOON_NO_BROWSER=1
+# Set to your public HTTPS origin in production:
+# Environment=COCOON_ALLOWED_ORIGINS=https://cocoon.example.org
+ExecStart=/opt/cocoon/cocoon-relay --verify
+Restart=on-failure
+RestartSec=3
+
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+MemoryMax=128M
+TasksMax=64
+RestrictAddressFamilies=AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

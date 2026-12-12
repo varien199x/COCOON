@@ -45,31 +45,37 @@ cpSync(relaySrc, join(outDir, binName));
 
 writeFileSync(
   join(outDir, 'start-cocoon.bat'),
-  `@echo off\r\nsetlocal\r\nset STATIC_DIR=%~dp0client\r\nif "%PORT%"=="" set PORT=8787\r\necho Starting COCOON v4 on http://127.0.0.1:%PORT% ...\r\n"%~dp0cocoon-relay.exe"\r\n`,
+  `@echo off\r\nsetlocal\r\nset STATIC_DIR=%~dp0client\r\n"%~dp0cocoon-relay.exe" --verify --open %*\r\n`,
   'utf8',
 );
 
 writeFileSync(
   join(outDir, 'start-cocoon.sh'),
-  `#!/usr/bin/env sh\nset -eu\nDIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"\nexport STATIC_DIR="$DIR/client"\nexport PORT="\${PORT:-8787}"\necho "Starting COCOON v4 on http://127.0.0.1:$PORT ..."\nexec "$DIR/cocoon-relay"\n`,
+  `#!/usr/bin/env sh\nset -eu\nDIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"\nexport STATIC_DIR="$DIR/client"\nexec "$DIR/cocoon-relay" --verify --open "$@"\n`,
   'utf8',
 );
 
 writeFileSync(
   join(outDir, 'README-PORTABLE.txt'),
   [
-    'COCOON v4 — Portable Rust + WebAssembly Disposable Encrypted Rooms',
-    '==================================================================',
+    'COCOON v4 — Portable Disposable Encrypted Rooms',
+    '================================================',
     '',
-    'Zero installation. Zero accounts. Zero database. Zero telemetry.',
+    'Open COCOON. Your browser opens automatically. No accounts, no installation.',
     '',
-    'Quick Start:',
-    '  Windows : Double-click start-cocoon.bat (or run cocoon-relay.exe)',
+    'Quick Start (Local-Only Loopback by Default):',
+    '  Windows       : Double-click start-cocoon.bat',
     '  macOS / Linux : ./start-cocoon.sh',
-    '  Then open http://127.0.0.1:8787 in any modern browser.',
     '',
-    'Offline Verification:',
-    '  Verify SHA256SUMS.txt before launching on another machine.',
+    'Notes:',
+    '  - Binds to 127.0.0.1 (this computer only) and picks an available port automatically.',
+    '  - Localhost invite links only work on this computer. To invite people on your LAN or',
+    '    remote networks, run with --network (e.g., start-cocoon.bat --network) or point',
+    '    clients at a reachable wss:// relay under Advanced.',
+    '  - Press Ctrl+C in the launcher window to stop cleanly and wipe all ephemeral memory.',
+    '  - Verify SHA256SUMS.txt before launching on another machine.',
+    '  - Running from removable media avoids installing COCOON, but does not prevent OS or',
+    '    browser-level forensic traces (memory swap, browser caches, or extensions).',
     '',
   ].join('\n'),
   'utf8',

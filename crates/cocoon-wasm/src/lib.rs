@@ -8,6 +8,10 @@
 
 #![forbid(unsafe_code)]
 
+use cocoon_core::archive::{
+    export_archive_with_passphrase, export_archive_with_recovery_secret, generate_recovery_secret,
+    open_archive, ArchivePayload, EncryptedArchive,
+};
 use cocoon_core::attestation::{
     verify_relay_attestation, PinnedRelay, RelayAttestationQuote,
 };
@@ -540,6 +544,39 @@ impl WasmLoraBridgeCodec {
         }
         Ok(out)
     }
+}
+
+#[wasm_bindgen]
+pub fn generate_archive_recovery_secret() -> Result<String, JsValue> {
+    generate_recovery_secret().map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn export_archive_passphrase_json(
+    payload_json: &str,
+    passphrase: &str,
+) -> Result<String, JsValue> {
+    let payload: ArchivePayload = serde_json::from_str(payload_json).map_err(to_js_err)?;
+    let archive = export_archive_with_passphrase(&payload, passphrase).map_err(to_js_err)?;
+    to_json(&archive)
+}
+
+#[wasm_bindgen]
+pub fn export_archive_recovery_json(
+    payload_json: &str,
+    recovery_secret: &str,
+) -> Result<String, JsValue> {
+    let payload: ArchivePayload = serde_json::from_str(payload_json).map_err(to_js_err)?;
+    let archive =
+        export_archive_with_recovery_secret(&payload, recovery_secret).map_err(to_js_err)?;
+    to_json(&archive)
+}
+
+#[wasm_bindgen]
+pub fn open_archive_json(archive_json: &str, secret: &str) -> Result<String, JsValue> {
+    let archive: EncryptedArchive = serde_json::from_str(archive_json).map_err(to_js_err)?;
+    let payload = open_archive(&archive, secret).map_err(to_js_err)?;
+    to_json(&payload)
 }
 
 /// Self-test helper exposed to the Inspector so users can run a live in-browser WASM

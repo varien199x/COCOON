@@ -8,8 +8,16 @@ import {
 export const LOCAL_MESH_URL = 'local://browser-mesh';
 const LOCAL_MESH_CHANNEL = 'cocoon-v4-local-room-mesh';
 
-export type TransportConnectionState = 'disconnected' | 'connecting' | 'connected' | 'error';
-export type ActiveTransportKind = 'relay-ws' | 'local-mesh' | 'webrtc-p2p' | 'lora-230b' | 'offline';
+export type PrivacyMode = 'auto' | 'hide-ip';
+export type ConnectionStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'error';
+export type ActiveTransportKind = 'relay-ws' | 'webrtc-p2p' | 'local-mesh' | 'offline';
+export type ReachabilityKind = 'same-device-demo' | 'local-only' | 'network';
+
+export interface ReachabilityInfo {
+  kind: ReachabilityKind;
+  label: string;
+  inviteNotice: string;
+}
 
 export interface WireTapEntry {
   id: string;
@@ -22,7 +30,7 @@ export interface WireTapEntry {
   preview: string;
 }
 
-export type ServerFrame =
+type ServerFrame =
   | { t: 'hello'; conn_id: string; nonce: string; attestation: RelayAttestationQuote }
   | {
       t: 'room_ready';
@@ -56,14 +64,14 @@ export type ServerFrame =
       from_conn_id: string;
       signal: Record<string, unknown>;
     }
-  | { t: 'mesh'; packet: Record<string, unknown> }
   | { t: 'room_expired'; routing_token: string }
   | { t: 'slot_count'; routing_token: string; online_slots: number }
   | { t: 'err'; code: string; error: string };
 
-export interface RoomTransportHandlers {
+export interface TransportCallbacks {
   pinnedRelay: PinnedRelay | null;
-  onStateChange: (state: TransportConnectionState, detail: string) => void;
+  privacyMode: PrivacyMode;
+  onStatus: (status: ConnectionStatus, detail: string, kind: ActiveTransportKind) => void;
   onAttestation: (ver: AttestationVerification, quote: RelayAttestationQuote) => void;
   onReady: (connId: string) => void;
   onRoomReady: (routingToken: string, onlineSlots: number, expiresAtMs: number) => void;
@@ -76,51 +84,11 @@ export interface RoomTransportHandlers {
   onWireTap: (entry: WireTapEntry) => void;
 }
 
-let wireIdSeq = 0;
-function nextWireId(): string {
-  wireIdSeq += 1;
-  return `w-${Date.now()}-${wireIdSeq}`;
-}
+let wireSeq = 0;
 
-function summarizeWire(obj: Record<string, unknown>): string {
-  const t = String(obj.t ?? 'frame');
-  switch (t) {
-    case 'hello':
-      return 'Relay challenge + ML-DSA-87 attestation quote';
-    case 'create_room':
-      return 'Register opaque 32B room routing token (no plaintext metadata)';
-    case 'join_request':
-      return 'Opaque encrypted join request blob';
-    case 'room_commit':
-      return 'ML-DSA-87 signed Epoch Commit + per-member Hybrid KEM wraps';
-    case 'room_msg':
-      return 'Padded XChaCha20-Poly1305 ratcheted room ciphertext';
-    case 'room_ready':
-      return `Room slot active (${String(obj.online_slots ?? 1)} connected)`;
-    case 'room_expired':
-      return 'Room expired & purged by relay';
-    case 'err':
-      return `Relay error [${String(obj.code)}]: ${String(obj.error)}`;
-    default:
-      return t;
-  }
-}
-
-function compactPreview(obj: unknown): string {
-  try {
-    return JSON.stringify(
-      obj,
-      (_k, v) => {
-        if (typeof v === 'string' && v.length > 56) {
-          return `${v.slice(0, 24)}…[${v.length}c]`;
-        }
-        return v;
-      },
-      2,
-    );
-  } catch {
-    return '{}';
-  }
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1';
 }
 
 export function resolveDefaultRelayUrl(): string {
@@ -128,47 +96,103 @@ export function resolveDefaultRelayUrl(): string {
   if (envUrl) return envUrl;
   if (typeof window === 'undefined') return 'ws://127.0.0.1:8787/ws';
   const { protocol, hostname, host, port } = window.location;
-  if (protocol === 'file:' || hostname.endsWith('.github.io')) {
-    return LOCAL_MESH_URL;
+  if (protocol === 'file:' || hostname.endsWith('.github.io')) return LOCAL_MESH_URL;
+  if (isLoopbackHost(hostname) && port === '5173') return 'ws://127.0.0.1:8787/ws';
+  return `${protocol === 'https:' ? 'wss:' : 'ws:'}//${host}/ws`;
+}
+
+export function classifyReachability(relayUrl: string): ReachabilityInfo {
+  const trimmed = relayUrl.trim();
+  if (trimmed === LOCAL_MESH_URL) {
+    return {
+      kind: 'same-device-demo',
+      label: 'Same-device demo',
+      inviteNotice:
+        'Same-device demo mode: this link only connects tabs in this browser. To talk across devices, connect to a reachable relay under Advanced.',
+    };
   }
-  if ((hostname === 'localhost' || hostname === '127.0.0.1') && port === '5173') {
-    return 'ws://127.0.0.1:8787/ws';
+  try {
+    const parsed = new URL(trimmed);
+    if (isLoopbackHost(parsed.hostname)) {
+      return {
+        kind: 'local-only',
+        label: 'This computer only',
+        inviteNotice:
+          'Localhost link: works only on this computer. To invite someone on another device, start COCOON with --network or configure an accessible relay URL under Advanced.',
+      };
+    }
+  } catch {
+    // fall through to network
   }
-  const wsProto = protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${wsProto}//${host}/ws`;
+  return {
+    kind: 'network',
+    label: 'Cross-device relay',
+    inviteNotice:
+      'The invite secret stays in the URL fragment (#room=…) and is never sent in HTTP requests.',
+  };
+}
+
+function summarizeFrame(obj: Record<string, unknown>): string {
+  switch (String(obj.t ?? 'frame')) {
+    case 'hello':
+      return 'Relay challenge + ML-DSA-87 attestation quote';
+    case 'create_room':
+      return 'Register opaque 32B room routing token';
+    case 'join_request':
+      return 'Encrypted join request blob';
+    case 'room_commit':
+      return 'Signed Epoch Commit + per-member hybrid KEM wraps';
+    case 'room_msg':
+      return 'Padded XChaCha20-Poly1305 encrypted message';
+    case 'room_ready':
+      return `Room active (${String(obj.online_slots ?? 1)} connected)`;
+    case 'room_expired':
+      return 'Room expired and purged';
+    case 'err':
+      return `Relay error [${String(obj.code)}]: ${String(obj.error)}`;
+    default:
+      return String(obj.t ?? 'frame');
+  }
+}
+
+function compactJson(obj: unknown): string {
+  try {
+    return JSON.stringify(
+      obj,
+      (_k, v) => (typeof v === 'string' && v.length > 52 ? `${v.slice(0, 22)}…[${v.length}c]` : v),
+      2,
+    );
+  } catch {
+    return '{}';
+  }
 }
 
 /**
- * Unified room transport supporting:
- * - Zero-Knowledge Rust WebSocket Relay (with bounded reconnect & queuing)
- * - Zero-Server Local Browser Mesh (BroadcastChannel) for instant offline / multi-tab use
- * - Privacy-preserving Relay-Only default (no silent third-party STUN / peer IP leak)
+ * Unified room delivery transport.
+ *
+ * Deterministic transport selection respecting `privacyMode`:
+ * - `local://browser-mesh` -> BroadcastChannel (explicit same-device demo)
+ * - `hide-ip` -> WebSocket relay ONLY (never instantiates WebRTC or exposes peer IP)
+ * - `auto` -> WebSocket relay + opportunistic direct WebRTC DataChannel (zero third-party STUN)
  */
 export class RoomTransport {
   private ws: WebSocket | null = null;
   private bc: BroadcastChannel | null = null;
-  private localConnId: string = '';
+  private peers = new Map<string, { pc: RTCPeerConnection; dc: RTCDataChannel | null }>();
+  private connId = '';
+  private routingToken: string | null = null;
   private activeKind: ActiveTransportKind = 'offline';
-  private state: TransportConnectionState = 'disconnected';
-  private handlers: RoomTransportHandlers | null = null;
+  private status: ConnectionStatus = 'idle';
+  private callbacks: TransportCallbacks | null = null;
   private pendingOutbound: string[] = [];
   private generation = 0;
   private targetUrl = '';
   private reconnectTimer: number | null = null;
   private reconnectAttempt = 0;
-  private subscribedRoutingToken: string | null = null;
 
-  public getTransportKind(): ActiveTransportKind {
-    return this.activeKind;
-  }
-
-  public getState(): TransportConnectionState {
-    return this.state;
-  }
-
-  public connect(url: string, handlers: RoomTransportHandlers): void {
+  public connect(url: string, callbacks: TransportCallbacks): void {
     this.disconnect();
-    this.handlers = handlers;
+    this.callbacks = callbacks;
     this.targetUrl = url.trim();
     this.reconnectAttempt = 0;
     const gen = ++this.generation;
@@ -180,229 +204,381 @@ export class RoomTransport {
     }
   }
 
-  private setState(next: TransportConnectionState, detail: string): void {
-    this.state = next;
-    this.handlers?.onStateChange(next, detail);
+  private setStatus(status: ConnectionStatus, detail: string, kind = this.activeKind): void {
+    this.status = status;
+    this.activeKind = kind;
+    this.callbacks?.onStatus(status, detail, kind);
   }
 
-  private emitTap(
-    direction: 'tx' | 'rx',
-    transport: ActiveTransportKind,
-    frame: Record<string, unknown>,
-    bytes: number,
-  ): void {
-    this.handlers?.onWireTap({
-      id: nextWireId(),
+  private tap(dir: 'tx' | 'rx', kind: ActiveTransportKind, frame: Record<string, unknown>, bytes: number): void {
+    this.callbacks?.onWireTap({
+      id: `w-${Date.now()}-${++wireSeq}`,
       ts: Date.now(),
-      direction,
-      transport,
+      direction: dir,
+      transport: kind,
       frameType: String(frame.t ?? 'frame'),
       bytes,
-      summary: summarizeWire(frame),
-      preview: compactPreview(frame),
+      summary: summarizeFrame(frame),
+      preview: compactJson(frame),
     });
   }
 
   private connectLocalMesh(gen: number): void {
     if (typeof BroadcastChannel === 'undefined') {
-      this.setState('error', 'BroadcastChannel unavailable; specify a WebSocket relay URL.');
+      this.setStatus('error', 'Same-device demo unavailable in this browser.', 'offline');
       return;
     }
     const rnd = new Uint8Array(8);
     crypto.getRandomValues(rnd);
-    this.localConnId = `local-${Array.from(rnd, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+    this.connId = `demo-${Array.from(rnd, (b) => b.toString(16).padStart(2, '0')).join('')}`;
     const bc = new BroadcastChannel(LOCAL_MESH_CHANNEL);
     this.bc = bc;
-    this.activeKind = 'local-mesh';
 
     bc.onmessage = (ev: MessageEvent<{ fromConnId: string; frame: Record<string, unknown> }>) => {
-      if (this.generation !== gen) return;
-      const pkt = ev.data;
-      if (!pkt || pkt.fromConnId === this.localConnId || !pkt.frame) return;
-      const frame = pkt.frame;
-      const rawLen = JSON.stringify(frame).length;
-      this.emitTap('rx', 'local-mesh', frame, rawLen);
-
-      const t = String(frame.t ?? '');
-      const rt = String(frame.routing_token ?? '');
-      if (t === 'join_request') {
-        this.handlers?.onJoinRequest(
-          rt,
-          pkt.fromConnId,
-          frame.sealed_join_blob as Record<string, unknown>,
-        );
-      } else if (t === 'room_commit') {
-        const target = frame.target_conn_id as string | undefined;
-        if (!target || target === this.localConnId) {
-          this.handlers?.onRoomCommit(rt, pkt.fromConnId, frame.commit as Record<string, unknown>);
-        }
-        if (frame.terminate) {
-          this.handlers?.onRoomExpired(rt);
-        }
-      } else if (t === 'room_msg') {
-        this.handlers?.onRoomMsg(rt, pkt.fromConnId, frame.envelope as Record<string, unknown>);
-      }
+      if (this.generation !== gen || !ev.data || ev.data.fromConnId === this.connId) return;
+      const frame = ev.data.frame;
+      if (!frame) return;
+      this.tap('rx', 'local-mesh', frame, JSON.stringify(frame).length);
+      this.dispatchInbound(frame, ev.data.fromConnId);
     };
 
-    this.setState('connected', 'Local Browser Mesh (Zero Server)');
-    this.handlers?.onReady(this.localConnId);
+    this.setStatus('connected', 'Same-device demo', 'local-mesh');
+    this.callbacks?.onReady(this.connId);
     this.flushOutbound();
   }
 
   private connectWs(gen: number): void {
-    this.activeKind = 'relay-ws';
-    this.setState('connecting', `Connecting to ${this.targetUrl}`);
+    this.setStatus(
+      this.reconnectAttempt > 0 ? 'reconnecting' : 'connecting',
+      this.reconnectAttempt > 0 ? 'Reconnecting…' : 'Connecting…',
+      'relay-ws',
+    );
 
     let ws: WebSocket;
     try {
       ws = new WebSocket(this.targetUrl);
     } catch {
-      this.setState('error', `Invalid relay URL: ${this.targetUrl}`);
+      this.setStatus('error', 'Invalid relay URL.', 'offline');
       return;
     }
     this.ws = ws;
 
-    ws.addEventListener('open', () => {
-      if (this.generation !== gen) return;
-      this.reconnectAttempt = 0;
-      this.setState('connecting', 'Verifying relay ML-DSA-87 attestation quote…');
-    });
-
     ws.addEventListener('message', (ev) => {
-      if (this.generation !== gen) return;
-      if (typeof ev.data !== 'string') return;
+      if (this.generation !== gen || typeof ev.data !== 'string') return;
       let frame: ServerFrame;
       try {
         frame = JSON.parse(ev.data) as ServerFrame;
       } catch {
         return;
       }
-      this.emitTap('rx', 'relay-ws', frame as unknown as Record<string, unknown>, ev.data.length);
+      this.tap('rx', 'relay-ws', frame as unknown as Record<string, unknown>, ev.data.length);
 
-      switch (frame.t) {
-        case 'hello': {
-          const ver = verifyRelayAttestationWasm(
-            frame.attestation,
-            frame.nonce,
-            this.handlers?.pinnedRelay ?? null,
-            Date.now(),
-          );
-          this.handlers?.onAttestation(ver, frame.attestation);
-          if (!ver.signature_valid) {
-            this.setState('error', ver.reason);
-            ws.close(4010, ver.pin_mismatch ? 'relay_pin_mismatch' : 'invalid_relay_quote');
-            return;
-          }
-          this.localConnId = frame.conn_id;
-          this.setState('connected', 'Connected to zero-knowledge relay');
-          this.handlers?.onReady(frame.conn_id);
-          if (this.subscribedRoutingToken) {
-            this.send({ t: 'subscribe_room', routing_token: this.subscribedRoutingToken });
-          }
-          this.flushOutbound();
-          break;
+      if (frame.t === 'hello') {
+        const ver = verifyRelayAttestationWasm(
+          frame.attestation,
+          frame.nonce,
+          this.callbacks?.pinnedRelay ?? null,
+          Date.now(),
+        );
+        this.callbacks?.onAttestation(ver, frame.attestation);
+        if (!ver.signature_valid) {
+          this.setStatus('error', ver.reason, 'offline');
+          ws.close(4010, ver.pin_mismatch ? 'relay_pin_mismatch' : 'invalid_relay_quote');
+          return;
         }
-        case 'room_ready':
-          this.subscribedRoutingToken = frame.routing_token;
-          this.handlers?.onRoomReady(frame.routing_token, frame.online_slots, frame.expires_at_ms);
-          break;
-        case 'slot_count':
-          this.handlers?.onSlotCount(frame.routing_token, frame.online_slots);
-          break;
-        case 'join_request':
-          this.handlers?.onJoinRequest(frame.routing_token, frame.from_conn_id, frame.sealed_join_blob);
-          break;
-        case 'room_commit':
-          this.handlers?.onRoomCommit(frame.routing_token, frame.from_conn_id, frame.commit);
-          break;
-        case 'room_msg':
-          this.handlers?.onRoomMsg(frame.routing_token, frame.from_conn_id, frame.envelope);
-          break;
-        case 'room_expired':
-          this.subscribedRoutingToken = null;
-          this.handlers?.onRoomExpired(frame.routing_token);
-          break;
-        case 'err':
-          this.handlers?.onError(frame.code, frame.error);
-          break;
+        this.connId = frame.conn_id;
+        this.reconnectAttempt = 0;
+        this.setStatus('connected', 'Connected', 'relay-ws');
+        this.callbacks?.onReady(frame.conn_id);
+        if (this.routingToken) {
+          this.send({ t: 'subscribe_room', routing_token: this.routingToken });
+        }
+        this.flushOutbound();
+        return;
       }
+
+      this.dispatchInbound(frame as unknown as Record<string, unknown>, '');
     });
 
     ws.addEventListener('error', () => {
       if (this.generation !== gen) return;
-      this.setState('error', `Cannot reach relay at ${this.targetUrl}`);
+      this.setStatus('error', 'Unable to reach relay.', 'offline');
     });
 
     ws.addEventListener('close', (ev) => {
       if (this.generation !== gen) return;
       this.ws = null;
-      if (ev.code === 4010) {
-        // Security abort (pin mismatch / invalid quote) — NEVER auto-reconnect
-        return;
-      }
-      if (this.reconnectAttempt < 5 && this.targetUrl !== LOCAL_MESH_URL) {
+      this.closeAllWebRtc();
+      if (ev.code === 4010) return; // Security abort: never auto-reconnect
+      if (this.reconnectAttempt < 5) {
         const delayMs = Math.min(1000 * Math.pow(2, this.reconnectAttempt), 12_000);
         this.reconnectAttempt += 1;
-        this.setState('connecting', `Connection interrupted — retrying in ${Math.round(delayMs / 1000)}s…`);
+        this.setStatus('reconnecting', `Reconnecting (${this.reconnectAttempt}/5)…`, 'relay-ws');
         this.reconnectTimer = window.setTimeout(() => {
           if (this.generation === gen) this.connectWs(gen);
         }, delayMs);
       } else {
-        this.setState('disconnected', 'Disconnected from relay');
+        this.setStatus('error', 'Connection lost.', 'offline');
       }
     });
   }
 
+  private dispatchInbound(frame: Record<string, unknown>, fallbackConnId: string): void {
+    const t = String(frame.t ?? '');
+    const rt = String(frame.routing_token ?? '');
+    const fromId = String(frame.from_conn_id ?? fallbackConnId);
+
+    switch (t) {
+      case 'room_ready':
+        this.routingToken = rt;
+        this.callbacks?.onRoomReady(rt, Number(frame.online_slots ?? 1), Number(frame.expires_at_ms ?? 0));
+        break;
+      case 'slot_count':
+        this.callbacks?.onSlotCount(rt, Number(frame.online_slots ?? 1));
+        break;
+      case 'join_request':
+        this.callbacks?.onJoinRequest(rt, fromId, frame.sealed_join_blob as Record<string, unknown>);
+        // In Automatic mode (NOT hide-ip), opportunistically dial direct P2P DataChannel with zero third-party STUN
+        if (this.callbacks?.privacyMode === 'auto' && this.ws && fromId) {
+          void this.maybeDialWebRtc(rt, fromId);
+        }
+        break;
+      case 'room_commit': {
+        const target = frame.target_conn_id as string | undefined;
+        if (!target || target === this.connId) {
+          this.callbacks?.onRoomCommit(rt, fromId, frame.commit as Record<string, unknown>);
+        }
+        if (frame.terminate) this.callbacks?.onRoomExpired(rt);
+        break;
+      }
+      case 'room_msg':
+        this.callbacks?.onRoomMsg(rt, fromId, frame.envelope as Record<string, unknown>);
+        break;
+      case 'room_signal':
+        if (this.callbacks?.privacyMode === 'auto' && fromId) {
+          void this.handleWebRtcSignal(rt, fromId, frame.signal as Record<string, unknown>);
+        }
+        break;
+      case 'room_expired':
+        this.routingToken = null;
+        this.closeAllWebRtc();
+        this.callbacks?.onRoomExpired(rt);
+        break;
+      case 'err':
+        this.callbacks?.onError(String(frame.code ?? 'error'), String(frame.error ?? 'Relay error'));
+        break;
+    }
+  }
+
+  // Opt-in direct WebRTC P2P upgrade (ONLY when privacyMode === 'auto'; zero third-party STUN)
+  private async maybeDialWebRtc(routingToken: string, peerConnId: string): Promise<void> {
+    if (this.callbacks?.privacyMode !== 'auto' || typeof RTCPeerConnection === 'undefined') return;
+    if (this.peers.has(peerConnId)) return;
+    const pc = new RTCPeerConnection({ iceServers: [] });
+    const dc = pc.createDataChannel('cocoon-v4-e2ee', { ordered: true });
+    this.registerPeer(routingToken, peerConnId, pc, dc);
+    try {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      if (pc.localDescription?.sdp) {
+        this.sendViaWsOnly({
+          t: 'room_signal',
+          routing_token: routingToken,
+          target_conn_id: peerConnId,
+          signal: { kind: 'offer', sdp: pc.localDescription.sdp },
+        });
+      }
+    } catch {
+      this.closePeer(peerConnId);
+    }
+  }
+
+  private async handleWebRtcSignal(
+    routingToken: string,
+    peerConnId: string,
+    signal: Record<string, unknown>,
+  ): Promise<void> {
+    if (this.callbacks?.privacyMode !== 'auto' || typeof RTCPeerConnection === 'undefined') return;
+    const kind = String(signal.kind ?? '');
+    if (kind === 'offer' && typeof signal.sdp === 'string') {
+      const pc = new RTCPeerConnection({ iceServers: [] });
+      this.registerPeer(routingToken, peerConnId, pc, null);
+      pc.ondatachannel = (ev) => {
+        const entry = this.peers.get(peerConnId);
+        if (entry) {
+          entry.dc = ev.channel;
+          this.wireDataChannel(peerConnId, ev.channel);
+        }
+      };
+      try {
+        await pc.setRemoteDescription({ type: 'offer', sdp: signal.sdp });
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        if (pc.localDescription?.sdp) {
+          this.sendViaWsOnly({
+            t: 'room_signal',
+            routing_token: routingToken,
+            target_conn_id: peerConnId,
+            signal: { kind: 'answer', sdp: pc.localDescription.sdp },
+          });
+        }
+      } catch {
+        this.closePeer(peerConnId);
+      }
+      return;
+    }
+    const entry = this.peers.get(peerConnId);
+    if (!entry) return;
+    try {
+      if (kind === 'answer' && typeof signal.sdp === 'string' && entry.pc.signalingState === 'have-local-offer') {
+        await entry.pc.setRemoteDescription({ type: 'answer', sdp: signal.sdp });
+      } else if (kind === 'ice' && signal.candidate) {
+        await entry.pc.addIceCandidate(signal.candidate as RTCIceCandidateInit);
+      }
+    } catch {
+      // Relay fallback remains active
+    }
+  }
+
+  private registerPeer(
+    routingToken: string,
+    peerConnId: string,
+    pc: RTCPeerConnection,
+    dc: RTCDataChannel | null,
+  ): void {
+    this.peers.set(peerConnId, { pc, dc });
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate) {
+        this.sendViaWsOnly({
+          t: 'room_signal',
+          routing_token: routingToken,
+          target_conn_id: peerConnId,
+          signal: { kind: 'ice', candidate: ev.candidate.toJSON() },
+        });
+      }
+    };
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        this.closePeer(peerConnId);
+      }
+    };
+    if (dc) this.wireDataChannel(peerConnId, dc);
+  }
+
+  private wireDataChannel(peerConnId: string, dc: RTCDataChannel): void {
+    dc.onopen = () => {
+      if (this.status === 'connected') {
+        this.setStatus('connected', 'Direct P2P active', 'webrtc-p2p');
+      }
+    };
+    dc.onclose = () => {
+      this.closePeer(peerConnId);
+    };
+    dc.onmessage = (ev) => {
+      if (typeof ev.data !== 'string') return;
+      try {
+        const frame = JSON.parse(ev.data) as Record<string, unknown>;
+        this.tap('rx', 'webrtc-p2p', frame, ev.data.length);
+        this.dispatchInbound(frame, peerConnId);
+      } catch {
+        // ignore malformed direct frame
+      }
+    };
+  }
+
+  private closePeer(peerConnId: string): void {
+    const entry = this.peers.get(peerConnId);
+    if (!entry) return;
+    this.peers.delete(peerConnId);
+    try {
+      entry.dc?.close();
+      entry.pc.close();
+    } catch {
+      // ignore
+    }
+    if (this.peers.size === 0 && this.ws?.readyState === WebSocket.OPEN) {
+      this.setStatus('connected', 'Connected', 'relay-ws');
+    }
+  }
+
+  private closeAllWebRtc(): void {
+    for (const id of Array.from(this.peers.keys())) this.closePeer(id);
+  }
+
+  private sendViaWsOnly(frame: Record<string, unknown>): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    const raw = JSON.stringify(frame);
+    this.ws.send(raw);
+    this.tap('tx', 'relay-ws', frame, raw.length);
+    return true;
+  }
+
   private flushOutbound(): void {
-    if (this.pendingOutbound.length === 0) return;
-    const queued = this.pendingOutbound.splice(0, 64);
+    const queued = this.pendingOutbound.splice(0, 32);
     for (const raw of queued) {
       try {
         this.send(JSON.parse(raw) as Record<string, unknown>);
       } catch {
-        // ignore malformed queued entry
+        // ignore
       }
     }
   }
 
   public send(frame: Record<string, unknown>): boolean {
     const raw = JSON.stringify(frame);
+
+    // 1. Same-device demo BroadcastChannel
     if (this.bc && this.activeKind === 'local-mesh') {
       if (frame.t === 'create_room' || frame.t === 'subscribe_room') {
         const rt = String(frame.routing_token ?? '');
-        this.subscribedRoutingToken = rt;
-        this.handlers?.onRoomReady(rt, 1, Number(frame.expires_at_ms ?? Date.now() + 3600_000));
+        this.routingToken = rt;
+        this.callbacks?.onRoomReady(rt, 1, Number(frame.expires_at_ms ?? Date.now() + 3_600_000));
         return true;
       }
-      if (frame.t === 'register_invite') {
-        return true;
-      }
-      this.bc.postMessage({ fromConnId: this.localConnId, frame });
-      this.emitTap('tx', 'local-mesh', frame, raw.length);
+      if (frame.t === 'register_invite') return true;
+      this.bc.postMessage({ fromConnId: this.connId, frame });
+      this.tap('tx', 'local-mesh', frame, raw.length);
       return true;
     }
 
-    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.state === 'connected') {
+    // 2. Direct WebRTC DataChannel (ONLY when privacyMode === 'auto' and room_msg)
+    if (this.callbacks?.privacyMode === 'auto' && frame.t === 'room_msg' && this.peers.size > 0) {
+      let sentDirect = 0;
+      for (const { dc } of this.peers.values()) {
+        if (dc?.readyState === 'open') {
+          try {
+            dc.send(raw);
+            sentDirect += 1;
+          } catch {
+            // fall through to relay
+          }
+        }
+      }
+      if (sentDirect > 0) {
+        this.tap('tx', 'webrtc-p2p', frame, raw.length);
+      }
+    }
+
+    // 3. Zero-Knowledge WebSocket Relay (authoritative fanout & offline delivery)
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.status === 'connected') {
       this.ws.send(raw);
-      this.emitTap('tx', 'relay-ws', frame, raw.length);
+      this.tap('tx', 'relay-ws', frame, raw.length);
       return true;
     }
 
-    // Bounded offline buffer (max 32 frames) for brief reconnect recovery
-    if (this.pendingOutbound.length < 32) {
-      this.pendingOutbound.push(raw);
-    }
+    if (this.pendingOutbound.length < 32) this.pendingOutbound.push(raw);
     return false;
   }
 
   public disconnect(): void {
     this.generation += 1;
-    this.subscribedRoutingToken = null;
+    this.routingToken = null;
     this.pendingOutbound = [];
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this.closeAllWebRtc();
     if (this.bc) {
       try {
         this.bc.close();
@@ -415,12 +591,12 @@ export class RoomTransport {
       const sock = this.ws;
       this.ws = null;
       try {
-        sock.close(1000, 'client_leave');
+        sock.close(1000, 'leave');
       } catch {
         // ignore
       }
     }
     this.activeKind = 'offline';
-    this.state = 'disconnected';
+    this.status = 'idle';
   }
 }

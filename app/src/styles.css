@@ -158,15 +158,134 @@ body,
 .brand-name {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 22px;
+  font-size: 15px;
   font-weight: 500;
-  letter-spacing: 0.14em;
+  letter-spacing: 0.16em;
+  color: var(--accent);
+}
+
+.hero-title {
+  margin: 4px 0 0;
+  font-family: var(--font-display);
+  font-size: 24px;
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--ink);
 }
 
 .brand-tagline {
-  margin: 2px 0 0;
+  margin: 4px 0 0;
   color: var(--muted);
-  font-size: 13.5px;
+  font-size: 14px;
+}
+
+.btn-block {
+  width: 100%;
+}
+
+.flex-1 {
+  flex: 1;
+}
+
+.demo-note {
+  text-align: center;
+  margin-top: -6px;
+}
+
+.advanced-box {
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+}
+
+.radio-fieldset {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  padding: 10px 12px;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.radio-fieldset legend {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+  padding: 0 4px;
+}
+
+.radio-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  cursor: pointer;
+}
+
+.radio-row strong {
+  display: block;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.radio-row small {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+/* Minimal Anchored First-Use Tour Tooltip */
+.tour-anchor {
+  position: relative;
+}
+
+.tour-tip {
+  position: absolute;
+  top: calc(100% + 8px);
+  width: 270px;
+  max-width: calc(100vw - 32px);
+  background: #111b2a;
+  border: 1px solid var(--border-hi);
+  padding: 11px 12px;
+  z-index: 30;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+}
+
+.tour-tip.tour-left {
+  left: 0;
+}
+
+.tour-tip.tour-right {
+  right: 0;
+}
+
+.tour-tip.tour-inline {
+  position: static;
+  width: 100%;
+  max-width: none;
+  margin-top: 8px;
+  box-shadow: none;
+}
+
+.tour-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--accent);
+  margin-bottom: 5px;
+}
+
+.tour-body {
+  margin: 0 0 10px;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.tour-foot {
+  display: flex;
+  justify-content: flex-end;
 }
 
 .segmented {
@@ -223,6 +342,7 @@ body,
 }
 
 input[type='text'],
+input[type='password'],
 select,
 textarea {
   width: 100%;
@@ -741,20 +861,20 @@ textarea:focus {
 
 .kv-list > div {
   display: flex;
-  justify-content: space-between;
-  gap: 10px;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .kv-list span {
   color: var(--muted);
+  font-size: 11px;
 }
 
 .kv-list code {
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--ink-2);
   word-break: break-all;
-  text-align: right;
 }
 
 .callout {
@@ -776,6 +896,12 @@ textarea:focus {
   border-color: var(--border-hi);
   background: var(--accent-bg);
   color: #d6f1ff;
+}
+
+.callout.warn {
+  border-color: rgba(245, 166, 35, 0.45);
+  background: var(--amber-bg);
+  color: #ffe2ae;
 }
 
 .callout.err {
@@ -869,6 +995,34 @@ textarea:focus {
 .modal-card h3 {
   margin: 0;
   font-size: 16px;
+}
+
+.modal-wide {
+  max-width: 560px;
+}
+
+.archive-viewer {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.archive-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.archive-msg {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
 }
 
 .qr-box {

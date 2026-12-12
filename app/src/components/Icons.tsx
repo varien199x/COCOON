@@ -36,30 +36,6 @@ export function LockIcon({ size = 16, className }: IconProps) {
   );
 }
 
-export function KeyIcon({ size = 16, className }: IconProps) {
-  return (
-    <svg {...base(size, className)}>
-      <circle cx="7.5" cy="15.5" r="5.5" />
-      <path d="m21 2-9.6 9.6" />
-      <path d="m15.5 7.5 3 3L22 7l-3-3" />
-    </svg>
-  );
-}
-
-export function QrCodeIcon({ size = 16, className }: IconProps) {
-  return (
-    <svg {...base(size, className)}>
-      <rect x="3" y="3" width="7" height="7" />
-      <rect x="14" y="3" width="7" height="7" />
-      <rect x="3" y="14" width="7" height="7" />
-      <path d="M14 14h3v3h-3z" />
-      <path d="M18 18h3v3h-3z" />
-      <path d="M14 20h1" />
-      <path d="M20 14h1" />
-    </svg>
-  );
-}
-
 export function RefreshIcon({ size = 16, className }: IconProps) {
   return (
     <svg {...base(size, className)}>
@@ -126,15 +102,6 @@ export function SendIcon({ size = 16, className }: IconProps) {
   );
 }
 
-export function SearchIcon({ size = 16, className }: IconProps) {
-  return (
-    <svg {...base(size, className)}>
-      <circle cx="11" cy="11" r="8" />
-      <line x1="21" y1="21" x2="16.65" y2="16.65" />
-    </svg>
-  );
-}
-
 export function AlertIcon({ size = 16, className }: IconProps) {
   return (
     <svg {...base(size, className)}>
@@ -150,15 +117,6 @@ export function CloseIcon({ size = 16, className }: IconProps) {
     <svg {...base(size, className)}>
       <line x1="18" y1="6" x2="6" y2="18" />
       <line x1="6" y1="6" x2="18" y2="18" />
-    </svg>
-  );
-}
-
-export function PlusIcon({ size = 16, className }: IconProps) {
-  return (
-    <svg {...base(size, className)}>
-      <line x1="12" y1="5" x2="12" y2="19" />
-      <line x1="5" y1="12" x2="19" y2="12" />
     </svg>
   );
 }
@@ -202,17 +160,6 @@ export function ShareLinkIcon({ size = 16, className }: IconProps) {
     <svg {...base(size, className)}>
       <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
       <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
-    </svg>
-  );
-}
-
-export function HashIcon({ size = 16, className }: IconProps) {
-  return (
-    <svg {...base(size, className)}>
-      <line x1="4" y1="9" x2="20" y2="9" />
-      <line x1="4" y1="15" x2="20" y2="15" />
-      <line x1="10" y1="3" x2="8" y2="21" />
-      <line x1="16" y1="3" x2="14" y2="21" />
     </svg>
   );
 }
@@ -261,16 +208,5 @@ export function CocoonArchMark({ size = 22 }: { size?: number }) {
       <line x1="12" y1="18" x2="12" y2="22" stroke="#38bdf8" strokeWidth="1.5" />
       <rect x="10.75" y="10.75" width="2.5" height="2.5" fill="#eef4fb" />
     </svg>
-  );
-}
-
-export function Reticle() {
-  return (
-    <>
-      <span className="bk tl" aria-hidden="true" />
-      <span className="bk tr" aria-hidden="true" />
-      <span className="bk bl" aria-hidden="true" />
-      <span className="bk br" aria-hidden="true" />
-    </>
   );
 }

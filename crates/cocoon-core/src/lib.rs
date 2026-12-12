@@ -16,6 +16,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod archive;
 pub mod attestation;
 pub mod identity;
 pub mod lora;

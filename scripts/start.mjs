@@ -25,10 +25,13 @@ if (!existsSync(relayBin)) {
   runSync('cargo', ['build', '-p', 'cocoon-relay', '--release'], rootDir);
 }
 
-const port = process.env.PORT ?? '8787';
-const child = spawn(relayBin, [], {
+const extraArgs = process.argv.slice(2);
+const child = spawn(relayBin, ['--open', ...extraArgs], {
   cwd: rootDir,
   stdio: 'inherit',
-  env: { ...process.env, PORT: port, STATIC_DIR: join(appDir, 'dist') },
+  env: { ...process.env, STATIC_DIR: join(appDir, 'dist') },
 });
+const shutdown = () => child.kill('SIGTERM');
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
 child.on('exit', (code) => process.exit(code ?? 0));
