@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::identity::{
-    derive_member_id, sanitize_display_name, EphemeralPrekey, IdentityKeypair, SignedKeyPackage,
-    VerifiedKeyPackage,
+    derive_member_id, sanitize_display_name, sanitize_room_name, EphemeralPrekey, IdentityKeypair,
+    SignedKeyPackage, VerifiedKeyPackage,
 };
 use crate::padding::{pad_plaintext, unpad_plaintext};
 use crate::primitives::{
@@ -1049,7 +1049,7 @@ impl RoomSession {
     ) -> Result<(Self, RoomCommit, InviteCapability)> {
         let clamped_ttl = ttl_ms.clamp(MIN_ROOM_TTL_MS, MAX_ROOM_TTL_MS);
         let expires_at_ms = now_ms.saturating_add(clamped_ttl);
-        let clean_room_name = sanitize_display_name(room_name)?;
+        let clean_room_name = sanitize_room_name(room_name);
 
         let room_id = random_bytes::<16>()?;
         let routing_token = derive_room_routing_token(&room_id);
@@ -2804,7 +2804,7 @@ impl PendingRoomJoin {
         Ok(RoomSession {
             room_id: self.invite.room_id,
             routing_token: derive_room_routing_token(&self.invite.room_id),
-            room_name: commit.room_name.clone(),
+            room_name: sanitize_room_name(&commit.room_name),
             host_member_id: commit.host_member_id.clone(),
             require_approval: commit.require_approval,
             expires_at_ms: commit.expires_at_ms,

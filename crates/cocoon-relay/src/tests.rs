@@ -4,12 +4,62 @@ use std::time::Duration;
 use cocoon_core::attestation::{verify_relay_attestation, AttestationTrustLevel};
 use cocoon_core::room::{RoomAppPayload, RoomMessageEnvelope, RoomSession, SealedInviteBlob, SealedRoomCommit};
 use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::value::to_raw_value;
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::state::{now_ms, ClientFrame, RelayConfig, ServerFrame};
+use crate::state::{now_ms, ClientFrame, RelayConfig};
 use crate::{start_relay_server, RelayServerOptions, STRICT_CSP};
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+enum ServerFrame {
+    Hello {
+        conn_id: String,
+        nonce: String,
+        attestation: cocoon_core::attestation::RelayAttestationQuote,
+    },
+    RoomReady {
+        routing_token: String,
+        conn_id: String,
+        expires_at_ms: u64,
+        online_slots: usize,
+        #[serde(default)]
+        reconnect_token: Option<String>,
+    },
+    InviteRegistered {
+        routing_token: String,
+    },
+    JoinRequest {
+        routing_token: String,
+        from_conn_id: String,
+        sealed_join_blob: serde_json::Value,
+    },
+    RoomCommit {
+        routing_token: String,
+        from_conn_id: String,
+        commit: serde_json::Value,
+    },
+    RoomMsg {
+        routing_token: String,
+        from_conn_id: String,
+        envelope: serde_json::Value,
+    },
+    RoomExpired {
+        routing_token: String,
+    },
+    SlotCount {
+        routing_token: String,
+        online_slots: usize,
+    },
+    Err {
+        code: String,
+        error: String,
+    },
+}
 
 async fn next_server_frame(
     stream: &mut futures_util::stream::SplitStream<
@@ -18,14 +68,17 @@ async fn next_server_frame(
         >,
     >,
 ) -> ServerFrame {
-    let msg = timeout(Duration::from_secs(5), stream.next())
-        .await
-        .expect("ws frame timeout")
-        .expect("ws stream ended")
-        .expect("ws read error");
-    match msg {
-        Message::Text(txt) => serde_json::from_str(&txt).expect("valid ServerFrame JSON"),
-        other => panic!("expected text frame, got {other:?}"),
+    loop {
+        let msg = timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("ws frame timeout")
+            .expect("ws stream ended")
+            .expect("ws read error");
+        match msg {
+            Message::Text(txt) => return serde_json::from_str(&txt).expect("valid ServerFrame JSON"),
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("expected text frame, got {other:?}"),
+        }
     }
 }
 
@@ -113,15 +166,15 @@ async fn e2e_disposable_room_single_use_invite_removal_and_active_expiration() {
 
     let (alice_pending, _alice_pkg, alice_blob) =
         RoomSession::prepare_join(&single_inv, Some("Alice-Secret-Name"), now_ms()).unwrap();
-    let blob_json_val = serde_json::to_value(&alice_blob).unwrap();
-    assert!(!blob_json_val.to_string().contains("Alice-Secret-Name"));
+    let blob_raw = to_raw_value(&alice_blob).unwrap();
+    assert!(!blob_raw.get().contains("Alice-Secret-Name"));
 
     send_client_frame(
         &mut alice_tx,
         &ClientFrame::JoinRequest {
             routing_token: single_inv.room_routing_token(),
             invite_auth_token: single_inv.invite_auth_token(),
-            sealed_join_blob: blob_json_val.clone(),
+            sealed_join_blob: blob_raw.clone(),
         },
     )
     .await;
@@ -152,8 +205,8 @@ async fn e2e_disposable_room_single_use_invite_removal_and_active_expiration() {
         .add_member(&pkg, Some(&single_inv.invite_id_hex()), now_ms())
         .unwrap();
 
-    let commit_e2_val = serde_json::to_value(&commit_e2).unwrap();
-    let commit_e2_wire = commit_e2_val.to_string();
+    let commit_e2_raw = to_raw_value(&commit_e2).unwrap();
+    let commit_e2_wire = commit_e2_raw.get();
     assert!(!commit_e2_wire.contains("Zero-Knowledge Room"));
     assert!(!commit_e2_wire.contains("Alice-Secret-Name"));
     assert!(!commit_e2_wire.contains("Host"));
@@ -164,9 +217,10 @@ async fn e2e_disposable_room_single_use_invite_removal_and_active_expiration() {
         &mut host_tx,
         &ClientFrame::RoomCommit {
             routing_token: host_room.routing_token().to_string(),
-            commit: commit_e2_val,
+            commit: commit_e2_raw,
             target_conn_id: Some(alice_conn_id),
             terminate: false,
+            revoke_conn_id: None,
         },
     )
     .await;
@@ -187,7 +241,7 @@ async fn e2e_disposable_room_single_use_invite_removal_and_active_expiration() {
         &ClientFrame::JoinRequest {
             routing_token: single_inv.room_routing_token(),
             invite_auth_token: single_inv.invite_auth_token(),
-            sealed_join_blob: blob_json_val,
+            sealed_join_blob: blob_raw,
         },
     )
     .await;
@@ -210,14 +264,14 @@ async fn e2e_disposable_room_single_use_invite_removal_and_active_expiration() {
             now_ms(),
         )
         .unwrap();
-    let env_val = serde_json::to_value(&env).unwrap();
-    assert!(!env_val.to_string().contains(secret_text));
+    let env_raw = to_raw_value(&env).unwrap();
+    assert!(!env_raw.get().contains(secret_text));
 
     send_client_frame(
         &mut host_tx,
         &ClientFrame::RoomMsg {
             routing_token: host_room.routing_token().to_string(),
-            envelope: env_val,
+            envelope: env_raw,
         },
     )
     .await;
@@ -239,9 +293,10 @@ async fn e2e_disposable_room_single_use_invite_removal_and_active_expiration() {
         &mut host_tx,
         &ClientFrame::RoomCommit {
             routing_token: host_room.routing_token().to_string(),
-            commit: serde_json::to_value(&term_commit).unwrap(),
+            commit: to_raw_value(&term_commit).unwrap(),
             target_conn_id: None,
             terminate: true,
+            revoke_conn_id: None,
         },
     )
     .await;
@@ -409,4 +464,270 @@ fn signed_portable_release_verification_detects_tampering_rollback_and_unexpecte
     assert!(verify_signed_portable_release(&tmp, &pub_b64).is_err());
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn red_team_dos_cswsh_subscribe_hijack_and_kicked_member_revocation_blocked() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let mut cfg = RelayConfig::default();
+    cfg.max_rooms_per_ip = 2;
+    cfg.empty_room_idle_ms = 220;
+    cfg.idle_timeout_ms = 600;
+
+    let relay = start_relay_server(RelayServerOptions {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        static_dir: None,
+        tee_report_path: None,
+        config: cfg,
+        sweep_interval_ms: 100,
+    })
+    .await
+    .unwrap();
+
+    // 1. Cross-Site WebSocket Hijacking (CSWSH) from an evil browser tab Origin MUST be 403 rejected
+    let mut evil_req = relay.ws_url.as_str().into_client_request().unwrap();
+    evil_req
+        .headers_mut()
+        .insert("Origin", "https://evil.example".parse().unwrap());
+    assert!(
+        connect_async(evil_req).await.is_err(),
+        "loopback relay must reject cross-site browser Origin headers"
+    );
+
+    // Same-origin loopback browser Origin succeeds
+    let mut good_req = relay.ws_url.as_str().into_client_request().unwrap();
+    good_req
+        .headers_mut()
+        .insert("Origin", relay.http_url.parse().unwrap());
+    let (ws_host, _) = connect_async(good_req).await.unwrap();
+    let (mut host_tx, mut host_rx) = ws_host.split();
+    let _ = next_server_frame(&mut host_rx).await; // Hello
+
+    // 2. Per-IP room creation cap blocks 512-room single-IP exhaustion DoS
+    let rt1 = "1".repeat(64);
+    let rt2 = "2".repeat(64);
+    let rt3 = "3".repeat(64);
+    let inv1 = "a".repeat(64);
+    let long_exp = now_ms() + 3_600_000;
+
+    send_client_frame(
+        &mut host_tx,
+        &ClientFrame::CreateRoom {
+            routing_token: rt1.clone(),
+            expires_at_ms: long_exp,
+            invite_auth_token: inv1.clone(),
+            invite_single_use: false,
+            invite_expires_at_ms: long_exp,
+        },
+    )
+    .await;
+    let host_reconnect_token = match next_server_frame(&mut host_rx).await {
+        ServerFrame::RoomReady {
+            reconnect_token: Some(tok),
+            ..
+        } => tok,
+        other => panic!("expected RoomReady with reconnect_token, got {other:?}"),
+    };
+
+    send_client_frame(
+        &mut host_tx,
+        &ClientFrame::CreateRoom {
+            routing_token: rt2.clone(),
+            expires_at_ms: long_exp,
+            invite_auth_token: "b".repeat(64),
+            invite_single_use: false,
+            invite_expires_at_ms: long_exp,
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_server_frame(&mut host_rx).await,
+        ServerFrame::RoomReady { .. }
+    ));
+
+    // 3rd room from same IP MUST be rejected with ip_room_limit
+    send_client_frame(
+        &mut host_tx,
+        &ClientFrame::CreateRoom {
+            routing_token: rt3,
+            expires_at_ms: long_exp,
+            invite_auth_token: "c".repeat(64),
+            invite_single_use: false,
+            invite_expires_at_ms: long_exp,
+        },
+    )
+    .await;
+    match next_server_frame(&mut host_rx).await {
+        ServerFrame::Err { code, .. } => assert_eq!(code, "ip_room_limit"),
+        other => panic!("expected ip_room_limit, got {other:?}"),
+    }
+
+    // 3. Unauthorized SubscribeRoom with ONLY routing_token (no valid reconnect_token) MUST fail
+    let (ws_eve, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (mut eve_tx, mut eve_rx) = ws_eve.split();
+    let _ = next_server_frame(&mut eve_rx).await; // Hello
+    send_client_frame(
+        &mut eve_tx,
+        &ClientFrame::SubscribeRoom {
+            routing_token: rt1.clone(),
+            reconnect_token: String::new(),
+        },
+    )
+    .await;
+    match next_server_frame(&mut eve_rx).await {
+        ServerFrame::Err { code, .. } => assert_eq!(code, "forbidden"),
+        other => panic!("expected forbidden for unauthenticated SubscribeRoom, got {other:?}"),
+    }
+    send_client_frame(
+        &mut eve_tx,
+        &ClientFrame::SubscribeRoom {
+            routing_token: rt1.clone(),
+            reconnect_token: "f".repeat(64),
+        },
+    )
+    .await;
+    match next_server_frame(&mut eve_rx).await {
+        ServerFrame::Err { code, .. } => assert_eq!(code, "forbidden"),
+        other => panic!("expected forbidden for forged reconnect_token, got {other:?}"),
+    }
+
+    // 4. Legitimate guest joins, then Host reconnects & regains Host privileges, then evicts guest
+    let (ws_guest, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (mut guest_tx, mut guest_rx) = ws_guest.split();
+    let guest_conn_id = match next_server_frame(&mut guest_rx).await {
+        ServerFrame::Hello { conn_id, .. } => conn_id,
+        other => panic!("expected Hello, got {other:?}"),
+    };
+    send_client_frame(
+        &mut guest_tx,
+        &ClientFrame::JoinRequest {
+            routing_token: rt1.clone(),
+            invite_auth_token: inv1,
+            sealed_join_blob: to_raw_value(&serde_json::json!({ "blob": "opaque" })).unwrap(),
+        },
+    )
+    .await;
+    let guest_reconnect_token = match next_server_frame(&mut guest_rx).await {
+        ServerFrame::RoomReady {
+            reconnect_token: Some(tok),
+            ..
+        } => tok,
+        other => panic!("expected guest RoomReady with reconnect_token, got {other:?}"),
+    };
+    let _ = next_server_frame(&mut guest_rx).await; // SlotCount
+
+    // Host drops socket and reconnects on a new socket using host_reconnect_token
+    drop(host_tx);
+    drop(host_rx);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (ws_host2, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (mut host2_tx, mut host2_rx) = ws_host2.split();
+    let _ = next_server_frame(&mut host2_rx).await; // Hello
+    send_client_frame(
+        &mut host2_tx,
+        &ClientFrame::SubscribeRoom {
+            routing_token: rt1.clone(),
+            reconnect_token: host_reconnect_token,
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_server_frame(&mut host2_rx).await,
+        ServerFrame::RoomReady { .. }
+    ));
+
+    // Reconnected host MUST retain host privilege (RegisterInvite succeeds)
+    send_client_frame(
+        &mut host2_tx,
+        &ClientFrame::RegisterInvite {
+            routing_token: rt1.clone(),
+            invite_auth_token: "d".repeat(64),
+            single_use: true,
+            expires_at_ms: long_exp,
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_server_frame(&mut host2_rx).await,
+        ServerFrame::InviteRegistered { .. }
+    ));
+
+    // Host evicts guest via revoke_conn_id -> guest cannot send messages OR reconnect with old token
+    send_client_frame(
+        &mut host2_tx,
+        &ClientFrame::RoomCommit {
+            routing_token: rt1.clone(),
+            commit: to_raw_value(&serde_json::json!({ "removed": true })).unwrap(),
+            target_conn_id: None,
+            terminate: false,
+            revoke_conn_id: Some(guest_conn_id),
+        },
+    )
+    .await;
+    let _ = next_server_frame(&mut host2_rx).await; // SlotCount
+    // Drain SlotCount from host1 disconnect + RoomCommit removal notice on guest_rx
+    loop {
+        if matches!(
+            next_server_frame(&mut guest_rx).await,
+            ServerFrame::RoomCommit { .. }
+        ) {
+            break;
+        }
+    }
+
+    // Kicked guest attempting to flood RoomMsg MUST be rejected with forbidden
+    send_client_frame(
+        &mut guest_tx,
+        &ClientFrame::RoomMsg {
+            routing_token: rt1.clone(),
+            envelope: to_raw_value(&serde_json::json!({ "spam": 1 })).unwrap(),
+        },
+    )
+    .await;
+    match next_server_frame(&mut guest_rx).await {
+        ServerFrame::Err { code, .. } => assert_eq!(code, "forbidden"),
+        other => panic!("expected forbidden for evicted guest RoomMsg, got {other:?}"),
+    }
+
+    // Kicked guest attempting to SubscribeRoom with revoked reconnect_token MUST be rejected
+    send_client_frame(
+        &mut guest_tx,
+        &ClientFrame::SubscribeRoom {
+            routing_token: rt1,
+            reconnect_token: guest_reconnect_token,
+        },
+    )
+    .await;
+    match next_server_frame(&mut guest_rx).await {
+        ServerFrame::Err { code, .. } => assert_eq!(code, "forbidden"),
+        other => panic!("expected forbidden for revoked reconnect_token, got {other:?}"),
+    }
+
+    // 5. Slowloris silent unsubscribed socket is automatically reaped even while held open
+    let (ws_slowloris, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (_slow_tx, mut slow_rx) = ws_slowloris.split();
+    let _ = next_server_frame(&mut slow_rx).await; // Hello
+
+    // Drop room members so idle empty rooms reap too
+    drop(host2_tx);
+    drop(host2_rx);
+    drop(guest_tx);
+    drop(guest_rx);
+    drop(eve_tx);
+    drop(eve_rx);
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert_eq!(
+        relay.metrics().await.active_rooms,
+        0,
+        "empty idle rooms must be reaped automatically even before 7-day TTL"
+    );
+    assert_eq!(
+        relay.metrics().await.active_connections,
+        0,
+        "silent unsubscribed Slowloris socket must be reaped automatically"
+    );
+
+    relay.shutdown().await;
 }

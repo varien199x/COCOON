@@ -198,6 +198,7 @@ export class RoomTransport {
   private peers = new Map<string, { pc: RTCPeerConnection; dc: RTCDataChannel | null }>();
   private connId = '';
   private routingToken: string | null = null;
+  private reconnectToken: string | null = null;
   private activeKind: ActiveTransportKind = 'offline';
   private status: ConnectionStatus = 'idle';
   private callbacks: TransportCallbacks | null = null;
@@ -304,11 +305,17 @@ export class RoomTransport {
           return;
         }
         this.connId = frame.conn_id;
+        const isReconnect = this.reconnectAttempt > 0 && Boolean(this.routingToken && this.reconnectToken);
         this.reconnectAttempt = 0;
         this.setStatus('connected', 'Connected', 'relay-ws');
-        this.callbacks?.onReady(frame.conn_id);
-        if (this.routingToken) {
-          this.send({ t: 'subscribe_room', routing_token: this.routingToken });
+        if (isReconnect && this.routingToken && this.reconnectToken) {
+          this.send({
+            t: 'subscribe_room',
+            routing_token: this.routingToken,
+            reconnect_token: this.reconnectToken,
+          });
+        } else {
+          this.callbacks?.onReady(frame.conn_id);
         }
         this.flushOutbound();
         return;
@@ -348,6 +355,9 @@ export class RoomTransport {
     switch (t) {
       case 'room_ready':
         this.routingToken = rt;
+        if (typeof frame.reconnect_token === 'string' && frame.reconnect_token.length === 64) {
+          this.reconnectToken = frame.reconnect_token;
+        }
         this.callbacks?.onRoomReady(rt, Number(frame.online_slots ?? 1), Number(frame.expires_at_ms ?? 0));
         break;
       case 'slot_count':
@@ -387,6 +397,7 @@ export class RoomTransport {
         break;
       case 'room_expired':
         this.routingToken = null;
+        this.reconnectToken = null;
         this.closeAllWebRtc();
         this.callbacks?.onRoomExpired(rt);
         break;
@@ -616,6 +627,7 @@ export class RoomTransport {
   public disconnect(): void {
     this.generation += 1;
     this.routingToken = null;
+    this.reconnectToken = null;
     this.pendingOutbound = [];
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);

@@ -174,6 +174,7 @@ export class RoomSessionController {
   private expiryTimer: number | null = null;
   private prekeyRotateTimer: number | null = null;
   private hostRekeyTimer: number | null = null;
+  private memberConnIds = new Map<string, string>();
   private sessionGen = 0;
   private listeners = new Set<() => void>();
   private state: SessionState;
@@ -270,6 +271,18 @@ export class RoomSessionController {
 
   public setRelayUrl(url: string): void {
     const clean = url.trim() || resolveDefaultRelayUrl();
+    if (clean !== LOCAL_MESH_URL) {
+      try {
+        const parsed = new URL(clean);
+        if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+          this.patch({ lastError: 'Relay URL must start with ws:// or wss://.' });
+          return;
+        }
+      } catch {
+        this.patch({ lastError: 'Invalid relay URL.' });
+        return;
+      }
+    }
     this.patch({ relayUrl: clean, reachability: classifyReachability(clean), lastError: null });
   }
 
@@ -495,6 +508,9 @@ export class RoomSessionController {
         item.inviteIdHex || undefined,
         Date.now(),
       );
+      if (item.connId) {
+        this.memberConnIds.set(item.memberId, item.connId);
+      }
       const snap = JSON.parse(this.room.snapshot_json()) as RoomSnapshot;
       this.transport.send({
         t: 'room_commit',
@@ -527,12 +543,15 @@ export class RoomSessionController {
       // Abort & wipe all active file transfers immediately so removed participant cannot receive future chunks
       this.abortAllTransfersRuntime();
       const commitJson = this.room.remove_member_json(member.member_id, Date.now());
+      const revokedConnId = this.memberConnIds.get(member.member_id);
+      this.memberConnIds.delete(member.member_id);
       const snap = JSON.parse(this.room.snapshot_json()) as RoomSnapshot;
       this.transport.send({
         t: 'room_commit',
         routing_token: snap.routing_token,
         commit: JSON.parse(commitJson),
         terminate: false,
+        ...(revokedConnId ? { revoke_conn_id: revokedConnId } : {}),
       });
       this.patch({
         room: snap,
@@ -1132,6 +1151,7 @@ export class RoomSessionController {
       this.pendingJoin = null;
     }
     this.seenMsgIds.clear();
+    this.memberConnIds.clear();
   }
 
   private startExpiryWatcher(): void {
@@ -1187,7 +1207,7 @@ export class RoomSessionController {
       },
       onJoinRequest: (rt, fromConnId, sealedBlob) => this.handleJoinRequest(rt, fromConnId, sealedBlob),
       onRoomCommit: (_rt, _from, commitObj) => this.handleRoomCommit(commitObj),
-      onRoomMsg: (_rt, _from, envObj) => this.handleRoomMsg(envObj),
+      onRoomMsg: (_rt, fromConnId, envObj) => this.handleRoomMsg(envObj, fromConnId),
       onRoomChunk: (_rt, _from, transferId, _idx, chunkObj) => {
         void this.handleRoomChunk(transferId, chunkObj);
       },
@@ -1243,6 +1263,9 @@ export class RoomSessionController {
       }
 
       const commitJson = this.room.admit_member_json(pkgJson, inviteIdHex || undefined, Date.now());
+      if (fromConnId) {
+        this.memberConnIds.set(pkg.member_id, fromConnId);
+      }
       const commitObj = JSON.parse(commitJson) as Record<string, unknown>;
       const snap = JSON.parse(this.room.snapshot_json()) as RoomSnapshot;
       this.transport.send({
@@ -1546,7 +1569,7 @@ export class RoomSessionController {
     }
   }
 
-  private handleRoomMsg(envObj: Record<string, unknown>): void {
+  private handleRoomMsg(envObj: Record<string, unknown>, fromConnId = ''): void {
     if (!this.room || !this.state.room) return;
     try {
       // Cryptographically verifies individual ML-DSA-87 sender signature BEFORE decrypting
@@ -1554,6 +1577,9 @@ export class RoomSessionController {
         this.room.decrypt_envelope_verified_json(JSON.stringify(envObj), Date.now()),
       ) as VerifiedRoomMessage;
       const senderId = verified.sender_member_id;
+      if (fromConnId && senderId !== this.state.room.local_member_id) {
+        this.memberConnIds.set(senderId, fromConnId);
+      }
       const payload = verified.payload;
       const verifiedMember = this.state.room.members.find((m) => m.member_id === senderId);
       const verifiedName = verifiedMember?.display_name ?? 'Participant';

@@ -1012,12 +1012,22 @@ fn cocoon_drop_streaming_file_transfer_adversarial_and_filename_sanitization() {
         sanitize_filename, FileTransferReceiver, FileTransferSender, DEFAULT_DROP_CHUNK_BYTES,
     };
 
-    // 1. Malicious filename sanitization
+    // 1. Malicious filename, display name & room name sanitization (BiDi + zero-width + traversal)
+    use crate::identity::{sanitize_display_name, sanitize_room_name};
     assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
     assert_eq!(sanitize_filename("C:\\Windows\\System32\\cmd.exe"), "cmd.exe");
     assert_eq!(sanitize_filename("invoice\u{202E}gpj.exe"), "invoicegpj.exe");
     assert_eq!(sanitize_filename("CON.txt"), "file_CON.txt");
     assert_eq!(sanitize_filename("   ...  "), "cocoon-file.bin");
+    assert_eq!(
+        sanitize_display_name("Alice\u{202E}\u{200B}\u{FEFF}Host").unwrap(),
+        "AliceHost"
+    );
+    assert_eq!(
+        sanitize_room_name("\u{202E}Private\u{200D}\x07Room"),
+        "PrivateRoom"
+    );
+    assert_eq!(sanitize_room_name("\u{200B}\u{202E}   "), "Private Room");
     assert_eq!(sanitize_filename("bad\0name\n.pdf"), "badname.pdf");
 
     // 2. Authenticated hybrid-KEM FileKeyGrant + bounded streaming transfer (256 KiB across 4 chunks)

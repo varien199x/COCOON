@@ -22,6 +22,77 @@ import { TourTooltip, type TourStep } from './TourTooltip';
 
 const SAFE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const EXTERNAL_REF_RE = /\b(?:https?:\/\/[^\s<>"]+|magnet:\?xt=urn:[^\s<>"]+)/gi;
+const MAGNET_STRICT_RE =
+  /^magnet:\?xt=urn:[a-z0-9]+:[a-zA-Z0-9._-]+(?:&[a-zA-Z0-9._~%-]+=[a-zA-Z0-9._~%+:/-]*)*$/i;
+const UNSAFE_UI_CHARS_RE = /[\u0000-\u001F\u007F\u061C\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+const RESERVED_WIN_NAMES = new Set([
+  'CON', 'PRN', 'AUX', 'NUL',
+  'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
+  'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
+]);
+
+function sanitizeDownloadFilename(raw: string): string {
+  const base = raw.split(/[\\/]/).pop() ?? '';
+  let clean = base
+    .replace(UNSAFE_UI_CHARS_RE, '')
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .replace(/\.{2,}/g, '.')
+    .replace(/^[.\s]+|[.\s]+$/g, '')
+    .slice(0, 120);
+  if (!clean) return 'cocoon-file.bin';
+  const stem = clean.split('.')[0]?.toUpperCase() ?? '';
+  if (RESERVED_WIN_NAMES.has(stem)) clean = `file_${clean}`;
+  return clean;
+}
+
+function isSafeExternalUrl(raw: string): boolean {
+  if (!raw || raw.length > 2048 || UNSAFE_UI_CHARS_RE.test(raw) || /\s/.test(raw)) {
+    return false;
+  }
+  if (raw.toLowerCase().startsWith('magnet:')) {
+    return MAGNET_STRICT_RE.test(raw);
+  }
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    if (!parsed.hostname || parsed.username || parsed.password) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function matchesImageMagic(bytes: Uint8Array, mime: string): boolean {
+  if (bytes.length < 12) return false;
+  switch (mime.toLowerCase()) {
+    case 'image/png':
+      return bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+    case 'image/jpeg':
+      return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    case 'image/gif':
+      return (
+        bytes[0] === 0x47 &&
+        bytes[1] === 0x49 &&
+        bytes[2] === 0x46 &&
+        bytes[3] === 0x38 &&
+        (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+        bytes[5] === 0x61
+      );
+    case 'image/webp':
+      return (
+        bytes[0] === 0x52 &&
+        bytes[1] === 0x49 &&
+        bytes[2] === 0x46 &&
+        bytes[3] === 0x46 &&
+        bytes[8] === 0x57 &&
+        bytes[9] === 0x45 &&
+        bytes[10] === 0x42 &&
+        bytes[11] === 0x50
+      );
+    default:
+      return false;
+  }
+}
 
 function formatCountdown(expiresAtMs: number, nowMs: number): string {
   const diffSec = Math.max(0, Math.floor((expiresAtMs - nowMs) / 1000));
@@ -51,14 +122,24 @@ function formatBytes(n: number): string {
 
 function extractExternalRefs(text: string): string[] {
   const matches = text.match(EXTERNAL_REF_RE) ?? [];
-  return Array.from(new Set(matches)).slice(0, 4);
+  const clean: string[] = [];
+  for (const m of matches) {
+    const trimmed = m.replace(/[.,);\]>]+$/, '');
+    if (isSafeExternalUrl(trimmed) && !clean.includes(trimmed)) {
+      clean.push(trimmed);
+      if (clean.length >= 4) break;
+    }
+  }
+  return clean;
 }
 
-function base64ToBlobUrl(b64: string, mime: string): string | null {
+function base64ToBlobUrl(b64: string, mime: string, requireImageMagic = false): string | null {
   try {
     const bin = atob(b64);
+    if (requireImageMagic && bin.length > MAX_ATTACHMENT_BYTES) return null;
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    if (requireImageMagic && !matchesImageMagic(bytes, mime)) return null;
     return URL.createObjectURL(new Blob([bytes], { type: mime }));
   } catch {
     return null;
@@ -79,7 +160,7 @@ function SafeAttachment({
 
   useEffect(() => {
     if (!isSafeImage) return;
-    const url = base64ToBlobUrl(attachment.data_b64, attachment.mime);
+    const url = base64ToBlobUrl(attachment.data_b64, attachment.mime, true);
     if (url) onTrackUrl(url);
     setPreviewUrl(url);
     return () => {
@@ -92,7 +173,7 @@ function SafeAttachment({
     if (!url) return;
     const a = document.createElement('a');
     a.href = url;
-    a.download = attachment.name.replace(/[\\/:*?"<>|]/g, '_');
+    a.download = sanitizeDownloadFilename(attachment.name);
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };

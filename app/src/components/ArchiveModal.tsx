@@ -29,6 +29,28 @@ interface ArchiveModalProps {
   onClose: () => void;
 }
 
+const UNSAFE_NAME_CHARS_RE =
+  /[\u0000-\u001F\u007F\u061C\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+const RESERVED_WIN_NAMES = new Set([
+  'CON', 'PRN', 'AUX', 'NUL',
+  'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
+  'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
+]);
+
+function sanitizeDownloadName(raw: string): string {
+  const base = raw.split(/[\\/]/).pop() ?? '';
+  let clean = base
+    .replace(UNSAFE_NAME_CHARS_RE, '')
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .replace(/\.{2,}/g, '.')
+    .replace(/^[.\s]+|[.\s]+$/g, '')
+    .slice(0, 120);
+  if (!clean) return 'cocoon-file.bin';
+  const stem = clean.split('.')[0]?.toUpperCase() ?? '';
+  if (RESERVED_WIN_NAMES.has(stem)) clean = `file_${clean}`;
+  return clean;
+}
+
 function downloadAttachment(att: RoomAttachment) {
   try {
     const bin = atob(att.data_b64);
@@ -37,7 +59,7 @@ function downloadAttachment(att: RoomAttachment) {
     const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
     const a = document.createElement('a');
     a.href = url;
-    a.download = att.name.replace(/[\\/:*?"<>|]/g, '_');
+    a.download = sanitizeDownloadName(att.name);
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   } catch {

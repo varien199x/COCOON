@@ -36,6 +36,7 @@ pub struct AppContext {
     pub state: Mutex<RelayState>,
     pub static_dir: Option<PathBuf>,
     pub loopback_only: bool,
+    pub loopback_origins: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -92,12 +93,26 @@ pub async fn start_relay_server(opts: RelayServerOptions) -> std::io::Result<Run
         }
     });
 
-    let loopback_only = opts.bind_addr.ip().is_loopback();
+    let listener = TcpListener::bind(opts.bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    let loopback_only = local_addr.ip().is_loopback();
+    let loopback_origins = if loopback_only {
+        let p = local_addr.port();
+        vec![
+            format!("http://127.0.0.1:{p}"),
+            format!("http://localhost:{p}"),
+            format!("http://[::1]:{p}"),
+        ]
+    } else {
+        Vec::new()
+    };
+
     let ctx = Arc::new(AppContext {
         enclave,
         state: Mutex::new(RelayState::new(opts.config)),
         static_dir: canonical_static,
         loopback_only,
+        loopback_origins,
     });
 
     // Active expiration sweeper: purges expired rooms & queued ciphertext independently of user activity
@@ -118,8 +133,6 @@ pub async fn start_relay_server(opts: RelayServerOptions) -> std::io::Result<Run
         .fallback(get(root_or_static_handler))
         .with_state(Arc::clone(&ctx));
 
-    let listener = TcpListener::bind(opts.bind_addr).await?;
-    let local_addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
     tokio::spawn(async move {
@@ -292,6 +305,16 @@ async fn handle_ws_upgrade(
             if !guard.config.allowed_origins.iter().any(|allowed| allowed == origin) {
                 return (StatusCode::FORBIDDEN, "Origin not allowed").into_response();
             }
+        } else if ctx.loopback_only {
+            // Defend local portable mode against Cross-Site WebSocket Hijacking (CSWSH):
+            // browsers always send an Origin header on WS upgrades; reject any cross-origin tab.
+            if let Some(origin_val) = headers.get(header::ORIGIN) {
+                let origin = origin_val.to_str().unwrap_or("");
+                if !ctx.loopback_origins.iter().any(|allowed| allowed == origin) {
+                    return (StatusCode::FORBIDDEN, "Cross-site WebSocket origin rejected")
+                        .into_response();
+                }
+            }
         }
         let resolved_ip = if guard.config.trust_loopback_proxy && addr.ip().is_loopback() {
             headers
@@ -331,7 +354,8 @@ async fn handle_socket(socket: WebSocket, client_ip: std::net::IpAddr, ctx: Arc<
     };
 
     let (tx, mut rx) = mpsc::channel::<String>(128);
-    let (rate_per_sec, rate_burst, max_frame_bytes) = {
+    let (ping_tx, mut ping_rx) = mpsc::channel::<()>(4);
+    let (rate_per_sec, rate_burst, max_frame_bytes, idle_timeout_ms) = {
         let mut guard = ctx.state.lock().await;
         if let Err((code, msg)) = guard.try_register_conn(conn_id.clone(), client_ip, tx.clone()) {
             let err_json = serde_json::to_string(&ServerFrame::Err {
@@ -347,6 +371,7 @@ async fn handle_socket(socket: WebSocket, client_ip: std::net::IpAddr, ctx: Arc<
             guard.config.rate_per_sec,
             guard.config.rate_burst,
             guard.config.max_frame_bytes,
+            guard.config.idle_timeout_ms,
         )
     };
 
@@ -364,9 +389,20 @@ async fn handle_socket(socket: WebSocket, client_ip: std::net::IpAddr, ctx: Arc<
     }
 
     let writer_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if ws_tx.send(Message::Text(msg.into())).await.is_err() {
-                break;
+        loop {
+            tokio::select! {
+                maybe_msg = rx.recv() => {
+                    let Some(msg) = maybe_msg else { break; };
+                    if ws_tx.send(Message::Text(msg.into())).await.is_err() {
+                        break;
+                    }
+                }
+                maybe_ping = ping_rx.recv() => {
+                    if maybe_ping.is_none() { break; }
+                    if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -375,64 +411,94 @@ async fn handle_socket(socket: WebSocket, client_ip: std::net::IpAddr, ctx: Arc<
     let mut chunk_bucket =
         TokenBucket::new(DEFAULT_CHUNK_RATE_BURST, now_ms() as f64 / 1000.0);
 
-    while let Some(Ok(msg)) = ws_rx.next().await {
-        match msg {
-            Message::Text(text) => {
-                if text.len() > max_frame_bytes {
-                    let _ = tx.try_send(
-                        serde_json::to_string(&ServerFrame::Err {
-                            code: "frame_too_large".into(),
-                            error: "frame exceeds maximum size".into(),
-                        })
-                        .unwrap_or_default(),
-                    );
+    // Slowloris & dead-socket reaper: sends periodic RFC 6455 Ping heartbeats and closes
+    // sockets that stop answering Pong OR sit unsubscribed to any room past the grace window.
+    let connected_at = tokio::time::Instant::now();
+    let mut last_activity = connected_at;
+    let idle_timeout = Duration::from_millis(idle_timeout_ms.max(150));
+    let unsubscribed_grace = Duration::from_millis((idle_timeout_ms / 2).max(100));
+    let heartbeat_period = Duration::from_millis((idle_timeout_ms / 3).max(50));
+    let mut heartbeat = tokio::time::interval(heartbeat_period);
+    heartbeat.tick().await; // consume immediate initial tick
+
+    loop {
+        tokio::select! {
+            _ = heartbeat.tick() => {
+                if last_activity.elapsed() >= idle_timeout {
                     break;
                 }
-                let now_s = now_ms() as f64 / 1000.0;
-                match serde_json::from_str::<ClientFrame>(&text) {
-                    Ok(parsed) => {
-                        let allowed = match &parsed {
-                            ClientFrame::RoomChunk { .. } => chunk_bucket.allow(
-                                DEFAULT_CHUNK_RATE_PER_SEC,
-                                DEFAULT_CHUNK_RATE_BURST,
-                                now_s,
-                            ),
-                            _ => chat_bucket.allow(rate_per_sec, rate_burst, now_s),
-                        };
-                        if !allowed {
+                if connected_at.elapsed() >= unsubscribed_grace {
+                    let in_room = ctx.state.lock().await.is_conn_in_any_room(&conn_id);
+                    if !in_room {
+                        break;
+                    }
+                }
+                let _ = ping_tx.try_send(());
+            }
+            next = ws_rx.next() => {
+                let Some(Ok(msg)) = next else { break; };
+                match msg {
+                    Message::Text(text) => {
+                        last_activity = tokio::time::Instant::now();
+                        if text.len() > max_frame_bytes {
                             let _ = tx.try_send(
                                 serde_json::to_string(&ServerFrame::Err {
-                                    code: "rate_limited".into(),
-                                    error: "rate limit exceeded".into(),
+                                    code: "frame_too_large".into(),
+                                    error: "frame exceeds maximum size".into(),
                                 })
                                 .unwrap_or_default(),
                             );
-                            continue;
+                            break;
                         }
-                        let mut guard = ctx.state.lock().await;
-                        guard.handle_frame(&conn_id, parsed, now_ms());
+                        let now_s = now_ms() as f64 / 1000.0;
+                        match ClientFrame::parse_json(&text) {
+                            Ok(parsed) => {
+                                let allowed = match &parsed {
+                                    ClientFrame::RoomChunk { .. } => chunk_bucket.allow(
+                                        DEFAULT_CHUNK_RATE_PER_SEC,
+                                        DEFAULT_CHUNK_RATE_BURST,
+                                        now_s,
+                                    ),
+                                    _ => chat_bucket.allow(rate_per_sec, rate_burst, now_s),
+                                };
+                                if !allowed {
+                                    let _ = tx.try_send(
+                                        serde_json::to_string(&ServerFrame::Err {
+                                            code: "rate_limited".into(),
+                                            error: "rate limit exceeded".into(),
+                                        })
+                                        .unwrap_or_default(),
+                                    );
+                                    continue;
+                                }
+                                let mut guard = ctx.state.lock().await;
+                                guard.handle_frame(&conn_id, parsed, now_ms());
+                            }
+                            Err(_) => {
+                                if !chat_bucket.allow(rate_per_sec, rate_burst, now_s) {
+                                    continue;
+                                }
+                                let mut guard = ctx.state.lock().await;
+                                guard.metrics.rejected_frames += 1;
+                                let _ = tx.try_send(
+                                    serde_json::to_string(&ServerFrame::Err {
+                                        code: "malformed_frame".into(),
+                                        error: "invalid JSON protocol frame".into(),
+                                    })
+                                    .unwrap_or_default(),
+                                );
+                            }
+                        }
                     }
-                    Err(_) => {
-                        if !chat_bucket.allow(rate_per_sec, rate_burst, now_s) {
-                            continue;
-                        }
+                    Message::Close(_) => break,
+                    Message::Ping(_) | Message::Pong(_) => {
+                        last_activity = tokio::time::Instant::now();
+                    }
+                    Message::Binary(_) => {
                         let mut guard = ctx.state.lock().await;
                         guard.metrics.rejected_frames += 1;
-                        let _ = tx.try_send(
-                            serde_json::to_string(&ServerFrame::Err {
-                                code: "malformed_frame".into(),
-                                error: "invalid JSON protocol frame".into(),
-                            })
-                            .unwrap_or_default(),
-                        );
                     }
                 }
-            }
-            Message::Close(_) => break,
-            Message::Ping(_) | Message::Pong(_) => {}
-            Message::Binary(_) => {
-                let mut guard = ctx.state.lock().await;
-                guard.metrics.rejected_frames += 1;
             }
         }
     }

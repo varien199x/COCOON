@@ -21,6 +21,21 @@ use crate::{CocoonError, Result, PROTOCOL_VERSION, SUITE_ID};
 pub const PREKEY_SIG_CTX: &[u8] = b"cocoon/v4/signed-prekey";
 pub const SAFETY_NUMBER_DOMAIN: &[u8] = b"cocoon/v4/safety-number";
 pub const MAX_DISPLAY_NAME_LEN: usize = 48;
+pub const MAX_ROOM_NAME_LEN: usize = 64;
+
+/// Returns true for control characters, Unicode BiDi override/isolate spoofing controls,
+/// and invisible zero-width characters that can disguise identities or spoof UI labels.
+pub fn is_unsafe_ui_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
 
 /// Cryptographically derived anonymous participant identifier: 16 bytes (32 hex chars) of SHA-384(dsa_pub).
 pub fn derive_member_id(dsa_pub: &[u8]) -> String {
@@ -31,7 +46,7 @@ pub fn sanitize_display_name(raw: &str) -> Result<String> {
     let trimmed: String = raw
         .trim()
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|&c| !is_unsafe_ui_char(c))
         .take(MAX_DISPLAY_NAME_LEN)
         .collect();
     if trimmed.is_empty() {
@@ -40,6 +55,20 @@ pub fn sanitize_display_name(raw: &str) -> Result<String> {
         ));
     }
     Ok(trimmed)
+}
+
+pub fn sanitize_room_name(raw: &str) -> String {
+    let trimmed: String = raw
+        .trim()
+        .chars()
+        .filter(|&c| !is_unsafe_ui_char(c))
+        .take(MAX_ROOM_NAME_LEN)
+        .collect();
+    if trimmed.is_empty() {
+        "Private Room".to_string()
+    } else {
+        trimmed
+    }
 }
 
 pub fn generate_anonymous_name() -> Result<String> {

@@ -3,16 +3,20 @@ use std::net::IpAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use tokio::sync::mpsc;
 
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 512 * 1024;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 2048;
 pub const DEFAULT_MAX_CONNS_PER_IP: usize = 32;
 pub const DEFAULT_MAX_ROOMS: usize = 512;
+pub const DEFAULT_MAX_ROOMS_PER_IP: usize = 8;
 pub const DEFAULT_MAX_ROOM_MEMBERS: usize = 64;
 pub const DEFAULT_MAX_ROOM_QUEUE_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_MAX_GLOBAL_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_MAX_ROOM_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+pub const DEFAULT_EMPTY_ROOM_IDLE_MS: u64 = 10 * 60 * 1000;
+pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 120 * 1000;
 pub const DEFAULT_RATE_PER_SEC: f64 = 30.0;
 pub const DEFAULT_RATE_BURST: f64 = 60.0;
 pub const DEFAULT_CHUNK_RATE_PER_SEC: f64 = 400.0;
@@ -37,9 +41,12 @@ pub struct RelayConfig {
     pub max_connections: usize,
     pub max_conns_per_ip: usize,
     pub max_rooms: usize,
+    pub max_rooms_per_ip: usize,
     pub max_room_members: usize,
     pub max_room_queue_bytes: usize,
     pub max_global_queue_bytes: usize,
+    pub empty_room_idle_ms: u64,
+    pub idle_timeout_ms: u64,
     pub rate_per_sec: f64,
     pub rate_burst: f64,
     pub allowed_origins: Vec<String>,
@@ -55,9 +62,12 @@ impl Default for RelayConfig {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_conns_per_ip: DEFAULT_MAX_CONNS_PER_IP,
             max_rooms: DEFAULT_MAX_ROOMS,
+            max_rooms_per_ip: DEFAULT_MAX_ROOMS_PER_IP,
             max_room_members: DEFAULT_MAX_ROOM_MEMBERS,
             max_room_queue_bytes: DEFAULT_MAX_ROOM_QUEUE_BYTES,
             max_global_queue_bytes: DEFAULT_MAX_GLOBAL_QUEUE_BYTES,
+            empty_room_idle_ms: DEFAULT_EMPTY_ROOM_IDLE_MS,
+            idle_timeout_ms: DEFAULT_IDLE_TIMEOUT_MS,
             rate_per_sec: DEFAULT_RATE_PER_SEC,
             rate_burst: DEFAULT_RATE_BURST,
             allowed_origins: Vec::new(),
@@ -66,7 +76,7 @@ impl Default for RelayConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientFrame {
     /// Host creates an opaque room slot bound to `routing_token` and `expires_at_ms`.
@@ -88,38 +98,38 @@ pub enum ClientFrame {
     JoinRequest {
         routing_token: String,
         invite_auth_token: String,
-        sealed_join_blob: serde_json::Value,
+        sealed_join_blob: Box<RawValue>,
     },
-    /// Member reconnects to an active room they already belong to (using room routing token only).
+    /// Member reconnects to an active room using the per-slot `reconnect_token` issued in `RoomReady`.
     SubscribeRoom {
         routing_token: String,
+        reconnect_token: String,
     },
     /// Broadcast an opaque encrypted `SealedRoomCommit` to all room connections (and optionally specific target conn).
     RoomCommit {
         routing_token: String,
-        commit: serde_json::Value,
-        #[serde(default)]
+        commit: Box<RawValue>,
         target_conn_id: Option<String>,
-        #[serde(default)]
         terminate: bool,
+        revoke_conn_id: Option<String>,
     },
     /// Broadcast an opaque encrypted RoomMessageEnvelope to all room connections.
     RoomMsg {
         routing_token: String,
-        envelope: serde_json::Value,
+        envelope: Box<RawValue>,
     },
     /// Stream an opaque encrypted file chunk live (NEVER queued in room memory or written to disk).
     RoomChunk {
         routing_token: String,
         transfer_id: String,
         chunk_index: u64,
-        chunk: serde_json::Value,
+        chunk: Box<RawValue>,
     },
     /// Optional opt-in WebRTC P2P signaling scoped strictly within the active room.
     RoomSignal {
         routing_token: String,
         target_conn_id: String,
-        signal: serde_json::Value,
+        signal: Box<RawValue>,
     },
     /// Leave a room slot immediately.
     LeaveRoom {
@@ -127,7 +137,90 @@ pub enum ClientFrame {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Flat zero-copy wire deserializer avoiding `serde_json::Value` heap tree amplification.
+#[derive(Deserialize)]
+struct WireClientFrame {
+    t: String,
+    routing_token: Option<String>,
+    expires_at_ms: Option<u64>,
+    invite_auth_token: Option<String>,
+    invite_single_use: Option<bool>,
+    invite_expires_at_ms: Option<u64>,
+    single_use: Option<bool>,
+    sealed_join_blob: Option<Box<RawValue>>,
+    reconnect_token: Option<String>,
+    commit: Option<Box<RawValue>>,
+    target_conn_id: Option<String>,
+    terminate: Option<bool>,
+    revoke_conn_id: Option<String>,
+    envelope: Option<Box<RawValue>>,
+    transfer_id: Option<String>,
+    chunk_index: Option<u64>,
+    chunk: Option<Box<RawValue>>,
+    signal: Option<Box<RawValue>>,
+}
+
+impl ClientFrame {
+    /// Parses a client WebSocket JSON frame without expanding opaque encrypted blobs into
+    /// `serde_json::Value` DOM trees (defends against JSON memory/CPU amplification DoS).
+    pub fn parse_json(raw: &str) -> Result<Self, &'static str> {
+        let w: WireClientFrame = serde_json::from_str(raw).map_err(|_| "invalid JSON")?;
+        match w.t.as_str() {
+            "create_room" => Ok(ClientFrame::CreateRoom {
+                routing_token: w.routing_token.ok_or("missing routing_token")?,
+                expires_at_ms: w.expires_at_ms.ok_or("missing expires_at_ms")?,
+                invite_auth_token: w.invite_auth_token.ok_or("missing invite_auth_token")?,
+                invite_single_use: w.invite_single_use.ok_or("missing invite_single_use")?,
+                invite_expires_at_ms: w
+                    .invite_expires_at_ms
+                    .ok_or("missing invite_expires_at_ms")?,
+            }),
+            "register_invite" => Ok(ClientFrame::RegisterInvite {
+                routing_token: w.routing_token.ok_or("missing routing_token")?,
+                invite_auth_token: w.invite_auth_token.ok_or("missing invite_auth_token")?,
+                single_use: w.single_use.ok_or("missing single_use")?,
+                expires_at_ms: w.expires_at_ms.ok_or("missing expires_at_ms")?,
+            }),
+            "join_request" => Ok(ClientFrame::JoinRequest {
+                routing_token: w.routing_token.ok_or("missing routing_token")?,
+                invite_auth_token: w.invite_auth_token.ok_or("missing invite_auth_token")?,
+                sealed_join_blob: w.sealed_join_blob.ok_or("missing sealed_join_blob")?,
+            }),
+            "subscribe_room" => Ok(ClientFrame::SubscribeRoom {
+                routing_token: w.routing_token.ok_or("missing routing_token")?,
+                reconnect_token: w.reconnect_token.unwrap_or_default(),
+            }),
+            "room_commit" => Ok(ClientFrame::RoomCommit {
+                routing_token: w.routing_token.ok_or("missing routing_token")?,
+                commit: w.commit.ok_or("missing commit")?,
+                target_conn_id: w.target_conn_id,
+                terminate: w.terminate.unwrap_or(false),
+                revoke_conn_id: w.revoke_conn_id,
+            }),
+            "room_msg" => Ok(ClientFrame::RoomMsg {
+                routing_token: w.routing_token.ok_or("missing routing_token")?,
+                envelope: w.envelope.ok_or("missing envelope")?,
+            }),
+            "room_chunk" => Ok(ClientFrame::RoomChunk {
+                routing_token: w.routing_token.ok_or("missing routing_token")?,
+                transfer_id: w.transfer_id.ok_or("missing transfer_id")?,
+                chunk_index: w.chunk_index.ok_or("missing chunk_index")?,
+                chunk: w.chunk.ok_or("missing chunk")?,
+            }),
+            "room_signal" => Ok(ClientFrame::RoomSignal {
+                routing_token: w.routing_token.ok_or("missing routing_token")?,
+                target_conn_id: w.target_conn_id.ok_or("missing target_conn_id")?,
+                signal: w.signal.ok_or("missing signal")?,
+            }),
+            "leave_room" => Ok(ClientFrame::LeaveRoom {
+                routing_token: w.routing_token.ok_or("missing routing_token")?,
+            }),
+            _ => Err("unknown frame type"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerFrame {
     Hello {
@@ -140,6 +233,8 @@ pub enum ServerFrame {
         conn_id: String,
         expires_at_ms: u64,
         online_slots: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reconnect_token: Option<String>,
     },
     InviteRegistered {
         routing_token: String,
@@ -147,29 +242,29 @@ pub enum ServerFrame {
     JoinRequest {
         routing_token: String,
         from_conn_id: String,
-        sealed_join_blob: serde_json::Value,
+        sealed_join_blob: Box<RawValue>,
     },
     RoomCommit {
         routing_token: String,
         from_conn_id: String,
-        commit: serde_json::Value,
+        commit: Box<RawValue>,
     },
     RoomMsg {
         routing_token: String,
         from_conn_id: String,
-        envelope: serde_json::Value,
+        envelope: Box<RawValue>,
     },
     RoomChunk {
         routing_token: String,
         from_conn_id: String,
         transfer_id: String,
         chunk_index: u64,
-        chunk: serde_json::Value,
+        chunk: Box<RawValue>,
     },
     RoomSignal {
         routing_token: String,
         from_conn_id: String,
-        signal: serde_json::Value,
+        signal: Box<RawValue>,
     },
     RoomExpired {
         routing_token: String,
@@ -198,28 +293,46 @@ struct QueuedCiphertext {
     expires_at_ms: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct ReconnectGrant {
+    pub conn_id: String,
+    pub is_host: bool,
+}
+
 pub struct OpaqueRoom {
     pub host_conn_id: String,
+    pub creator_ip: Option<IpAddr>,
     pub expires_at_ms: u64,
+    pub empty_since_ms: Option<u64>,
     pub members: HashSet<String>,
     pub invites: HashMap<String, InviteSlot>,
+    pub reconnect_tokens: HashMap<String, ReconnectGrant>,
     queued: VecDeque<QueuedCiphertext>,
     queued_bytes: usize,
 }
 
 impl OpaqueRoom {
-    fn new(host_conn_id: String, expires_at_ms: u64) -> Self {
+    fn new(host_conn_id: String, creator_ip: Option<IpAddr>, expires_at_ms: u64) -> Self {
         let mut members = HashSet::new();
         members.insert(host_conn_id.clone());
         Self {
             host_conn_id,
+            creator_ip,
             expires_at_ms,
+            empty_since_ms: None,
             members,
             invites: HashMap::new(),
+            reconnect_tokens: HashMap::new(),
             queued: VecDeque::new(),
             queued_bytes: 0,
         }
     }
+}
+
+fn generate_reconnect_token() -> String {
+    cocoon_core::primitives::random_bytes::<32>()
+        .map(hex::encode)
+        .unwrap_or_else(|_| "0".repeat(64))
 }
 
 pub struct TokenBucket {
@@ -265,6 +378,7 @@ pub struct RelayState {
     pub config: RelayConfig,
     connections: HashMap<String, mpsc::Sender<String>>,
     ip_counts: HashMap<IpAddr, usize>,
+    ip_room_counts: HashMap<IpAddr, usize>,
     conn_ips: HashMap<String, IpAddr>,
     conn_rooms: HashMap<String, HashSet<String>>,
     rooms: HashMap<String, OpaqueRoom>,
@@ -278,6 +392,7 @@ impl RelayState {
             config,
             connections: HashMap::new(),
             ip_counts: HashMap::new(),
+            ip_room_counts: HashMap::new(),
             conn_ips: HashMap::new(),
             conn_rooms: HashMap::new(),
             rooms: HashMap::new(),
@@ -307,6 +422,12 @@ impl RelayState {
         Ok(())
     }
 
+    pub fn is_conn_in_any_room(&self, conn_id: &str) -> bool {
+        self.conn_rooms
+            .get(conn_id)
+            .is_some_and(|rooms| !rooms.is_empty())
+    }
+
     pub fn unregister_conn(&mut self, conn_id: &str) {
         self.connections.remove(conn_id);
         if let Some(ip) = self.conn_ips.remove(conn_id) {
@@ -325,6 +446,9 @@ impl RelayState {
                 if let Some(room) = self.rooms.get_mut(&rt) {
                     room.members.remove(conn_id);
                     count = room.members.len();
+                    if count == 0 {
+                        room.empty_since_ms.get_or_insert_with(now_ms);
+                    }
                     notify_members = room.members.iter().cloned().collect();
                 }
                 if count > 0 {
@@ -380,8 +504,25 @@ impl RelayState {
                     self.reject(conn_id, "capacity", "relay room capacity reached");
                     return;
                 }
+                let creator_ip = self.conn_ips.get(conn_id).copied();
+                if let Some(ip) = creator_ip {
+                    let count = self.ip_room_counts.get(&ip).copied().unwrap_or(0);
+                    if count >= self.config.max_rooms_per_ip {
+                        self.reject(conn_id, "ip_room_limit", "per-IP active room limit reached");
+                        return;
+                    }
+                    self.ip_room_counts.insert(ip, count + 1);
+                }
 
-                let mut room = OpaqueRoom::new(conn_id.to_string(), expires_at_ms);
+                let reconnect_token = generate_reconnect_token();
+                let mut room = OpaqueRoom::new(conn_id.to_string(), creator_ip, expires_at_ms);
+                room.reconnect_tokens.insert(
+                    reconnect_token.clone(),
+                    ReconnectGrant {
+                        conn_id: conn_id.to_string(),
+                        is_host: true,
+                    },
+                );
                 room.invites.insert(
                     invite_auth_token,
                     InviteSlot {
@@ -402,6 +543,7 @@ impl RelayState {
                         conn_id: conn_id.to_string(),
                         expires_at_ms,
                         online_slots: 1,
+                        reconnect_token: Some(reconnect_token),
                     },
                 );
             }
@@ -482,7 +624,16 @@ impl RelayState {
                     inv.consumed = true;
                 }
 
+                let reconnect_token = generate_reconnect_token();
                 room.members.insert(conn_id.to_string());
+                room.empty_since_ms = None;
+                room.reconnect_tokens.insert(
+                    reconnect_token.clone(),
+                    ReconnectGrant {
+                        conn_id: conn_id.to_string(),
+                        is_host: false,
+                    },
+                );
                 let host_id = room.host_conn_id.clone();
                 let exp = room.expires_at_ms;
                 let count = room.members.len();
@@ -499,6 +650,7 @@ impl RelayState {
                         conn_id: conn_id.to_string(),
                         expires_at_ms: exp,
                         online_slots: count,
+                        reconnect_token: Some(reconnect_token),
                     },
                 );
 
@@ -523,9 +675,16 @@ impl RelayState {
                 }
             }
 
-            ClientFrame::SubscribeRoom { routing_token } => {
+            ClientFrame::SubscribeRoom {
+                routing_token,
+                reconnect_token,
+            } => {
                 if !is_valid_hex_token(&routing_token, 64) {
                     self.reject(conn_id, "invalid_token", "malformed token");
+                    return;
+                }
+                if !is_valid_hex_token(&reconnect_token, 64) {
+                    self.reject(conn_id, "forbidden", "valid reconnect capability required");
                     return;
                 }
                 let Some(room) = self.rooms.get_mut(&routing_token) else {
@@ -537,11 +696,25 @@ impl RelayState {
                     self.reject(conn_id, "expired", "room has expired");
                     return;
                 }
+                let Some(grant) = room.reconnect_tokens.get_mut(&reconnect_token) else {
+                    self.reject(conn_id, "forbidden", "invalid or revoked reconnect capability");
+                    return;
+                };
+                let old_conn_id = grant.conn_id.clone();
+                let is_host = grant.is_host;
+                if old_conn_id != conn_id {
+                    room.members.remove(&old_conn_id);
+                    grant.conn_id = conn_id.to_string();
+                }
+                if is_host {
+                    room.host_conn_id = conn_id.to_string();
+                }
                 if room.members.len() >= self.config.max_room_members && !room.members.contains(conn_id) {
                     self.reject(conn_id, "room_full", "room participant cap reached");
                     return;
                 }
                 room.members.insert(conn_id.to_string());
+                room.empty_since_ms = None;
                 let exp = room.expires_at_ms;
                 let count = room.members.len();
                 let queued: Vec<String> = room
@@ -560,6 +733,7 @@ impl RelayState {
                         conn_id: conn_id.to_string(),
                         expires_at_ms: exp,
                         online_slots: count,
+                        reconnect_token: Some(reconnect_token),
                     },
                 );
                 for raw in queued {
@@ -572,6 +746,7 @@ impl RelayState {
                 commit,
                 target_conn_id,
                 terminate,
+                revoke_conn_id,
             } => {
                 if !is_valid_hex_token(&routing_token, 64) {
                     self.reject(conn_id, "invalid_token", "malformed token");
@@ -613,6 +788,30 @@ impl RelayState {
                 }
                 if terminate && is_host_conn {
                     self.purge_room(&routing_token);
+                } else if is_host_conn {
+                    if let Some(revoked) = revoke_conn_id.filter(|id| id != conn_id) {
+                        let mut notify: Vec<String> = Vec::new();
+                        let mut count = 0usize;
+                        if let Some(room_mut) = self.rooms.get_mut(&routing_token) {
+                            room_mut.members.remove(&revoked);
+                            room_mut.reconnect_tokens.retain(|_, g| g.conn_id != revoked);
+                            count = room_mut.members.len();
+                            if count == 0 {
+                                room_mut.empty_since_ms.get_or_insert(now);
+                            }
+                            notify = room_mut.members.iter().cloned().collect();
+                        }
+                        if let Some(set) = self.conn_rooms.get_mut(&revoked) {
+                            set.remove(&routing_token);
+                        }
+                        let slot_frame = ServerFrame::SlotCount {
+                            routing_token,
+                            online_slots: count,
+                        };
+                        for cid in notify {
+                            self.send_frame(&cid, &slot_frame);
+                        }
+                    }
                 }
             }
 
@@ -745,7 +944,11 @@ impl RelayState {
                 }
                 if let Some(room) = self.rooms.get_mut(&routing_token) {
                     room.members.remove(conn_id);
+                    room.reconnect_tokens.retain(|_, g| g.conn_id != conn_id);
                     let count = room.members.len();
+                    if count == 0 {
+                        room.empty_since_ms.get_or_insert(now);
+                    }
                     let members: Vec<String> = room.members.iter().cloned().collect();
                     let frame = ServerFrame::SlotCount {
                         routing_token,
@@ -783,10 +986,15 @@ impl RelayState {
     }
 
     pub fn sweep_expired(&mut self, now: u64) -> usize {
+        let idle_ms = self.config.empty_room_idle_ms;
         let expired_tokens: Vec<String> = self
             .rooms
             .iter()
-            .filter(|(_, r)| r.expires_at_ms <= now)
+            .filter(|(_, r)| {
+                r.expires_at_ms <= now
+                    || r.empty_since_ms
+                        .is_some_and(|since| now.saturating_sub(since) >= idle_ms)
+            })
             .map(|(k, _)| k.clone())
             .collect();
         let count = expired_tokens.len();
@@ -814,6 +1022,15 @@ impl RelayState {
 
     fn purge_room(&mut self, routing_token: &str) {
         if let Some(room) = self.rooms.remove(routing_token) {
+            if let Some(ip) = room.creator_ip {
+                if let Some(c) = self.ip_room_counts.get_mut(&ip) {
+                    if *c <= 1 {
+                        self.ip_room_counts.remove(&ip);
+                    } else {
+                        *c -= 1;
+                    }
+                }
+            }
             self.total_queued_bytes = self.total_queued_bytes.saturating_sub(room.queued_bytes);
             self.metrics.expired_rooms_purged += 1;
             let expired_frame = ServerFrame::RoomExpired {

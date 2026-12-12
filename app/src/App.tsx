@@ -42,9 +42,26 @@ export default function App() {
   useEffect(() => {
     controller.init();
     const onUnload = () => controller.destroy();
+    // Defend against browser Back/Forward Cache (bfcache) on static hosts (e.g., GitHub Pages)
+    const onPageHide = () => {
+      if (controller.getState().phase === 'active' || controller.getState().phase === 'joining') {
+        controller.lockSession('Session locked after leaving the page.');
+      } else {
+        controller.destroy();
+      }
+    };
+    const onPageShow = (ev: PageTransitionEvent) => {
+      if (ev.persisted) {
+        controller.lockSession('Session locked: browser restored a cached page.');
+      }
+    };
     window.addEventListener('beforeunload', onUnload);
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onPageShow);
     return () => {
       window.removeEventListener('beforeunload', onUnload);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', onPageShow);
       controller.destroy();
     };
   }, [controller]);
