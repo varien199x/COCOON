@@ -4,7 +4,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use std::sync::Arc;
 use tokio::sync::mpsc;
+
+/// Separate bounded outbound channels per WebSocket connection:
+/// - `ctrl`: control/chat frames (`RoomCommit`, `RoomMsg`, `RoomExpired`, `SlotCount`, `Err`)
+/// - `chunk`: best-effort bulk `RoomChunk` traffic (cannot starve or drop control frames)
+/// Payloads are shared via `Arc<str>` across fan-out recipients to avoid O(N) heap clones.
+#[derive(Clone)]
+pub struct ConnTx {
+    pub ctrl: mpsc::Sender<Arc<str>>,
+    pub chunk: mpsc::Sender<Arc<str>>,
+}
+
+impl ConnTx {
+    pub fn try_send(&self, msg: String) -> Result<(), mpsc::error::TrySendError<Arc<str>>> {
+        self.ctrl.try_send(Arc::from(msg))
+    }
+}
 
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 512 * 1024;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 2048;
@@ -436,9 +453,9 @@ pub struct RelayMetrics {
 
 pub struct RelayState {
     pub config: RelayConfig,
-    connections: HashMap<String, mpsc::Sender<String>>,
-    ip_counts: HashMap<IpAddr, usize>,
-    ip_room_counts: HashMap<IpAddr, usize>,
+    connections: HashMap<String, ConnTx>,
+    ip_counts: HashMap<[u8; 8], usize>,
+    ip_room_counts: HashMap<[u8; 8], usize>,
     ip_chat_buckets: HashMap<[u8; 8], TokenBucket>,
     ip_chunk_buckets: HashMap<[u8; 8], TokenBucket>,
     conn_ips: HashMap<String, IpAddr>,
@@ -530,16 +547,17 @@ impl RelayState {
         &mut self,
         conn_id: String,
         ip: IpAddr,
-        tx: mpsc::Sender<String>,
+        tx: ConnTx,
     ) -> Result<(), (&'static str, &'static str)> {
         if self.connections.len() >= self.config.max_connections {
             return Err(("server_busy", "relay connection capacity reached"));
         }
-        let ip_count = self.ip_counts.get(&ip).copied().unwrap_or(0);
+        let ip_key = ip_rate_key(ip);
+        let ip_count = self.ip_counts.get(&ip_key).copied().unwrap_or(0);
         if ip_count >= self.config.max_conns_per_ip {
             return Err(("ip_limit", "too many concurrent connections from source"));
         }
-        self.ip_counts.insert(ip, ip_count + 1);
+        self.ip_counts.insert(ip_key, ip_count + 1);
         self.conn_ips.insert(conn_id.clone(), ip);
         self.connections.insert(conn_id.clone(), tx);
         self.conn_rooms.insert(conn_id, HashSet::new());
@@ -556,9 +574,10 @@ impl RelayState {
     pub fn unregister_conn(&mut self, conn_id: &str) {
         self.connections.remove(conn_id);
         if let Some(ip) = self.conn_ips.remove(conn_id) {
-            if let Some(c) = self.ip_counts.get_mut(&ip) {
+            let ip_key = ip_rate_key(ip);
+            if let Some(c) = self.ip_counts.get_mut(&ip_key) {
                 if *c <= 1 {
-                    self.ip_counts.remove(&ip);
+                    self.ip_counts.remove(&ip_key);
                 } else {
                     *c -= 1;
                 }
@@ -600,7 +619,8 @@ impl RelayState {
 
     fn send_raw(&self, conn_id: &str, json: &str) {
         if let Some(tx) = self.connections.get(conn_id) {
-            let _ = tx.try_send(json.to_string());
+            let shared: Arc<str> = Arc::from(json);
+            let _ = tx.ctrl.try_send(shared);
         }
     }
 
@@ -635,12 +655,13 @@ impl RelayState {
                 };
                 let creator_ip = self.conn_ips.get(conn_id).copied();
                 if let Some(ip) = creator_ip {
-                    let count = self.ip_room_counts.get(&ip).copied().unwrap_or(0);
+                    let ip_key = ip_rate_key(ip);
+                    let count = self.ip_room_counts.get(&ip_key).copied().unwrap_or(0);
                     if count >= self.config.max_rooms_per_ip {
                         self.reject(conn_id, "ip_room_limit", "per-IP active room limit reached");
                         return;
                     }
-                    self.ip_room_counts.insert(ip, count + 1);
+                    self.ip_room_counts.insert(ip_key, count + 1);
                 }
 
                 let mut room = OpaqueRoom::new(conn_id.to_string(), creator_ip, expires_at_ms, now);
@@ -758,13 +779,25 @@ impl RelayState {
 
                 room.members.insert(conn_id.to_string());
                 room.empty_since_ms = None;
-                room.reconnect_tokens.insert(
-                    reconnect_token.clone(),
-                    ReconnectGrant {
-                        conn_id: conn_id.to_string(),
-                        is_host: false,
-                    },
-                );
+                // Replace any prior non-host reconnect token for this conn_id so repeated
+                // JoinRequests cannot grow reconnect_tokens unboundedly.
+                room.reconnect_tokens
+                    .retain(|_, g| g.is_host || g.conn_id != conn_id);
+                let max_tokens = self.config.max_room_members.saturating_mul(2).max(16);
+                if room.reconnect_tokens.len() >= max_tokens {
+                    let active_members = &room.members;
+                    room.reconnect_tokens
+                        .retain(|_, g| g.is_host || active_members.contains(&g.conn_id));
+                }
+                if room.reconnect_tokens.len() < max_tokens {
+                    room.reconnect_tokens.insert(
+                        reconnect_token.clone(),
+                        ReconnectGrant {
+                            conn_id: conn_id.to_string(),
+                            is_host: false,
+                        },
+                    );
+                }
                 let host_id = room.host_conn_id.clone();
                 let exp = room.expires_at_ms;
                 let count = room.members.len();
@@ -955,6 +988,9 @@ impl RelayState {
                         if let Some(room_mut) = self.rooms.get_mut(&routing_token) {
                             room_mut.members.remove(&revoked);
                             room_mut.reconnect_tokens.retain(|_, g| g.conn_id != revoked);
+                            // Also revoke relay-side invites so an evicted member holding a
+                            // multi-use invite cannot immediately re-enter room.members.
+                            room_mut.invites.clear();
                             count = room_mut.members.len();
                             if count == 0 {
                                 room_mut.empty_since_ms.get_or_insert(now);
@@ -1077,9 +1113,10 @@ impl RelayState {
                         return;
                     }
                     self.metrics.relayed_chunks += 1;
+                    let shared: Arc<str> = Arc::from(json);
                     for cid in recipients {
                         if let Some(tx) = self.connections.get(&cid) {
-                            if tx.try_send(json.clone()).is_err() {
+                            if tx.chunk.try_send(Arc::clone(&shared)).is_err() {
                                 self.metrics.chunk_backpressure_drops += 1;
                             }
                         }
@@ -1101,14 +1138,22 @@ impl RelayState {
                 {
                     return;
                 }
-                self.send_frame(
-                    &target_conn_id,
-                    &ServerFrame::RoomSignal {
-                        routing_token,
-                        from_conn_id: conn_id.to_string(),
-                        signal,
-                    },
-                );
+                let fwd = ServerFrame::RoomSignal {
+                    routing_token: routing_token.clone(),
+                    from_conn_id: conn_id.to_string(),
+                    signal,
+                };
+                if let Ok(json) = serde_json::to_string(&fwd) {
+                    if !self.charge_broadcast_egress(&routing_token, json.len(), 1, now) {
+                        self.reject(
+                            conn_id,
+                            "room_egress_throttled",
+                            "room bandwidth ceiling exceeded; retry pending",
+                        );
+                        return;
+                    }
+                    self.send_raw(&target_conn_id, &json);
+                }
             }
 
             ClientFrame::LeaveRoom { routing_token } => {
@@ -1208,9 +1253,10 @@ impl RelayState {
     fn purge_room(&mut self, routing_token: &str) {
         if let Some(room) = self.rooms.remove(routing_token) {
             if let Some(ip) = room.creator_ip {
-                if let Some(c) = self.ip_room_counts.get_mut(&ip) {
+                let ip_key = ip_rate_key(ip);
+                if let Some(c) = self.ip_room_counts.get_mut(&ip_key) {
                     if *c <= 1 {
-                        self.ip_room_counts.remove(&ip);
+                        self.ip_room_counts.remove(&ip_key);
                     } else {
                         *c -= 1;
                     }

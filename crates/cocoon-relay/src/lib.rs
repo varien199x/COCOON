@@ -317,17 +317,15 @@ async fn handle_ws_upgrade(
             }
         }
         let resolved_ip = if guard.config.trust_loopback_proxy && addr.ip().is_loopback() {
+            // Only trust the rightmost entry of the last X-Forwarded-For header appended by
+            // the loopback reverse proxy; never trust client-spoofable X-Real-IP or earlier headers.
             headers
-                .get("x-real-ip")
+                .get_all("x-forwarded-for")
+                .iter()
+                .last()
                 .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.rsplit(',').next())
                 .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
-                .or_else(|| {
-                    headers
-                        .get("x-forwarded-for")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.rsplit(',').next())
-                        .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
-                })
                 .unwrap_or_else(|| addr.ip())
         } else {
             addr.ip()
@@ -345,16 +343,14 @@ async fn handle_socket(socket: WebSocket, client_ip: std::net::IpAddr, ctx: Arc<
         return;
     };
     let conn_id = hex::encode(id_bytes);
-    let Ok(nonce_bytes) = random_bytes::<32>() else {
-        return;
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Arc<str>>(32);
+    let (chunk_tx, mut chunk_rx) = mpsc::channel::<Arc<str>>(16);
+    let tx = state::ConnTx {
+        ctrl: ctrl_tx,
+        chunk: chunk_tx,
     };
-    let nonce = b64_encode(&nonce_bytes);
-    let Ok(attestation) = ctx.enclave.issue_quote(&nonce, now_ms()) else {
-        return;
-    };
-
-    let (tx, mut rx) = mpsc::channel::<String>(128);
     let (ping_tx, mut ping_rx) = mpsc::channel::<()>(4);
+    // Enforce global & per-IP connection caps BEFORE expensive ML-DSA-87 attestation signing
     let (rate_per_sec, rate_burst, max_frame_bytes, idle_timeout_ms) = {
         let mut guard = ctx.state.lock().await;
         if let Err((code, msg)) = guard.try_register_conn(conn_id.clone(), client_ip, tx.clone()) {
@@ -375,6 +371,16 @@ async fn handle_socket(socket: WebSocket, client_ip: std::net::IpAddr, ctx: Arc<
         )
     };
 
+    let Ok(nonce_bytes) = random_bytes::<32>() else {
+        ctx.state.lock().await.unregister_conn(&conn_id);
+        return;
+    };
+    let nonce = b64_encode(&nonce_bytes);
+    let Ok(attestation) = ctx.enclave.issue_quote(&nonce, now_ms()) else {
+        ctx.state.lock().await.unregister_conn(&conn_id);
+        return;
+    };
+
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     let hello_json = serde_json::to_string(&ServerFrame::Hello {
@@ -391,15 +397,22 @@ async fn handle_socket(socket: WebSocket, client_ip: std::net::IpAddr, ctx: Arc<
     let writer_task = tokio::spawn(async move {
         loop {
             tokio::select! {
-                maybe_msg = rx.recv() => {
-                    let Some(msg) = maybe_msg else { break; };
-                    if ws_tx.send(Message::Text(msg.into())).await.is_err() {
+                biased;
+                maybe_ctrl = ctrl_rx.recv() => {
+                    let Some(msg) = maybe_ctrl else { break; };
+                    if ws_tx.send(Message::Text(msg.as_ref().into())).await.is_err() {
                         break;
                     }
                 }
                 maybe_ping = ping_rx.recv() => {
                     if maybe_ping.is_none() { break; }
                     if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
+                maybe_chunk = chunk_rx.recv() => {
+                    let Some(msg) = maybe_chunk else { break; };
+                    if ws_tx.send(Message::Text(msg.as_ref().into())).await.is_err() {
                         break;
                     }
                 }
@@ -509,6 +522,7 @@ async fn handle_socket(socket: WebSocket, client_ip: std::net::IpAddr, ctx: Arc<
                     Message::Binary(_) => {
                         let mut guard = ctx.state.lock().await;
                         guard.metrics.rejected_frames += 1;
+                        break;
                     }
                 }
             }

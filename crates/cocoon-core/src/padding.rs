@@ -14,24 +14,37 @@ pub const MIN_BUCKET_BYTES: usize = 256;
 pub const MAX_PADDED_PAYLOAD_BYTES: usize = 512 * 1024;
 const LEN_PREFIX_BYTES: usize = 4;
 
-fn target_bucket(raw_len: usize) -> Result<usize> {
+fn target_bucket_with_limit(raw_len: usize, max_padded_bytes: usize) -> Result<usize> {
     let needed = raw_len
         .checked_add(LEN_PREFIX_BYTES)
         .ok_or_else(|| CocoonError::MalformedInput("payload length overflow".into()))?;
-    if needed > MAX_PADDED_PAYLOAD_BYTES {
+    if needed > max_padded_bytes {
         return Err(CocoonError::MalformedInput(format!(
-            "payload exceeds maximum padded size ({MAX_PADDED_PAYLOAD_BYTES} bytes)"
+            "payload exceeds maximum padded size ({max_padded_bytes} bytes)"
         )));
     }
-    let mut bucket = MIN_BUCKET_BYTES;
-    while bucket < needed {
-        bucket = bucket.saturating_mul(2).min(MAX_PADDED_PAYLOAD_BYTES);
+    if needed <= MAX_PADDED_PAYLOAD_BYTES {
+        let mut bucket = MIN_BUCKET_BYTES;
+        while bucket < needed {
+            bucket = bucket.saturating_mul(2).min(MAX_PADDED_PAYLOAD_BYTES);
+        }
+        return Ok(bucket);
     }
-    Ok(bucket)
+    // Above 512 KiB (used for encrypted offline archives), round up to 64 KiB buckets.
+    const ARCHIVE_BUCKET_STEP: usize = 64 * 1024;
+    let rounded = needed
+        .div_ceil(ARCHIVE_BUCKET_STEP)
+        .saturating_mul(ARCHIVE_BUCKET_STEP)
+        .min(max_padded_bytes);
+    Ok(rounded)
 }
 
 pub fn pad_plaintext(plaintext: &[u8]) -> Result<Vec<u8>> {
-    let bucket = target_bucket(plaintext.len())?;
+    pad_plaintext_with_limit(plaintext, MAX_PADDED_PAYLOAD_BYTES)
+}
+
+pub fn pad_plaintext_with_limit(plaintext: &[u8], max_padded_bytes: usize) -> Result<Vec<u8>> {
+    let bucket = target_bucket_with_limit(plaintext.len(), max_padded_bytes)?;
     let pad_len = bucket - LEN_PREFIX_BYTES - plaintext.len();
     let pad = random_vec(pad_len)?;
     let mut out = Vec::with_capacity(bucket);
@@ -46,10 +59,13 @@ pub fn unpad_plaintext(padded: &[u8]) -> Result<Vec<u8>> {
         return Err(CocoonError::MalformedInput("truncated padded payload".into()));
     }
     let len = u32::from_be_bytes([padded[0], padded[1], padded[2], padded[3]]) as usize;
-    if LEN_PREFIX_BYTES + len > padded.len() {
-        return Err(CocoonError::MalformedInput(
-            "invalid plaintext length inside padded payload".into(),
-        ));
-    }
-    Ok(padded[LEN_PREFIX_BYTES..LEN_PREFIX_BYTES + len].to_vec())
+    let end = match LEN_PREFIX_BYTES.checked_add(len) {
+        Some(end) if end <= padded.len() => end,
+        _ => {
+            return Err(CocoonError::MalformedInput(
+                "invalid plaintext length inside padded payload".into(),
+            ));
+        }
+    };
+    Ok(padded[LEN_PREFIX_BYTES..end].to_vec())
 }

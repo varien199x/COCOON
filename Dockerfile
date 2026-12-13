@@ -2,7 +2,8 @@
 FROM rust:1.86-slim AS rust-builder
 WORKDIR /src
 RUN rustup target add wasm32-unknown-unknown && cargo install --locked wasm-bindgen-cli --version 0.2.130
-COPY Cargo.toml Cargo.lock .cargo/ ./
+COPY Cargo.toml Cargo.lock ./
+COPY .cargo/ .cargo/
 COPY crates/ crates/
 RUN cargo build -p cocoon-wasm --target wasm32-unknown-unknown --release --locked \
  && wasm-bindgen --target web --out-dir /wasm-out target/wasm32-unknown-unknown/release/cocoon_wasm.wasm \

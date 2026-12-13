@@ -278,6 +278,14 @@ export class RoomSessionController {
           this.patch({ lastError: 'Relay URL must start with ws:// or wss://.' });
           return;
         }
+        const host = parsed.hostname.toLowerCase();
+        const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+        if (parsed.protocol === 'ws:' && !isLoopback) {
+          this.patch({
+            lastError: 'Remote relays must use encrypted wss:// (plaintext ws:// is only allowed for loopback).',
+          });
+          return;
+        }
       } catch {
         this.patch({ lastError: 'Invalid relay URL.' });
         return;
@@ -653,10 +661,18 @@ export class RoomSessionController {
           sneakernetNotice: { kind: 'ok', text: 'Applied offline room update.' },
         });
       } else if (parsed.kind === 'envelope' && parsed.envelope) {
-        const payload = JSON.parse(
-          this.room.decrypt_envelope_json(JSON.stringify(parsed.envelope), Date.now()),
-        ) as RoomAppPayload;
+        const verified = JSON.parse(
+          this.room.decrypt_envelope_verified_json(JSON.stringify(parsed.envelope), Date.now()),
+        ) as VerifiedRoomMessage;
+        const payload = verified.payload;
         if (payload.kind === 'text') {
+          if (this.seenMsgIds.has(payload.msg_id)) {
+            this.patch({ sneakernetNotice: { kind: 'ok', text: 'Duplicate offline message ignored.' } });
+            return;
+          }
+          this.seenMsgIds.add(payload.msg_id);
+          const verifiedMember = this.state.room?.members.find((m) => m.member_id === verified.sender_member_id);
+          const displayName = verifiedMember?.display_name ?? verified.sender_member_id.slice(0, 8);
           this.patch({
             messages: [
               ...this.state.messages,
@@ -664,7 +680,8 @@ export class RoomSessionController {
                 id: payload.msg_id,
                 ts: payload.sent_at_ms || Date.now(),
                 kind: 'in',
-                senderName: `${payload.display_name} (offline)`,
+                senderId: verified.sender_member_id,
+                senderName: `${displayName} (offline)`,
                 text: payload.text,
                 attachment: payload.attachment,
               },
@@ -1159,9 +1176,17 @@ export class RoomSessionController {
     this.expiryTimer = window.setInterval(() => {
       if (!this.room || this.state.phase !== 'active') return;
       if (this.room.check_expiration(Date.now())) {
+        this.abortAllTransfersRuntime();
+        this.revokeAllObjectUrls();
         const snap = JSON.parse(this.room.snapshot_json()) as RoomSnapshot;
         this.transport.disconnect();
-        this.patch({ phase: 'expired', room: snap });
+        this.patch({
+          phase: 'expired',
+          room: snap,
+          messages: [],
+          activeInviteToken: '',
+          wireTap: [],
+        });
         this.pushSystem('Room expired. Keys wiped from memory.', 'warn');
       }
     }, 1000);
@@ -1366,7 +1391,7 @@ export class RoomSessionController {
         }
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
+      const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : String(err ?? '');
       const lower = msg.toLowerCase();
       if (lower.includes('removed')) {
         this.abortAllTransfersRuntime();
@@ -1791,7 +1816,7 @@ export class RoomSessionController {
         }
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
+      const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : String(err ?? '');
       const lower = msg.toLowerCase();
       if (lower.includes('fork') || lower.includes('conflicting')) {
         this.lockSession(`Session locked: ${msg}`);

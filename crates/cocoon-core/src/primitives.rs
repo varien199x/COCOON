@@ -375,6 +375,35 @@ impl MlKemKeypair {
     }
 }
 
+pub fn validate_hybrid_public_keys(x25519_pub: &[u8], ml_kem_pub: &[u8]) -> Result<()> {
+    if x25519_pub.len() != X25519_KEY_BYTES {
+        return Err(CocoonError::InvalidKey(format!(
+            "expected {X25519_KEY_BYTES}-byte X25519 public key, got {}",
+            x25519_pub.len()
+        )));
+    }
+    let mut x_arr = [0u8; X25519_KEY_BYTES];
+    x_arr.copy_from_slice(x25519_pub);
+    // Reject low-order / non-contributory X25519 points via deterministic non-zero scalar DH
+    let test_sk = X25519StaticSecret::from([0x42u8; X25519_KEY_BYTES]);
+    let shared = test_sk.diffie_hellman(&X25519PublicKey::from(x_arr));
+    if !shared.was_contributory() || is_all_zero(shared.as_bytes()) {
+        return Err(CocoonError::LowOrderPoint);
+    }
+    if ml_kem_pub.len() != ML_KEM_1024_PUB_BYTES {
+        return Err(CocoonError::InvalidKey(format!(
+            "expected {ML_KEM_1024_PUB_BYTES}-byte ML-KEM-1024 public key, got {}",
+            ml_kem_pub.len()
+        )));
+    }
+    let ek_arr = ml_kem::Key::<EncapsulationKey<MlKem1024>>::try_from(ml_kem_pub)
+        .map_err(|_| CocoonError::InvalidKey("malformed ML-KEM-1024 public key length".into()))?;
+    EncapsulationKey::<MlKem1024>::new(&ek_arr).map_err(|_| {
+        CocoonError::InvalidKey("ML-KEM-1024 encapsulation key failed FIPS 203 modulus check".into())
+    })?;
+    Ok(())
+}
+
 pub fn ml_kem1024_encapsulate(ek_bytes: &[u8]) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>)> {
     let m = Zeroizing::new(random_bytes::<32>()?);
     ml_kem1024_encapsulate_deterministic(ek_bytes, &m)

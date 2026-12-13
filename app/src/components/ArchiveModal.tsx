@@ -150,6 +150,7 @@ export function ArchiveModal({
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 
       setPassphrase('');
+      setRecoverySecret('');
       setStatus({
         kind: 'ok',
         text: `Encrypted archive saved (${exportableMessages.length} messages). No live room keys were exported.`,

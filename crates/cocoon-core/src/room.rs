@@ -32,7 +32,8 @@ use crate::padding::{pad_plaintext, unpad_plaintext};
 use crate::primitives::{
     aead_decrypt, aead_encrypt, b64_decode, b64_encode, b64url_decode, b64url_encode, ct_eq,
     hkdf_sha384, hmac_sha384, hybrid_decapsulate, hybrid_encapsulate, ml_dsa87_verify,
-    random_bytes, sha384, sha384_hex, TranscriptBuilder, ML_DSA_87_PUB_BYTES,
+    random_bytes, sha384, sha384_hex, validate_hybrid_public_keys, TranscriptBuilder,
+    ML_DSA_87_PUB_BYTES,
     ML_KEM_1024_CT_BYTES, ML_KEM_1024_PUB_BYTES, X25519_KEY_BYTES, XCHACHA_NONCE_BYTES,
 };
 use crate::transfer::sanitize_filename;
@@ -951,7 +952,7 @@ fn unwrap_epoch_secret(
         .push_u64(local_prekey.key_id);
     let aad = aad_tb.into_bytes();
 
-    let raw = aead_decrypt(&wrap_key, &nonce, &aad, &ct)?;
+    let raw = Zeroizing::new(aead_decrypt(&wrap_key, &nonce, &aad, &ct)?);
     if raw.len() != 32 {
         return Err(CocoonError::InvalidKey(
             "unwrapped epoch secret has wrong length".into(),
@@ -1257,13 +1258,12 @@ impl RoomSession {
                 "room reached maximum capacity ({MAX_ROOM_MEMBERS} members)"
             )));
         }
+        let verified: VerifiedKeyPackage = joiner_pkg.verify(&self.room_id_hex(), now_ms)?;
         let used_invite = if let Some(inv_id) = invite_id_hex {
             Some(self.validate_and_consume_invite(inv_id, now_ms)?)
         } else {
             self.active_invites.values().next().cloned()
         };
-
-        let verified: VerifiedKeyPackage = joiner_pkg.verify(&self.room_id_hex(), now_ms)?;
         if self.members.contains_key(&verified.member_id) {
             return Err(CocoonError::IdentityMismatch(
                 "member_id is already active in room".into(),
@@ -1313,6 +1313,9 @@ impl RoomSession {
         }
         let mut next_members = self.members.clone();
         next_members.remove(target_member_id);
+
+        // Revoke active invites so an evicted member holding a multi-use invite cannot spoof Welcomes
+        self.active_invites.clear();
 
         // Also rotate host's own ephemeral prekey for PCS on removal
         let remaining_ttl = self.expires_at_ms.saturating_sub(now_ms).max(MIN_ROOM_TTL_MS);
@@ -1916,9 +1919,9 @@ impl RoomSession {
                 }
             }
             CommitAction::Leave { member_id } => {
-                if member_id != &commit.committer_member_id || member_id == &self.host_member_id {
+                if !committer.is_host || member_id == &self.host_member_id {
                     return Err(CocoonError::Unauthorized(
-                        "Leave commit must be signed by the departing non-host member".into(),
+                        "Leave commit must be serialized and signed by the room host for a non-host member".into(),
                     ));
                 }
             }
@@ -2284,7 +2287,7 @@ impl RoomSession {
             } => {
                 if *key_id > 0 {
                     if let (Ok(xr), Ok(kp)) = (b64_decode(x25519_pub_b64), b64_decode(ml_kem_pub_b64)) {
-                        if xr.len() == X25519_KEY_BYTES && kp.len() == ML_KEM_1024_PUB_BYTES {
+                        if validate_hybrid_public_keys(&xr, &kp).is_ok() {
                             if let Some(m) = self.members.get_mut(&header.sender_member_id) {
                                 m.key_id = *key_id;
                                 m.x25519_pub_b64 = x25519_pub_b64.clone();
@@ -2408,13 +2411,22 @@ impl RoomSession {
             return Err(CocoonError::MalformedInput("expected FileKeyGrant payload".into()));
         };
 
-        if recipient_member_id != self.local_identity.member_id()
-            || *recipient_key_id != self.local_prekey.key_id
+        let prekey = if recipient_member_id == self.local_identity.member_id()
+            && *recipient_key_id == self.local_prekey.key_id
         {
+            &self.local_prekey
+        } else if recipient_member_id == self.local_identity.member_id()
+            && self
+                .pending_prekey
+                .as_ref()
+                .is_some_and(|p| p.key_id == *recipient_key_id)
+        {
+            self.pending_prekey.as_ref().unwrap()
+        } else {
             return Err(CocoonError::Unauthorized(
                 "FileKeyGrant is not addressed to local member or active prekey".into(),
             ));
-        }
+        };
         let eph_raw = b64_decode(ephemeral_x25519_pub_b64)?;
         let kem_ct = b64_decode(ml_kem_ct_b64)?;
         let nonce_raw = b64_decode(nonce_b64)?;
@@ -2433,8 +2445,8 @@ impl RoomSession {
         let ss = hybrid_decapsulate(
             &eph_pub,
             &kem_ct,
-            &self.local_prekey.x25519,
-            &self.local_prekey.ml_kem,
+            &prekey.x25519,
+            &prekey.ml_kem,
         )?;
         let wrap_key = hkdf_sha384::<32>(&*ss, Some(&self.room_id), TRANSFER_WRAP_INFO);
         let mut aad_tb = TranscriptBuilder::new(TRANSFER_WRAP_INFO);
@@ -2445,7 +2457,7 @@ impl RoomSession {
             .push_str(transfer_id)
             .push_str(verified_sender_member_id)
             .push_str(self.local_identity.member_id())
-            .push_u64(self.local_prekey.key_id);
+            .push_u64(prekey.key_id);
         let raw = Zeroizing::new(aead_decrypt(&wrap_key, &nonce, &aad_tb.into_bytes(), &ct)?);
         if raw.len() != 32 {
             return Err(CocoonError::InvalidKey("invalid unwrapped transfer key length".into()));
@@ -2489,6 +2501,9 @@ impl RoomSession {
     fn wipe_secrets(&mut self) {
         self.next_epoch_chaining_secret.zeroize();
         self.metadata_key.zeroize();
+        self.room_id.zeroize();
+        self.local_identity.zeroize_secrets();
+        self.local_prekey.zeroize_secrets();
         self.pending_prekey = None;
         self.sender_chains.clear();
         self.active_invites.clear();
@@ -2763,12 +2778,25 @@ impl PendingRoomJoin {
 
         let mut members = BTreeMap::new();
         for m in &commit.roster {
+            if members.contains_key(&m.member_id) {
+                return Err(CocoonError::MalformedInput(
+                    "duplicate member_id in welcome roster".into(),
+                ));
+            }
+            if m.is_host != (m.member_id == commit.host_member_id) {
+                return Err(CocoonError::IdentityMismatch(
+                    "welcome roster host flag invariant violated".into(),
+                ));
+            }
             let dsa_pub = b64_decode(&m.dsa_pub_b64)?;
+            let x_pub = b64_decode(&m.x25519_pub_b64)?;
+            let kem_pub = b64_decode(&m.ml_kem_pub_b64)?;
             if dsa_pub.len() != ML_DSA_87_PUB_BYTES || derive_member_id(&dsa_pub) != m.member_id {
                 return Err(CocoonError::IdentityMismatch(
                     "roster member_id mismatch".into(),
                 ));
             }
+            validate_hybrid_public_keys(&x_pub, &kem_pub)?;
             if m.member_id == self.identity.member_id()
                 && (m.key_id != self.prekey.key_id
                     || m.dsa_pub_b64 != b64_encode(self.identity.dsa_public_key())

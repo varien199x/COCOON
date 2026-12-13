@@ -899,7 +899,9 @@ fn p0b_egress_ceiling_scales_with_fanout_but_is_abs_capped() {
     use tokio::sync::mpsc;
 
     let mut state = RelayState::new(RelayConfig::default());
-    let (tx, _rx) = mpsc::channel::<String>(16);
+    let (ctrl, _ctrl_rx) = mpsc::channel(16);
+    let (chunk, _chunk_rx) = mpsc::channel(16);
+    let tx = crate::state::ConnTx { ctrl, chunk };
     let ip = std::net::IpAddr::from([127, 0, 0, 1]);
     state.try_register_conn("host-1".into(), ip, tx).unwrap();
 
@@ -1035,4 +1037,48 @@ async fn p0b_commit_flood_throttled_like_msg_and_preserves_room() {
     assert_eq!(relay.metrics().await.active_rooms, 0);
 
     relay.shutdown().await;
+}
+
+#[test]
+fn audit_relay_ipv6_slash64_caps_and_ctrl_chunk_isolation() {
+    use crate::state::RelayState;
+    use std::net::{IpAddr, Ipv6Addr};
+    use tokio::sync::mpsc;
+
+    let mut cfg = RelayConfig::default();
+    cfg.max_conns_per_ip = 2;
+    let mut state = RelayState::new(cfg);
+
+    // M-10: Two connections from different /128 hosts in the same IPv6 /64 share the cap
+    let ip1 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0x1, 0x2, 0, 0, 0, 1));
+    let ip2 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0x1, 0x2, 0, 0, 0, 2));
+    let ip3 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0x1, 0x2, 0, 0, 0, 3));
+
+    let make_tx = || {
+        let (ctrl, ctrl_rx) = mpsc::channel(2);
+        let (chunk, chunk_rx) = mpsc::channel(1);
+        (crate::state::ConnTx { ctrl, chunk }, ctrl_rx, chunk_rx)
+    };
+
+    let (tx1, _c1, _k1) = make_tx();
+    let (tx2, _c2, _k2) = make_tx();
+    let (tx3, _c3, _k3) = make_tx();
+
+    assert!(state.try_register_conn("c1".into(), ip1, tx1).is_ok());
+    assert!(state.try_register_conn("c2".into(), ip2, tx2).is_ok());
+    assert_eq!(
+        state.try_register_conn("c3".into(), ip3, tx3),
+        Err(("ip_limit", "too many concurrent connections from source")),
+        "IPv6 /128 rotation inside same /64 must not bypass max_conns_per_ip"
+    );
+
+    // H-12: Filling the chunk channel must NOT drop control frames
+    let (tx_iso, mut ctrl_rx, mut chunk_rx) = make_tx();
+    let other_ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0x9, 0x9, 0, 0, 0, 1));
+    assert!(state.try_register_conn("iso".into(), other_ip, tx_iso.clone()).is_ok());
+    assert!(tx_iso.chunk.try_send(std::sync::Arc::from("chunk-1")).is_ok());
+    assert!(tx_iso.chunk.try_send(std::sync::Arc::from("chunk-2")).is_err());
+    assert!(tx_iso.ctrl.try_send(std::sync::Arc::from("ctrl-commit")).is_ok());
+    assert_eq!(ctrl_rx.try_recv().unwrap().as_ref(), "ctrl-commit");
+    assert_eq!(chunk_rx.try_recv().unwrap().as_ref(), "chunk-1");
 }

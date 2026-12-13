@@ -29,9 +29,10 @@ use cocoon_core::transfer::{
 use cocoon_core::{PROTOCOL_VERSION, SUITE_ID};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
+use zeroize::Zeroizing;
 
 fn to_js_err(err: impl core::fmt::Display) -> JsValue {
-    JsValue::from_str(&err.to_string())
+    JsError::new(&err.to_string()).into()
 }
 
 fn to_json<T: Serialize>(val: &T) -> Result<String, JsValue> {
@@ -461,13 +462,13 @@ impl WasmRoom {
         recipient_member_id: &str,
         now_ms: f64,
     ) -> Result<String, JsValue> {
-        let key_copy = {
+        let key_copy = Zeroizing::new({
             let sender = self
                 .senders
                 .get(transfer_id)
                 .ok_or_else(|| to_js_err("unknown outbound transfer"))?;
             *sender.transfer_key().map_err(to_js_err)?
-        };
+        });
         let grant_payload = self
             .inner
             .wrap_transfer_key_for_member(

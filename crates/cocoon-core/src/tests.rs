@@ -1336,3 +1336,101 @@ fn b1_transcript_injectivity_b3_commit_dag_replay_and_c1_panic_freedom() {
     };
     assert!(rx.decrypt_chunk(&bad_chunk_max).is_err());
 }
+
+#[test]
+fn audit_hardening_regressions() {
+    use crate::archive::{
+        export_archive_with_recovery_secret, generate_recovery_secret, open_archive,
+        ArchiveMessage, ArchivePayload,
+    };
+    use crate::primitives::{validate_hybrid_public_keys, ML_KEM_1024_PUB_BYTES, X25519_KEY_BYTES};
+    use crate::transfer::FileTransferSender;
+
+    let now = 1_760_000_000_000u64;
+
+    // H-4: u32 addition overflow in unpad_plaintext (0xFFFFFFFC wraps on 32-bit wasm32)
+    let wrap_payload = [0xFF, 0xFF, 0xFF, 0xFC, 0x00, 0x00, 0x00, 0x00];
+    assert!(
+        unpad_plaintext(&wrap_payload).is_err(),
+        "0xFFFFFFFC length prefix must return Err without integer overflow"
+    );
+
+    // H-6: FileTransferSender::encrypt_retransmit_chunk must fail after finish_digest_hex zeroizes key
+    let mut tx = FileTransferSender::new(
+        [0x11u8; 16],
+        1,
+        "host-1".into(),
+        "doc.txt",
+        "text/plain",
+        5,
+        65536,
+    )
+    .unwrap();
+    let _c0 = tx.encrypt_next_chunk(0, b"hello").unwrap();
+    let _digest = tx.finish_digest_hex().unwrap();
+    assert!(
+        tx.encrypt_retransmit_chunk(0, b"hello").is_err(),
+        "post-finish retransmit must be rejected after transfer_key is zeroized"
+    );
+
+    // H-7: validate_hybrid_public_keys rejects low-order X25519 and invalid ML-KEM-1024 modulus
+    let zero_x = [0u8; X25519_KEY_BYTES];
+    let bad_kem = vec![0xFFu8; ML_KEM_1024_PUB_BYTES];
+    assert!(validate_hybrid_public_keys(&zero_x, &bad_kem).is_err());
+
+    // Malformed PrekeyUpdate from active member must not brick subsequent Host rekey_room
+    let (mut host, _create_commit, invite) =
+        RoomSession::create("Audit Room", Some("Host"), 3_600_000, false, now).unwrap();
+    let (bob_pending, _bob_pkg_raw, bob_blob) =
+        RoomSession::prepare_join(&invite, Some("Bob"), now + 10).unwrap();
+    let bob_pkg = host.unwrap_join_request(&bob_blob, now + 15).unwrap();
+    let welcome = host
+        .add_member(&bob_pkg, Some(&invite.invite_id_hex()), now + 20)
+        .unwrap();
+    let mut bob = bob_pending.complete_join(&welcome, now + 25).unwrap();
+
+    let poison_update = RoomAppPayload::PrekeyUpdate {
+        key_id: 99999,
+        x25519_pub_b64: b64_encode(&zero_x),
+        ml_kem_pub_b64: b64_encode(&bad_kem),
+    };
+    let poison_env = bob.encrypt_message(&poison_update, now + 30).unwrap();
+    let _ = host.decrypt_message_verified(&poison_env, now + 31).unwrap();
+    let rekey_commit = host
+        .rekey_room(now + 40)
+        .expect("malformed PrekeyUpdate must not brick Host rekey_room");
+    let _ = bob.apply_commit(&rekey_commit, now + 45).unwrap();
+
+    // H-2: remove_member revokes previously active multi-use invites
+    let _remove_commit = host
+        .remove_member(bob.local_member_id(), now + 50)
+        .unwrap();
+    let (_charlie_pending, _charlie_pkg, charlie_blob) =
+        RoomSession::prepare_join(&invite, Some("Charlie"), now + 55).unwrap();
+    assert!(
+        host.unwrap_join_request(&charlie_blob, now + 60).is_err(),
+        "active multi-use invites must be revoked when a member is removed"
+    );
+
+    // H-5: leave_and_wipe zeroes room_id as well as keys
+    host.leave_and_wipe();
+    assert_eq!(host.room_id(), &[0u8; 16], "room_id must be zeroized on wipe");
+
+    // M-1: Offline encrypted archives > 512 KiB must export and reopen cleanly
+    let big_body = "A".repeat(600 * 1024);
+    let big_payload = ArchivePayload {
+        room_name: "Large Archive".into(),
+        exported_at_ms: now,
+        participants: vec!["Host".into()],
+        messages: vec![ArchiveMessage {
+            sender_name: "Host".into(),
+            text: big_body.clone(),
+            sent_at_ms: now,
+            attachment: None,
+        }],
+    };
+    let secret = generate_recovery_secret().unwrap();
+    let enc = export_archive_with_recovery_secret(&big_payload, &secret).unwrap();
+    let opened = open_archive(&enc, &secret).unwrap();
+    assert_eq!(opened.messages[0].text.len(), big_body.len());
+}

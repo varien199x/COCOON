@@ -265,14 +265,20 @@ pub fn verify_signed_portable_release_with_policy(
         );
     }
 
-    // Detect unexpected executable or active script/web files not present in the signed manifest
+    // Reject any unexpected regular file not covered by the signed manifest
+    // (only the manifest itself and legacy SHA256SUMS.txt are exempted).
     for (rel, full_path) in &disk_map {
         if rel == SIGNED_MANIFEST_FILE || rel == CHECKSUMS_FILE {
             continue;
         }
-        if !manifest_paths.contains(rel) && is_executable_or_active_path(full_path) {
+        if !manifest_paths.contains(rel) {
+            if is_executable_or_active_path(full_path) {
+                return Err(format!(
+                    "unexpected unsigned executable or active asset detected: {rel}"
+                ));
+            }
             return Err(format!(
-                "unexpected unsigned executable or active asset detected: {rel}"
+                "unexpected unsigned file detected outside signed manifest: {rel}"
             ));
         }
     }

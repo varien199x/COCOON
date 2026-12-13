@@ -15,5 +15,7 @@
 		-Server
 	}
 
-	reverse_proxy cocoon-relay:8787
+	reverse_proxy cocoon-relay:8787 {
+		header_up X-Real-IP {remote_host}
+	}
 }

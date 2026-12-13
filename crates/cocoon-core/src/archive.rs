@@ -17,7 +17,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::padding::{pad_plaintext, unpad_plaintext};
+use crate::padding::{pad_plaintext_with_limit, unpad_plaintext};
 use crate::primitives::{
     aead_decrypt, aead_encrypt, b64_decode, b64_encode, hkdf_sha384, random_bytes,
     TranscriptBuilder, XCHACHA_NONCE_BYTES,
@@ -245,7 +245,10 @@ fn export_archive_inner(
 
     let payload_nonce = random_bytes::<XCHACHA_NONCE_BYTES>()?;
     let payload_aad = build_payload_aad(&kdf, &salt, &wrapped_key);
-    let padded = Zeroizing::new(pad_plaintext(&raw_json)?);
+    let padded = Zeroizing::new(pad_plaintext_with_limit(
+        &raw_json,
+        MAX_ARCHIVE_RAW_BYTES + 64 * 1024,
+    )?);
     let ciphertext = aead_encrypt(&archive_key, &payload_nonce, &payload_aad, &padded)?;
 
     Ok(EncryptedArchive {

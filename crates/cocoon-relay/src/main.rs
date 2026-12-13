@@ -68,7 +68,25 @@ async fn main() {
         };
         match generate_release_signing_key() {
             Ok((seed_b64, pub_b64, key_id)) => {
-                if let Err(e) = std::fs::write(seed_out, format!("{seed_b64}\n")) {
+                let write_seed_res: std::io::Result<()> = (|| {
+                    #[cfg(unix)]
+                    {
+                        use std::io::Write;
+                        use std::os::unix::fs::OpenOptionsExt;
+                        let mut f = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .mode(0o600)
+                            .open(seed_out)?;
+                        f.write_all(format!("{seed_b64}\n").as_bytes())
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        std::fs::write(seed_out, format!("{seed_b64}\n"))
+                    }
+                })();
+                if let Err(e) = write_seed_res {
                     eprintln!("Failed writing signing seed: {e}");
                     std::process::exit(2);
                 }

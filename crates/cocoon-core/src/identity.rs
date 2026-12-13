@@ -9,7 +9,7 @@
 //!   (which is deterministically derived from `SHA-384(dsa_pub)[..16]`).
 
 use serde::{Deserialize, Serialize};
-use zeroize::ZeroizeOnDrop;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::primitives::{
     b64_decode, b64_encode, ml_dsa87_verify, random_bytes, sha384_hex, DsaKeypair,
@@ -160,6 +160,10 @@ impl IdentityKeypair {
     pub fn sign_deterministic(&self, msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>> {
         self.dsa.sign_deterministic(msg, ctx)
     }
+
+    pub fn zeroize_secrets(&mut self) {
+        self.dsa.zeroize();
+    }
 }
 
 /// Ephemeral hybrid encryption keypair (X25519 + ML-KEM-1024), strictly separated
@@ -177,6 +181,11 @@ pub struct EphemeralPrekey {
 }
 
 impl EphemeralPrekey {
+    pub fn zeroize_secrets(&mut self) {
+        self.x25519.zeroize();
+        self.ml_kem.zeroize();
+    }
+
     pub fn generate(now_ms: u64, ttl_ms: u64) -> Result<Self> {
         let id_bytes = random_bytes::<8>()?;
         // Mask to 52 bits (< Number.MAX_SAFE_INTEGER) so JSON interop with JavaScript is 100% lossless.
@@ -311,6 +320,7 @@ impl SignedKeyPackage {
                 "key package public key length mismatch".into(),
             ));
         }
+        crate::primitives::validate_hybrid_public_keys(&x25519_raw, &ml_kem_pub)?;
 
         let derived_id = derive_member_id(&dsa_pub);
         if derived_id != self.member_id {

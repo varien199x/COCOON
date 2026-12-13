@@ -25,7 +25,7 @@ COCOON v4 is an open communications protocol and reference implementation split 
   `[u32_be(domain.len()) || domain] || field_1 || field_2 || ...`
   where `u16` is 2-byte big-endian, `u32` is 4-byte big-endian, `u64` is 8-byte big-endian, and variable-length byte slices / UTF-8 strings are encoded as `[u32_be(len) || bytes]`.
 - **Hybrid KEM Combiner (`X25519 + ML-KEM-1024`)**:
-  Rejects all-zero / low-order X25519 points (`CocoonError::LowOrderPoint`). Combines classical DH `ss_x` (32 B) and `ML-KEM-1024` `ss_pq` (32 B) with `SHA3-256("cocoon/v4/hybrid-kem-combiner" || ss_pq || ss_x || kem_ct || eph_x_pub || rec_x_pub)`.
+  Rejects all-zero / low-order X25519 points (`CocoonError::LowOrderPoint`). Combines classical DH `ss_cl` (32 B) and `ML-KEM-1024` `ss_pq` (32 B) following an X-Wing-style IND-CCA2 combiner: `SHA3-256("cocoon/v4/hybrid-kem/x25519-mlkem1024" || ss_pq || ss_cl || ct_cl || pk_cl || SHA3-256(ct_pq) || SHA3-256(pk_pq))`.
 - **Bucket Padding (`padding.rs`)**:
   `[u32_be(pt.len()) || pt || csprng_pad]` rounded to the smallest power of two in `256 B .. 512 KiB` before AEAD encryption.
 

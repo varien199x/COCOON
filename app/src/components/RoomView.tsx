@@ -26,6 +26,7 @@ const EXTERNAL_REF_RE = /\b(?:https?:\/\/[^\s<>"]+|magnet:\?xt=urn:[^\s<>"]+)/gi
 const MAGNET_STRICT_RE =
   /^magnet:\?xt=urn:[a-z0-9]+:[a-zA-Z0-9._-]+(?:&[a-zA-Z0-9._~%-]+=[a-zA-Z0-9._~%+:/-]*)*$/i;
 const UNSAFE_UI_CHARS_RE = /[\u0000-\u001F\u007F\u061C\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+const UNSAFE_UI_CHARS_TEST_RE = /[\u0000-\u001F\u007F\u061C\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/;
 const RESERVED_WIN_NAMES = new Set([
   'CON', 'PRN', 'AUX', 'NUL',
   'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
@@ -47,7 +48,7 @@ function sanitizeDownloadFilename(raw: string): string {
 }
 
 function isSafeExternalUrl(raw: string): boolean {
-  if (!raw || raw.length > 2048 || UNSAFE_UI_CHARS_RE.test(raw) || /\s/.test(raw)) {
+  if (!raw || raw.length > 2048 || UNSAFE_UI_CHARS_TEST_RE.test(raw) || /\s/.test(raw)) {
     return false;
   }
   if (raw.toLowerCase().startsWith('magnet:')) {

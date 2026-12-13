@@ -375,7 +375,6 @@ export class RoomTransport {
         if (!target || target === this.connId) {
           this.callbacks?.onRoomCommit(rt, fromId, frame.commit as Record<string, unknown>);
         }
-        if (frame.terminate) this.callbacks?.onRoomExpired(rt);
         break;
       }
       case 'room_msg':
@@ -515,6 +514,10 @@ export class RoomTransport {
       if (typeof ev.data !== 'string') return;
       try {
         const frame = JSON.parse(ev.data) as Record<string, unknown>;
+        const t = String(frame.t ?? '');
+        // Only allow end-to-end encrypted application frames over P2P data channels;
+        // never let a peer inject relay control frames (room_expired, room_ready, slot_count, err).
+        if (t !== 'room_msg' && t !== 'room_chunk') return;
         this.tap('rx', 'webrtc-p2p', frame, ev.data.length);
         this.dispatchInbound(frame, peerConnId);
       } catch {

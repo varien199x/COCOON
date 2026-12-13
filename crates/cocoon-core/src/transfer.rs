@@ -17,8 +17,8 @@ use sha2::{Digest, Sha384};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::primitives::{
-    aead_decrypt, aead_encrypt, b64_decode, b64_encode, ct_eq, hkdf_sha384, random_bytes,
-    TranscriptBuilder, XCHACHA_NONCE_BYTES,
+    aead_decrypt, aead_encrypt, b64_decode, b64_encode, ct_eq, hkdf_sha384, is_all_zero,
+    random_bytes, TranscriptBuilder, XCHACHA_NONCE_BYTES,
 };
 use crate::{CocoonError, Result, PROTOCOL_VERSION};
 
@@ -299,7 +299,7 @@ impl FileTransferSender {
         chunk_index: u64,
         plaintext: &[u8],
     ) -> Result<EncryptedFileChunk> {
-        if self.cancelled {
+        if self.cancelled || is_all_zero(&self.transfer_key) {
             return Err(CocoonError::ExpiredOrTerminated);
         }
         if chunk_index >= self.next_chunk || plaintext.len() > self.chunk_size {
@@ -521,7 +521,7 @@ impl FileTransferReceiver {
 
     /// Verifies complete receipt and constant-time SHA-384 digest match, then zeroizes `transfer_key`.
     pub fn verify_completion(&mut self, expected_sha384_hex: &str) -> Result<()> {
-        if self.cancelled {
+        if self.cancelled || is_all_zero(&self.transfer_key) {
             return Err(CocoonError::ExpiredOrTerminated);
         }
         if !self.saw_final
