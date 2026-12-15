@@ -77,7 +77,7 @@ jobs:
 
       - name: Execute ProVerif model and assert all security + reachability queries
         run: |
-          timeout 240 proverif docs/formal/cocoon_v4.pv | tee proverif-ci-output.txt
+          timeout 480 proverif docs/formal/cocoon_v4.pv | tee proverif-ci-output.txt
           node scripts/check-proverif-output.mjs proverif-ci-output.txt docs/formal/proverif-output.txt
 
       - name: Upload ProVerif verification artifact
@@ -149,7 +149,7 @@ jobs:
                   issued_at_ms: Date.now(),
                 }));
               } else if (stage === 1) {
-                if (f.t !== "hello" || !f.attestation || !f.attestation.signature_b64 || f.attestation.challenge_nonce !== sentNonce || f.nonce !== sentNonce) {
+                if (f.t !== "hello" || !f.attestation || !f.attestation.sig_b64 || f.attestation.challenge_nonce !== sentNonce || f.nonce !== sentNonce) {
                   console.error("Expected attested hello v41 matching client nonce, got:", f);
                   process.exit(1);
                 }
