@@ -16,49 +16,63 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            artifact: cocoon-v4-linux-x86_64
+            artifact: cocoon-v4.1-linux-x86_64
             ext: tar.gz
           - os: macos-14
-            artifact: cocoon-v4-macos-arm64
+            artifact: cocoon-v4.1-macos-arm64
             ext: tar.gz
           - os: windows-latest
-            artifact: cocoon-v4-windows-x86_64
+            artifact: cocoon-v4.1-windows-x86_64
             ext: zip
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.94.1"
           targets: wasm32-unknown-unknown
       - run: cargo install --locked wasm-bindgen-cli --version 0.2.130
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 22
+          node-version: "22"
 
-      - name: Build WASM, native relay, web client, and portable bundle
+      - name: Test, build WASM, native relay, web client, and verified portable bundle
         shell: bash
         run: |
+          cargo test --workspace --locked -- --test-threads=1
           cargo build -p cocoon-wasm --target wasm32-unknown-unknown --release --locked
           wasm-bindgen --target web --out-dir app/src/wasm target/wasm32-unknown-unknown/release/cocoon_wasm.wasm
           cargo build -p cocoon-relay --release --locked
           npm --prefix app ci
-          npm --prefix app run build
           npm --prefix app run test
+          npm --prefix app audit --omit=dev
+          npm --prefix app run build
           node scripts/package-portable.mjs
+          if [ "${{ matrix.ext }}" = "zip" ]; then
+            ./dist-portable/cocoon-relay.exe --verify-only --bundle-dir dist-portable
+          else
+            ./dist-portable/cocoon-relay --verify-only --bundle-dir dist-portable
+          fi
 
-      - name: Archive portable bundle
+      - name: Archive portable bundle and emit SHA-256 checksum
         shell: bash
         run: |
           if [ "${{ matrix.ext }}" = "zip" ]; then
             powershell -NoProfile -Command "Compress-Archive -Path dist-portable/* -DestinationPath ${{ matrix.artifact }}.zip"
+            powershell -NoProfile -Command "(Get-FileHash -Algorithm SHA256 '${{ matrix.artifact }}.zip').Hash.ToLower() + '  ${{ matrix.artifact }}.zip' | Set-Content -Encoding ascii '${{ matrix.artifact }}.zip.sha256'"
           else
             chmod +x dist-portable/start-cocoon.sh dist-portable/cocoon-relay
             tar -czf "${{ matrix.artifact }}.tar.gz" -C dist-portable .
+            shasum -a 256 "${{ matrix.artifact }}.tar.gz" > "${{ matrix.artifact }}.tar.gz.sha256"
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.artifact }}
-          path: ${{ matrix.artifact }}.${{ matrix.ext }}
+          path: |
+            ${{ matrix.artifact }}.${{ matrix.ext }}
+            ${{ matrix.artifact }}.${{ matrix.ext }}.sha256
+            dist-portable/SBOM.json
+            dist-portable/MEASUREMENTS.json

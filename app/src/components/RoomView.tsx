@@ -404,7 +404,10 @@ export function RoomView(props: RoomViewProps) {
     props.onOfferFile(file);
   };
 
-  const hasBanners = Boolean(state.epochSyncWarning) || state.pendingApprovals.length > 0;
+  const hasBanners =
+    Boolean(state.epochSyncWarning) ||
+    Boolean(state.room?.is_legacy_v40) ||
+    state.pendingApprovals.length > 0;
 
   return (
     <>
@@ -434,6 +437,9 @@ export function RoomView(props: RoomViewProps) {
               </h1>
               <p className="status">
                 <span className={`state ${statusInfo.cls}`}>{statusInfo.text}</span>
+                {state.room?.is_legacy_v40 && (
+                  <span className="state state--wait">Legacy room protocol</span>
+                )}
                 {state.room && !ended && <span className="data">Expires in {countdown}</span>}
                 {state.reachability.kind !== 'network' && (
                   <span>{state.reachability.label}</span>

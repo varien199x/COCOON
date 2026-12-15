@@ -1,4 +1,9 @@
 import {
+  normalizeRelayErrorCode,
+  parseCocoonError,
+  userFacingErrorMessage,
+} from './errors';
+import {
   classifyReachability,
   LOCAL_MESH_URL,
   resolveDefaultRelayUrl,
@@ -108,6 +113,7 @@ export interface SessionState {
   localFingerprint: string;
   activeInviteToken: string;
   activeInviteSingleUse: boolean;
+  activeInviteRemainingUses: number;
   onlineSlots: number;
   messages: ChatMessage[];
   transfers: FileTransferItem[];
@@ -199,7 +205,8 @@ export class RoomSessionController {
       roomSafetyFingerprint: '',
       localFingerprint: '',
       activeInviteToken: '',
-      activeInviteSingleUse: false,
+      activeInviteSingleUse: true,
+      activeInviteRemainingUses: 1,
       onlineSlots: 1,
       messages: [],
       transfers: [],
@@ -339,7 +346,8 @@ export class RoomSessionController {
         roomSafetyFingerprint: created.room_safety_fingerprint,
         localFingerprint: room.local_fingerprint(),
         activeInviteToken: created.invite_fragment_token,
-        activeInviteSingleUse: false,
+        activeInviteSingleUse: created.invite_single_use,
+        activeInviteRemainingUses: created.invite_remaining_uses,
         onlineSlots: 1,
         transfers: [],
         pendingApprovals: [],
@@ -365,6 +373,7 @@ export class RoomSessionController {
           expires_at_ms: created.snapshot.expires_at_ms,
           invite_auth_token: created.invite_auth_token,
           invite_single_use: created.invite_single_use,
+          invite_max_uses: created.invite_remaining_uses,
           invite_expires_at_ms: created.invite_expires_at_ms,
         });
       });
@@ -431,9 +440,10 @@ export class RoomSessionController {
       });
       return true;
     } catch (err) {
+      const parsed = parseCocoonError(err);
       this.patch({
         phase: 'idle',
-        lastError: err instanceof Error ? err.message : 'Invalid invite link.',
+        lastError: userFacingErrorMessage(parsed.code, parsed.message),
       });
       return false;
     }
@@ -607,27 +617,35 @@ export class RoomSessionController {
     }
   }
 
-  public mintInvite(singleUse: boolean): void {
+  public mintInvite(singleUse: boolean, maxUses = singleUse ? 1 : 8): void {
     if (!this.room || !this.state.room || this.state.phase !== 'active') return;
     try {
       const remaining = Math.max(60_000, this.state.room.expires_at_ms - Date.now());
       const minted = JSON.parse(
-        this.room.mint_invite_json(singleUse, Math.min(30 * 60_000, remaining), Date.now()),
+        this.room.mint_invite_with_uses_json(
+          singleUse,
+          singleUse ? 1 : Math.min(16, Math.max(2, maxUses)),
+          Math.min(30 * 60_000, remaining),
+          Date.now(),
+        ),
       ) as MintedInvite;
       this.transport.send({
         t: 'register_invite',
         routing_token: this.state.room.routing_token,
         invite_auth_token: minted.invite_auth_token,
         single_use: minted.single_use,
+        max_uses: minted.remaining_uses,
         expires_at_ms: minted.expires_at_ms,
       });
       this.patch({
         activeInviteToken: minted.invite_fragment_token,
         activeInviteSingleUse: minted.single_use,
+        activeInviteRemainingUses: minted.remaining_uses,
         room: JSON.parse(this.room.snapshot_json()) as RoomSnapshot,
       });
     } catch (err) {
-      this.pushSystem(err instanceof Error ? err.message : 'Could not create invite.', 'err');
+      const parsed = parseCocoonError(err);
+      this.pushSystem(userFacingErrorMessage(parsed.code, parsed.message), 'err');
     }
   }
 
@@ -1057,11 +1075,13 @@ export class RoomSessionController {
       roomSafetyFingerprint: '',
       localFingerprint: '',
       activeInviteToken: '',
-      activeInviteSingleUse: false,
+      activeInviteSingleUse: true,
+      activeInviteRemainingUses: 1,
       onlineSlots: 0,
       messages: [],
       transfers: [],
       pendingApprovals: [],
+      wireTap: [],
       sneakernetExport: '',
       sneakernetNotice: null,
       initialInviteToken: null,
@@ -1108,11 +1128,13 @@ export class RoomSessionController {
       roomSafetyFingerprint: '',
       localFingerprint: '',
       activeInviteToken: '',
-      activeInviteSingleUse: false,
+      activeInviteSingleUse: true,
+      activeInviteRemainingUses: 1,
       onlineSlots: 1,
       messages: [],
       transfers: [],
       pendingApprovals: [],
+      wireTap: [],
       sneakernetExport: '',
       sneakernetNotice: null,
       initialInviteToken: null,
@@ -1232,28 +1254,59 @@ export class RoomSessionController {
       },
       onJoinRequest: (rt, fromConnId, sealedBlob) => this.handleJoinRequest(rt, fromConnId, sealedBlob),
       onRoomCommit: (_rt, _from, commitObj) => this.handleRoomCommit(commitObj),
+      onRoomEpochConfirm: (_rt, _from, confirmObj) => this.handleRoomEpochConfirm(confirmObj),
       onRoomMsg: (_rt, fromConnId, envObj) => this.handleRoomMsg(envObj, fromConnId),
       onRoomChunk: (_rt, _from, transferId, _idx, chunkObj) => {
         void this.handleRoomChunk(transferId, chunkObj);
       },
       onRoomExpired: () => {
         this.abortAllTransfersRuntime();
+        this.revokeAllObjectUrls();
         if (this.room) {
           this.room.leave_and_wipe();
-          this.patch({ phase: 'expired', room: JSON.parse(this.room.snapshot_json()) as RoomSnapshot });
+          this.patch({
+            phase: 'expired',
+            room: JSON.parse(this.room.snapshot_json()) as RoomSnapshot,
+            messages: [],
+            transfers: [],
+            activeInviteToken: '',
+            wireTap: [],
+            sneakernetExport: '',
+          });
         } else {
-          this.patch({ phase: 'expired' });
+          this.patch({
+            phase: 'expired',
+            messages: [],
+            transfers: [],
+            activeInviteToken: '',
+            wireTap: [],
+            sneakernetExport: '',
+          });
         }
         this.pushSystem('Room expired. Keys wiped from memory.', 'warn');
       },
       onError: (code, error) => {
+        const normCode = normalizeRelayErrorCode(code);
+        if (normCode === 'ATTESTATION_FAILED' || normCode === 'UPGRADE_REQUIRED') {
+          const msg = userFacingErrorMessage(normCode, error);
+          if (this.state.phase === 'active') {
+            this.lockSession(msg);
+          } else {
+            this.cleanupHandles();
+            this.patch({ phase: 'idle', lastError: msg });
+          }
+          return;
+        }
         if (this.state.phase === 'joining') {
           this.cleanupHandles();
-          this.patch({ phase: 'idle', lastError: error });
+          this.patch({
+            phase: 'idle',
+            lastError: userFacingErrorMessage(normCode, error),
+          });
         } else if (code === 'room_egress_throttled') {
           this.pushSystem('Room bandwidth ceiling hit — retrying shortly.', 'warn');
         } else if (code !== 'rate_limited') {
-          this.pushSystem(error, 'warn');
+          this.pushSystem(userFacingErrorMessage(normCode, error), 'warn');
         }
       },
       onWireTap: (entry) => {
@@ -1341,8 +1394,16 @@ export class RoomSessionController {
         if (snap.needs_prekey_rotation) {
           this.schedulePrekeyRotation(250);
         }
-      } catch {
-        // Commit may target another pending joiner (PendingRoomJoin stays intact!)
+      } catch (err) {
+        const parsed = parseCocoonError(err);
+        if (parsed.code === 'INVALID_INVITE_HOST' || parsed.code === 'UPGRADE_REQUIRED') {
+          this.cleanupHandles();
+          this.patch({
+            phase: 'idle',
+            lastError: userFacingErrorMessage(parsed.code, parsed.message),
+          });
+        }
+        // Otherwise commit may target another pending joiner (PendingRoomJoin stays intact!)
       }
       return;
     }
@@ -1353,8 +1414,18 @@ export class RoomSessionController {
       const snap = JSON.parse(this.room.apply_commit_json(commitJson, Date.now())) as RoomSnapshot;
       if (snap.terminated) {
         this.abortAllTransfersRuntime();
+        this.revokeAllObjectUrls();
         this.transport.disconnect();
-        this.patch({ phase: 'expired', room: snap, epochSyncWarning: null });
+        this.patch({
+          phase: 'expired',
+          room: snap,
+          epochSyncWarning: null,
+          messages: [],
+          transfers: [],
+          activeInviteToken: '',
+          wireTap: [],
+          sneakernetExport: '',
+        });
         this.pushSystem('Room expired. Host ended the room and keys were wiped.', 'warn');
       } else {
         const memberDropped = snap.members.length < prevCount;
@@ -1391,30 +1462,50 @@ export class RoomSessionController {
         }
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : String(err ?? '');
-      const lower = msg.toLowerCase();
-      if (lower.includes('removed')) {
+      const parsed = parseCocoonError(err);
+      if (parsed.code === 'MEMBER_REMOVED') {
         this.abortAllTransfersRuntime();
+        this.revokeAllObjectUrls();
         const snap = JSON.parse(this.room.snapshot_json()) as RoomSnapshot;
         this.transport.disconnect();
-        this.patch({ phase: 'expired', room: snap });
-        this.pushSystem('You were removed from this room. Local keys wiped.', 'err');
-      } else if (
-        lower.includes('pinned') ||
-        lower.includes('downgrade') ||
-        lower.includes('fork') ||
-        lower.includes('conflicting')
-      ) {
-        // Fail-closed local session lock on verified key substitution, downgrade, or equivocation fork
-        this.lockSession(`Session locked: ${msg}`);
-      } else if (lower.includes('stale epoch')) {
-        const m = /got\s+(\d+),\s+current\s+(\d+)/i.exec(msg);
-        if (m && Number(m[1]) > Number(m[2])) {
-          const warn =
-            'Room state may be out of sync (missed a key or membership update). Rejoin with a fresh invite to restore consistency.';
+        this.patch({
+          phase: 'expired',
+          room: snap,
+          messages: [],
+          transfers: [],
+          activeInviteToken: '',
+          wireTap: [],
+          sneakernetExport: '',
+        });
+        this.pushSystem(userFacingErrorMessage('MEMBER_REMOVED'), 'err');
+      } else if (parsed.code === 'ROOM_FORK') {
+        this.lockSession(userFacingErrorMessage('ROOM_FORK'));
+      } else if (parsed.code === 'UPGRADE_REQUIRED') {
+        this.lockSession(userFacingErrorMessage('UPGRADE_REQUIRED', parsed.message));
+      } else if (parsed.code === 'STALE_EPOCH') {
+        const got = Number(parsed.details?.got ?? 0);
+        const current = Number(parsed.details?.current ?? 0);
+        if (got > current) {
+          const warn = userFacingErrorMessage('STALE_EPOCH');
           this.patch({ epochSyncWarning: warn });
           this.pushSystem(warn, 'warn');
         }
+      }
+    }
+  }
+
+  private handleRoomEpochConfirm(confirmObj: Record<string, unknown>): void {
+    if (!this.room || !this.state.room || this.state.phase !== 'active') return;
+    try {
+      this.room.apply_epoch_confirm_v41_json(JSON.stringify(confirmObj), Date.now());
+      const snap = JSON.parse(this.room.snapshot_json()) as RoomSnapshot;
+      this.patch({ room: snap });
+    } catch (err) {
+      const parsed = parseCocoonError(err);
+      if (parsed.code === 'ROOM_FORK') {
+        this.lockSession(userFacingErrorMessage('ROOM_FORK'));
+      } else if (parsed.code === 'UPGRADE_REQUIRED') {
+        this.lockSession(userFacingErrorMessage('UPGRADE_REQUIRED'));
       }
     }
   }
@@ -1423,12 +1514,21 @@ export class RoomSessionController {
     if (!this.room || !this.state.room || this.state.phase !== 'active') return;
     if (this.state.room.members.length < 2) return;
     try {
-      const envJson = this.room.create_epoch_confirm_json(Date.now());
-      this.transport.send({
-        t: 'room_msg',
-        routing_token: this.state.room.routing_token,
-        envelope: JSON.parse(envJson),
-      });
+      if (this.state.room.is_legacy_v40) {
+        const envJson = this.room.create_epoch_confirm_json(Date.now());
+        this.transport.send({
+          t: 'room_msg',
+          routing_token: this.state.room.routing_token,
+          envelope: JSON.parse(envJson),
+        });
+      } else {
+        const confirmJson = this.room.create_epoch_confirm_v41_json(Date.now());
+        this.transport.send({
+          t: 'room_epoch_confirm',
+          routing_token: this.state.room.routing_token,
+          confirm: JSON.parse(confirmJson),
+        });
+      }
     } catch {
       // ignore transient error
     }
@@ -1816,23 +1916,26 @@ export class RoomSessionController {
         }
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : String(err ?? '');
-      const lower = msg.toLowerCase();
-      if (lower.includes('fork') || lower.includes('conflicting')) {
-        this.lockSession(`Session locked: ${msg}`);
+      const parsed = parseCocoonError(err);
+      if (parsed.code === 'ROOM_FORK') {
+        this.lockSession(userFacingErrorMessage('ROOM_FORK'));
         return;
       }
-      if (lower.includes('stale epoch')) {
-        const m = /got\s+(\d+),\s+current\s+(\d+)/i.exec(msg);
-        if (m && Number(m[1]) > Number(m[2])) {
-          const warn =
-            'Received an encrypted message from a newer room epoch (missed a membership or key update). Rejoin with a fresh invite.';
+      if (parsed.code === 'UPGRADE_REQUIRED') {
+        this.lockSession(userFacingErrorMessage('UPGRADE_REQUIRED'));
+        return;
+      }
+      if (parsed.code === 'STALE_EPOCH') {
+        const got = Number(parsed.details?.got ?? 0);
+        const current = Number(parsed.details?.current ?? 0);
+        if (got > current) {
+          const warn = userFacingErrorMessage('STALE_EPOCH');
           this.patch({ epochSyncWarning: warn });
           this.pushSystem(warn, 'warn');
           return;
         }
       }
-      this.pushSystem('Rejected an unauthenticated, tampered, or expired message.', 'warn');
+      this.pushSystem(userFacingErrorMessage('UNAUTHENTICATED'), 'warn');
     }
   }
 }

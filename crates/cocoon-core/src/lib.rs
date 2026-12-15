@@ -39,7 +39,9 @@ mod tests;
 use thiserror::Error;
 
 pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION_V41: u16 = 41;
 pub const SUITE_ID: &str = "cocoon-v4/X25519+ML-KEM-1024/ML-DSA-87/XChaCha20-Poly1305/HKDF-SHA-384";
+pub const COCOON_ERROR_WIRE_PREFIX: &str = "COCOON_ERR:";
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum CocoonError {
@@ -61,6 +63,9 @@ pub enum CocoonError {
     #[error("Protocol version or suite mismatch: {0}")]
     DowngradeOrVersionMismatch(String),
 
+    #[error("Protocol upgrade required: {0}")]
+    UpgradeRequired(String),
+
     #[error("Key confirmation failed (transcript or peer identity mismatch)")]
     KeyConfirmationFailed,
 
@@ -75,6 +80,21 @@ pub enum CocoonError {
 
     #[error("Conflicting room history / fork detected: {0}")]
     ForkDetected(String),
+
+    #[error("Removed from room: {0}")]
+    MemberRemoved(String),
+
+    #[error("Invite already consumed: {0}")]
+    InviteConsumed(String),
+
+    #[error("Invite revoked: {0}")]
+    InviteRevoked(String),
+
+    #[error("Invalid invite host binding: {0}")]
+    InvalidInviteHost(String),
+
+    #[error("Transfer expired or closed: {0}")]
+    TransferExpired(String),
 
     #[error("Out of skip window: requested {seq}, next expected {next_expected} (max skip {max_skip})")]
     OutOfWindow {
@@ -100,6 +120,76 @@ pub enum CocoonError {
 
     #[error("Attestation verification failed: {0}")]
     AttestationFailed(String),
+}
+
+impl CocoonError {
+    /// Stable machine-readable error code shared across Rust, WASM, Relay, and TypeScript.
+    ///
+    /// Includes all 10 normative v4.1 codes:
+    /// `ROOM_FORK`, `STALE_EPOCH`, `MEMBER_REMOVED`, `INVITE_CONSUMED`, `INVITE_REVOKED`,
+    /// `INVALID_INVITE_HOST`, `ATTESTATION_FAILED`, `UNAUTHENTICATED`, `TRANSFER_EXPIRED`,
+    /// and `UPGRADE_REQUIRED`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            CocoonError::ForkDetected(_) => "ROOM_FORK",
+            CocoonError::StaleEpoch { .. } => "STALE_EPOCH",
+            CocoonError::MemberRemoved(_) => "MEMBER_REMOVED",
+            CocoonError::InviteConsumed(_) => "INVITE_CONSUMED",
+            CocoonError::InviteRevoked(_) => "INVITE_REVOKED",
+            CocoonError::InvalidInviteHost(_) => "INVALID_INVITE_HOST",
+            CocoonError::AttestationFailed(_) => "ATTESTATION_FAILED",
+            CocoonError::InvalidSignature(_)
+            | CocoonError::AeadFailure
+            | CocoonError::KeyConfirmationFailed
+            | CocoonError::IdentityMismatch(_)
+            | CocoonError::Unauthorized(_) => "UNAUTHENTICATED",
+            CocoonError::TransferExpired(_) => "TRANSFER_EXPIRED",
+            CocoonError::UpgradeRequired(_) | CocoonError::DowngradeOrVersionMismatch(_) => {
+                "UPGRADE_REQUIRED"
+            }
+            CocoonError::ExpiredOrTerminated => "EXPIRED_OR_TERMINATED",
+            CocoonError::ReplayDetected(_) => "REPLAY_DETECTED",
+            CocoonError::OutOfWindow { .. } => "OUT_OF_WINDOW",
+            CocoonError::SkippedKeyCapExceeded => "SKIPPED_KEY_CAP_EXCEEDED",
+            CocoonError::InvalidKey(_) | CocoonError::LowOrderPoint => "INVALID_KEY",
+            CocoonError::MalformedInput(_) => "MALFORMED_INPUT",
+            CocoonError::CrcMismatch => "CRC_MISMATCH",
+            CocoonError::Rng(_) => "RNG_ERROR",
+        }
+    }
+
+    /// Serializes this error as a `COCOON_ERR:{json}` payload for cross-runtime propagation.
+    pub fn to_wire_json(&self) -> String {
+        let details = match self {
+            CocoonError::StaleEpoch { got, current } => Some(serde_json::json!({
+                "got": got,
+                "current": current,
+            })),
+            CocoonError::OutOfWindow {
+                seq,
+                next_expected,
+                max_skip,
+            } => Some(serde_json::json!({
+                "seq": seq,
+                "next_expected": next_expected,
+                "max_skip": max_skip,
+            })),
+            _ => None,
+        };
+        let payload = if let Some(d) = details {
+            serde_json::json!({
+                "code": self.code(),
+                "message": self.to_string(),
+                "details": d,
+            })
+        } else {
+            serde_json::json!({
+                "code": self.code(),
+                "message": self.to_string(),
+            })
+        };
+        format!("{COCOON_ERROR_WIRE_PREFIX}{payload}")
+    }
 }
 
 pub type Result<T> = core::result::Result<T, CocoonError>;

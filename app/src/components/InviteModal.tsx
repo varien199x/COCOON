@@ -14,9 +14,11 @@ interface InviteModalProps {
   inviteUrl: string;
   inviteToken: string;
   singleUse: boolean;
+  remainingUses: number;
   countdown: string;
   reachability: ReachabilityInfo;
   onMintSingleUse: () => void;
+  onMintMultiUse: () => void;
   onClose: () => void;
 }
 
@@ -25,9 +27,11 @@ export function InviteModal({
   inviteUrl,
   inviteToken,
   singleUse,
+  remainingUses,
   countdown,
   reachability,
   onMintSingleUse,
+  onMintMultiUse,
   onClose,
 }: InviteModalProps) {
   const [qrDataUrl, setQrDataUrl] = useState('');
@@ -111,7 +115,9 @@ export function InviteModal({
             <span className="sm quiet">Preparing QR code…</span>
           )}
           <p className="data muted">
-            {singleUse ? 'Single-use invite' : 'Room invite'} · expires in {countdown}
+            {singleUse
+              ? 'Single-use host-bound invite (1 person)'
+              : `Multi-use host-bound invite (up to ${remainingUses})`} · expires in {countdown}
           </p>
         </div>
 
@@ -141,10 +147,17 @@ export function InviteModal({
           </button>
           <button
             type="button"
-            className="btn btn--lg span"
+            className="btn btn--lg"
             onClick={onMintSingleUse}
           >
-            Create single-use link
+            New single-use link
+          </button>
+          <button
+            type="button"
+            className="btn btn--lg"
+            onClick={onMintMultiUse}
+          >
+            Group link (up to 8)
           </button>
         </footer>
       </section>

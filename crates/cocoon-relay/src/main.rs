@@ -305,6 +305,11 @@ async fn main() {
     config.allowed_origins = allowed_origins;
     config.trust_loopback_proxy =
         std::env::var("COCOON_TRUST_LOOPBACK_PROXY").ok().as_deref() == Some("1");
+    if let Ok(cidrs_csv) = std::env::var("COCOON_TRUSTED_PROXY_CIDRS") {
+        if !cidrs_csv.trim().is_empty() {
+            config.trusted_proxy_cidrs = cocoon_relay::state::parse_trusted_proxy_cidrs(&cidrs_csv);
+        }
+    }
 
     let opts = RelayServerOptions {
         bind_addr: SocketAddr::from((host, port)),

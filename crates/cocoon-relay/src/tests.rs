@@ -1,7 +1,9 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use cocoon_core::attestation::{verify_relay_attestation, AttestationTrustLevel};
+use cocoon_core::attestation::{
+    verify_relay_attestation_v41, AttestationTrustLevel, ClientAttestChallenge,
+};
 use cocoon_core::room::{RoomAppPayload, RoomMessageEnvelope, RoomSession, SealedInviteBlob, SealedRoomCommit};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -17,6 +19,12 @@ use crate::{start_relay_server, RelayServerOptions, STRICT_CSP};
 #[derive(Debug, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 enum ServerFrame {
+    ChallengeReady {
+        conn_id: String,
+        relay_protocol_version: u16,
+        relay_instance_id: String,
+        supported_versions: Vec<u16>,
+    },
     Hello {
         conn_id: String,
         nonce: String,
@@ -33,6 +41,9 @@ enum ServerFrame {
     InviteRegistered {
         routing_token: String,
     },
+    InviteRevoked {
+        routing_token: String,
+    },
     JoinRequest {
         routing_token: String,
         from_conn_id: String,
@@ -43,10 +54,22 @@ enum ServerFrame {
         from_conn_id: String,
         commit: serde_json::Value,
     },
+    RoomEpochConfirm {
+        routing_token: String,
+        from_conn_id: String,
+        confirm: serde_json::Value,
+    },
     RoomMsg {
         routing_token: String,
         from_conn_id: String,
         envelope: serde_json::Value,
+    },
+    RoomChunk {
+        routing_token: String,
+        from_conn_id: String,
+        transfer_id: String,
+        chunk_index: u64,
+        chunk: serde_json::Value,
     },
     RoomExpired {
         routing_token: String,
@@ -95,6 +118,64 @@ async fn send_client_frame(
     sink.send(Message::Text(txt.into())).await.unwrap();
 }
 
+async fn handshake_v41(
+    tx: &mut futures_util::stream::SplitSink<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        Message,
+    >,
+    rx: &mut futures_util::stream::SplitStream<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    >,
+) -> (String, String, cocoon_core::attestation::RelayAttestationQuote) {
+    let (ready_conn_id, ready_ver, ready_inst) = match next_server_frame(rx).await {
+        ServerFrame::ChallengeReady {
+            conn_id,
+            relay_protocol_version,
+            relay_instance_id,
+            ..
+        } => (conn_id, relay_protocol_version, relay_instance_id),
+        other => panic!("expected ChallengeReady, got {other:?}"),
+    };
+    assert_eq!(ready_ver, cocoon_core::PROTOCOL_VERSION_V41);
+    let challenge = ClientAttestChallenge::generate(now_ms()).unwrap();
+    send_client_frame(
+        tx,
+        &ClientFrame::AttestChallenge {
+            version: challenge.version,
+            random_128_bit_nonce: challenge.random_128_bit_nonce.clone(),
+            issued_at_ms: challenge.issued_at_ms,
+        },
+    )
+    .await;
+    let (conn_id, nonce, att) = match next_server_frame(rx).await {
+        ServerFrame::Hello {
+            conn_id,
+            nonce,
+            attestation,
+        } => (conn_id, nonce, attestation),
+        other => panic!("expected Hello after AttestChallenge, got {other:?}"),
+    };
+    assert_eq!(conn_id, ready_conn_id);
+    assert_eq!(nonce, challenge.random_128_bit_nonce);
+    let ver = verify_relay_attestation_v41(
+        &att,
+        &challenge,
+        &conn_id,
+        Some(&ready_inst),
+        None,
+        None,
+        None,
+        now_ms(),
+    );
+    assert!(ver.signature_valid, "v4.1 attestation must verify: {}", ver.reason);
+    assert_eq!(ver.trust_level, AttestationTrustLevel::SoftwareSelfSigned);
+    (conn_id, nonce, att)
+}
+
 #[tokio::test]
 async fn e2e_disposable_room_single_use_invite_removal_and_active_expiration() {
     let relay = start_relay_server(RelayServerOptions {
@@ -105,22 +186,11 @@ async fn e2e_disposable_room_single_use_invite_removal_and_active_expiration() {
     .await
     .unwrap();
 
-    // 1. Host connects & verifies honest ML-DSA-87 software quote
+    // 1. Host connects & verifies honest ML-DSA-87 v4.1 client-challenge software quote
     let (host_ws, _) = connect_async(&relay.ws_url).await.unwrap();
     let (mut host_tx, mut host_rx) = host_ws.split();
-    let host_hello = next_server_frame(&mut host_rx).await;
-    let (host_conn_id, host_nonce, host_att) = match host_hello {
-        ServerFrame::Hello {
-            conn_id,
-            nonce,
-            attestation,
-        } => (conn_id, nonce, attestation),
-        other => panic!("expected Hello, got {other:?}"),
-    };
+    let (host_conn_id, _host_nonce, _host_att) = handshake_v41(&mut host_tx, &mut host_rx).await;
     assert!(!host_conn_id.is_empty());
-    let ver = verify_relay_attestation(&host_att, &host_nonce, None, None, None, now_ms());
-    assert!(ver.signature_valid);
-    assert_eq!(ver.trust_level, AttestationTrustLevel::SoftwareSelfSigned);
 
     // 2. Host creates disposable room in cocoon-core and registers opaque routing token on relay
     let now = now_ms();
@@ -134,7 +204,8 @@ async fn e2e_disposable_room_single_use_invite_removal_and_active_expiration() {
             routing_token: host_room.routing_token().to_string(),
             expires_at_ms: host_room.snapshot().expires_at_ms,
             invite_auth_token: init_inv.invite_auth_token(),
-            invite_single_use: false,
+            invite_single_use: true,
+            invite_max_uses: Some(1),
             invite_expires_at_ms: init_inv.expires_at_ms,
         },
     )
@@ -150,6 +221,7 @@ async fn e2e_disposable_room_single_use_invite_removal_and_active_expiration() {
             routing_token: host_room.routing_token().to_string(),
             invite_auth_token: single_inv.invite_auth_token(),
             single_use: true,
+            max_uses: Some(1),
             expires_at_ms: single_inv.expires_at_ms,
         },
     )
@@ -162,7 +234,7 @@ async fn e2e_disposable_room_single_use_invite_removal_and_active_expiration() {
     // 3. Alice joins via single-use invite; relay never sees her display name or ML-DSA-87 key!
     let (alice_ws, _) = connect_async(&relay.ws_url).await.unwrap();
     let (mut alice_tx, mut alice_rx) = alice_ws.split();
-    let _alice_hello = next_server_frame(&mut alice_rx).await;
+    let _ = handshake_v41(&mut alice_tx, &mut alice_rx).await;
 
     let (alice_pending, _alice_pkg, alice_blob) =
         RoomSession::prepare_join(&single_inv, Some("Alice-Secret-Name"), now_ms()).unwrap();
@@ -232,10 +304,10 @@ async fn e2e_disposable_room_single_use_invite_removal_and_active_expiration() {
     };
     let mut alice_room = alice_pending.complete_join(&recv_commit, now_ms()).unwrap();
 
-    // 4. Reusing single-use invite from an attacker MUST be rejected by the relay immediately
+    // 4. Reusing single-use invite from an attacker MUST be rejected by the relay with INVITE_CONSUMED
     let (eve_ws, _) = connect_async(&relay.ws_url).await.unwrap();
     let (mut eve_tx, mut eve_rx) = eve_ws.split();
-    let _ = next_server_frame(&mut eve_rx).await;
+    let _ = handshake_v41(&mut eve_tx, &mut eve_rx).await;
     send_client_frame(
         &mut eve_tx,
         &ClientFrame::JoinRequest {
@@ -246,8 +318,8 @@ async fn e2e_disposable_room_single_use_invite_removal_and_active_expiration() {
     )
     .await;
     match next_server_frame(&mut eve_rx).await {
-        ServerFrame::Err { code, .. } => assert_eq!(code, "invite_used"),
-        other => panic!("expected invite_used error, got {other:?}"),
+        ServerFrame::Err { code, .. } => assert_eq!(code, "INVITE_CONSUMED"),
+        other => panic!("expected INVITE_CONSUMED error, got {other:?}"),
     }
 
     // 5. Encrypted message exchange with zero plaintext visible on the wire
@@ -344,14 +416,14 @@ async fn adversarial_relay_enforces_ip_limits_malformed_frames_active_ttl_and_cs
     assert!(raw_resp.to_lowercase().contains("x-frame-options: deny"));
     assert!(raw_resp.to_lowercase().contains("x-content-type-options: nosniff"));
 
-    // 2. Per-IP connection cap (2 allowed, 3rd rejected cleanly with ip_limit)
+    // 2. Per-IP connection cap (2 allowed, 3rd rejected cleanly with ip_limit BEFORE attestation signing)
     let (ws1, _) = connect_async(&relay.ws_url).await.unwrap();
     let (mut tx1, mut rx1) = ws1.split();
-    let _ = next_server_frame(&mut rx1).await;
+    let _ = handshake_v41(&mut tx1, &mut rx1).await;
 
     let (ws2, _) = connect_async(&relay.ws_url).await.unwrap();
-    let (_tx2, mut rx2) = ws2.split();
-    let _ = next_server_frame(&mut rx2).await;
+    let (mut tx2, mut rx2) = ws2.split();
+    let _ = handshake_v41(&mut tx2, &mut rx2).await;
 
     let (ws3, _) = connect_async(&relay.ws_url).await.unwrap();
     let (_tx3, mut rx3) = ws3.split();
@@ -377,6 +449,7 @@ async fn adversarial_relay_enforces_ip_limits_malformed_frames_active_ttl_and_cs
             expires_at_ms: now_ms() + 300,
             invite_auth_token: inv,
             invite_single_use: false,
+            invite_max_uses: Some(4),
             invite_expires_at_ms: now_ms() + 300,
         },
     )
@@ -502,7 +575,7 @@ async fn red_team_dos_cswsh_subscribe_hijack_and_kicked_member_revocation_blocke
         .insert("Origin", relay.http_url.parse().unwrap());
     let (ws_host, _) = connect_async(good_req).await.unwrap();
     let (mut host_tx, mut host_rx) = ws_host.split();
-    let _ = next_server_frame(&mut host_rx).await; // Hello
+    let _ = handshake_v41(&mut host_tx, &mut host_rx).await;
 
     // 2. Per-IP room creation cap blocks 512-room single-IP exhaustion DoS
     let rt1 = "1".repeat(64);
@@ -518,6 +591,7 @@ async fn red_team_dos_cswsh_subscribe_hijack_and_kicked_member_revocation_blocke
             expires_at_ms: long_exp,
             invite_auth_token: inv1.clone(),
             invite_single_use: false,
+            invite_max_uses: Some(8),
             invite_expires_at_ms: long_exp,
         },
     )
@@ -537,6 +611,7 @@ async fn red_team_dos_cswsh_subscribe_hijack_and_kicked_member_revocation_blocke
             expires_at_ms: long_exp,
             invite_auth_token: "b".repeat(64),
             invite_single_use: false,
+            invite_max_uses: Some(8),
             invite_expires_at_ms: long_exp,
         },
     )
@@ -554,6 +629,7 @@ async fn red_team_dos_cswsh_subscribe_hijack_and_kicked_member_revocation_blocke
             expires_at_ms: long_exp,
             invite_auth_token: "c".repeat(64),
             invite_single_use: false,
+            invite_max_uses: Some(8),
             invite_expires_at_ms: long_exp,
         },
     )
@@ -566,7 +642,7 @@ async fn red_team_dos_cswsh_subscribe_hijack_and_kicked_member_revocation_blocke
     // 3. Unauthorized SubscribeRoom with ONLY routing_token (no valid reconnect_token) MUST fail
     let (ws_eve, _) = connect_async(&relay.ws_url).await.unwrap();
     let (mut eve_tx, mut eve_rx) = ws_eve.split();
-    let _ = next_server_frame(&mut eve_rx).await; // Hello
+    let _ = handshake_v41(&mut eve_tx, &mut eve_rx).await;
     send_client_frame(
         &mut eve_tx,
         &ClientFrame::SubscribeRoom {
@@ -595,10 +671,7 @@ async fn red_team_dos_cswsh_subscribe_hijack_and_kicked_member_revocation_blocke
     // 4. Legitimate guest joins, then Host reconnects & regains Host privileges, then evicts guest
     let (ws_guest, _) = connect_async(&relay.ws_url).await.unwrap();
     let (mut guest_tx, mut guest_rx) = ws_guest.split();
-    let guest_conn_id = match next_server_frame(&mut guest_rx).await {
-        ServerFrame::Hello { conn_id, .. } => conn_id,
-        other => panic!("expected Hello, got {other:?}"),
-    };
+    let (guest_conn_id, _, _) = handshake_v41(&mut guest_tx, &mut guest_rx).await;
     send_client_frame(
         &mut guest_tx,
         &ClientFrame::JoinRequest {
@@ -624,7 +697,7 @@ async fn red_team_dos_cswsh_subscribe_hijack_and_kicked_member_revocation_blocke
 
     let (ws_host2, _) = connect_async(&relay.ws_url).await.unwrap();
     let (mut host2_tx, mut host2_rx) = ws_host2.split();
-    let _ = next_server_frame(&mut host2_rx).await; // Hello
+    let _ = handshake_v41(&mut host2_tx, &mut host2_rx).await;
     send_client_frame(
         &mut host2_tx,
         &ClientFrame::SubscribeRoom {
@@ -645,6 +718,7 @@ async fn red_team_dos_cswsh_subscribe_hijack_and_kicked_member_revocation_blocke
             routing_token: rt1.clone(),
             invite_auth_token: "d".repeat(64),
             single_use: true,
+            max_uses: Some(1),
             expires_at_ms: long_exp,
         },
     )
@@ -707,8 +781,8 @@ async fn red_team_dos_cswsh_subscribe_hijack_and_kicked_member_revocation_blocke
 
     // 5. Slowloris silent unsubscribed socket is automatically reaped even while held open
     let (ws_slowloris, _) = connect_async(&relay.ws_url).await.unwrap();
-    let (_slow_tx, mut slow_rx) = ws_slowloris.split();
-    let _ = next_server_frame(&mut slow_rx).await; // Hello
+    let (mut slow_tx, mut slow_rx) = ws_slowloris.split();
+    let _ = handshake_v41(&mut slow_tx, &mut slow_rx).await;
 
     // Drop room members so idle empty rooms reap too
     drop(host2_tx);
@@ -779,7 +853,7 @@ async fn p0_egress_amplification_subscribe_atomicity_and_dual_ip_rate_limit() {
 
     let (ws_h, _) = connect_async(&relay.ws_url).await.unwrap();
     let (mut h_tx, mut h_rx) = ws_h.split();
-    let _ = next_server_frame(&mut h_rx).await;
+    let _ = handshake_v41(&mut h_tx, &mut h_rx).await;
 
     let rt = "7".repeat(64);
     let inv = "8".repeat(64);
@@ -791,6 +865,7 @@ async fn p0_egress_amplification_subscribe_atomicity_and_dual_ip_rate_limit() {
             expires_at_ms: exp,
             invite_auth_token: inv.clone(),
             invite_single_use: false,
+            invite_max_uses: Some(8),
             invite_expires_at_ms: exp,
         },
     )
@@ -800,7 +875,7 @@ async fn p0_egress_amplification_subscribe_atomicity_and_dual_ip_rate_limit() {
     // Guest A joins (occupies slot 2/2)
     let (ws_a, _) = connect_async(&relay.ws_url).await.unwrap();
     let (mut a_tx, mut a_rx) = ws_a.split();
-    let _ = next_server_frame(&mut a_rx).await;
+    let _ = handshake_v41(&mut a_tx, &mut a_rx).await;
     send_client_frame(
         &mut a_tx,
         &ClientFrame::JoinRequest {
@@ -827,7 +902,7 @@ async fn p0_egress_amplification_subscribe_atomicity_and_dual_ip_rate_limit() {
 
     let (ws_b, _) = connect_async(&relay.ws_url).await.unwrap();
     let (mut b_tx, mut b_rx) = ws_b.split();
-    let _ = next_server_frame(&mut b_rx).await;
+    let _ = handshake_v41(&mut b_tx, &mut b_rx).await;
     send_client_frame(
         &mut b_tx,
         &ClientFrame::JoinRequest {
@@ -842,7 +917,7 @@ async fn p0_egress_amplification_subscribe_atomicity_and_dual_ip_rate_limit() {
 
     let (ws_a2, _) = connect_async(&relay.ws_url).await.unwrap();
     let (mut a2_tx, mut a2_rx) = ws_a2.split();
-    let _ = next_server_frame(&mut a2_rx).await;
+    let _ = handshake_v41(&mut a2_tx, &mut a2_rx).await;
     send_client_frame(
         &mut a2_tx,
         &ClientFrame::SubscribeRoom {
@@ -914,6 +989,7 @@ fn p0b_egress_ceiling_scales_with_fanout_but_is_abs_capped() {
             expires_at_ms: now + 600_000,
             invite_auth_token: "a".repeat(64),
             invite_single_use: false,
+            invite_max_uses: Some(8),
             invite_expires_at_ms: now + 600_000,
         },
         now,
@@ -954,7 +1030,7 @@ async fn p0b_commit_flood_throttled_like_msg_and_preserves_room() {
 
     let (ws_h, _) = connect_async(&relay.ws_url).await.unwrap();
     let (mut h_tx, mut h_rx) = ws_h.split();
-    let _ = next_server_frame(&mut h_rx).await;
+    let _ = handshake_v41(&mut h_tx, &mut h_rx).await;
 
     let rt = "c".repeat(64);
     let inv = "d".repeat(64);
@@ -966,6 +1042,7 @@ async fn p0b_commit_flood_throttled_like_msg_and_preserves_room() {
             expires_at_ms: exp,
             invite_auth_token: inv.clone(),
             invite_single_use: false,
+            invite_max_uses: Some(8),
             invite_expires_at_ms: exp,
         },
     )
@@ -975,7 +1052,7 @@ async fn p0b_commit_flood_throttled_like_msg_and_preserves_room() {
     // Join 1 guest so RoomCommit fans out
     let (ws_g, _) = connect_async(&relay.ws_url).await.unwrap();
     let (mut g_tx, mut g_rx) = ws_g.split();
-    let _ = next_server_frame(&mut g_rx).await;
+    let _ = handshake_v41(&mut g_tx, &mut g_rx).await;
     send_client_frame(
         &mut g_tx,
         &ClientFrame::JoinRequest {
@@ -1081,4 +1158,274 @@ fn audit_relay_ipv6_slash64_caps_and_ctrl_chunk_isolation() {
     assert!(tx_iso.ctrl.try_send(std::sync::Arc::from("ctrl-commit")).is_ok());
     assert_eq!(ctrl_rx.try_recv().unwrap().as_ref(), "ctrl-commit");
     assert_eq!(chunk_rx.try_recv().unwrap().as_ref(), "chunk-1");
+}
+
+#[tokio::test]
+async fn v41_attestation_challenge_replay_expiry_and_skip_rejected() {
+    let relay = start_relay_server(RelayServerOptions {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // 1. Skipping AttestChallenge (sending CreateRoom first) -> ATTESTATION_FAILED & disconnected
+    let (ws_skip, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (mut skip_tx, mut skip_rx) = ws_skip.split();
+    assert!(matches!(
+        next_server_frame(&mut skip_rx).await,
+        ServerFrame::ChallengeReady { .. }
+    ));
+    send_client_frame(
+        &mut skip_tx,
+        &ClientFrame::CreateRoom {
+            routing_token: "1".repeat(64),
+            expires_at_ms: now_ms() + 60_000,
+            invite_auth_token: "2".repeat(64),
+            invite_single_use: true,
+            invite_max_uses: Some(1),
+            invite_expires_at_ms: now_ms() + 60_000,
+        },
+    )
+    .await;
+    match next_server_frame(&mut skip_rx).await {
+        ServerFrame::Err { code, .. } => assert_eq!(code, "ATTESTATION_FAILED"),
+        other => panic!("expected ATTESTATION_FAILED when skipping challenge, got {other:?}"),
+    }
+
+    // 2. Replayed client challenge nonce across two connections -> 1st succeeds, 2nd rejected!
+    let ch = ClientAttestChallenge::generate(now_ms()).unwrap();
+    let (ws1, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (mut tx1, mut rx1) = ws1.split();
+    assert!(matches!(
+        next_server_frame(&mut rx1).await,
+        ServerFrame::ChallengeReady { .. }
+    ));
+    send_client_frame(
+        &mut tx1,
+        &ClientFrame::AttestChallenge {
+            version: ch.version,
+            random_128_bit_nonce: ch.random_128_bit_nonce.clone(),
+            issued_at_ms: ch.issued_at_ms,
+        },
+    )
+    .await;
+    assert!(matches!(next_server_frame(&mut rx1).await, ServerFrame::Hello { .. }));
+
+    let (ws2, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (mut tx2, mut rx2) = ws2.split();
+    assert!(matches!(
+        next_server_frame(&mut rx2).await,
+        ServerFrame::ChallengeReady { .. }
+    ));
+    send_client_frame(
+        &mut tx2,
+        &ClientFrame::AttestChallenge {
+            version: ch.version,
+            random_128_bit_nonce: ch.random_128_bit_nonce.clone(),
+            issued_at_ms: ch.issued_at_ms,
+        },
+    )
+    .await;
+    match next_server_frame(&mut rx2).await {
+        ServerFrame::Err { code, .. } => assert_eq!(code, "ATTESTATION_FAILED"),
+        other => panic!("expected ATTESTATION_FAILED on replayed client nonce, got {other:?}"),
+    }
+
+    // 3. Expired client challenge timestamp -> ATTESTATION_FAILED
+    let stale_ch = ClientAttestChallenge::generate(now_ms().saturating_sub(180_000)).unwrap();
+    let (ws3, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (mut tx3, mut rx3) = ws3.split();
+    assert!(matches!(
+        next_server_frame(&mut rx3).await,
+        ServerFrame::ChallengeReady { .. }
+    ));
+    send_client_frame(
+        &mut tx3,
+        &ClientFrame::AttestChallenge {
+            version: stale_ch.version,
+            random_128_bit_nonce: stale_ch.random_128_bit_nonce,
+            issued_at_ms: stale_ch.issued_at_ms,
+        },
+    )
+    .await;
+    match next_server_frame(&mut rx3).await {
+        ServerFrame::Err { code, .. } => assert_eq!(code, "ATTESTATION_FAILED"),
+        other => panic!("expected ATTESTATION_FAILED on expired client challenge, got {other:?}"),
+    }
+
+    relay.shutdown().await;
+}
+
+#[test]
+fn v41_trusted_proxy_cidr_walk_and_spoof_resistance() {
+    use crate::resolve_client_ip;
+    use crate::state::{parse_trusted_proxy_cidrs, DEFAULT_TRUSTED_PROXY_CIDRS};
+    use axum::http::{HeaderMap, HeaderValue};
+    use std::net::IpAddr;
+
+    let cidrs = parse_trusted_proxy_cidrs(DEFAULT_TRUSTED_PROXY_CIDRS);
+
+    // 1. Untrusted direct peer (203.0.113.55) sending spoofed X-Forwarded-For + X-Real-IP -> IGNORED!
+    let mut spoof_headers = HeaderMap::new();
+    spoof_headers.append("x-forwarded-for", HeaderValue::from_static("198.51.100.9"));
+    spoof_headers.append("x-real-ip", HeaderValue::from_static("198.51.100.10"));
+    let direct_peer: IpAddr = "203.0.113.55".parse().unwrap();
+    assert_eq!(resolve_client_ip(direct_peer, &spoof_headers, &cidrs), direct_peer);
+    assert_eq!(resolve_client_ip(direct_peer, &spoof_headers, &[]), direct_peer);
+
+    // 2. Trusted Docker bridge peer (172.18.0.2 = Caddy) with attacker-prepended XFF + real client + trusted hop:
+    //    X-Forwarded-For: 1.2.3.4 (spoofed), 198.51.100.77 (real client), 10.0.0.5 (internal LB)
+    //    Walking right-to-left skips 10.0.0.5 (trusted) and stops at 198.51.100.77!
+    let mut multi_xff = HeaderMap::new();
+    multi_xff.append("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+    multi_xff.append(
+        "x-forwarded-for",
+        HeaderValue::from_static("198.51.100.77, 10.0.0.5"),
+    );
+    multi_xff.append("x-real-ip", HeaderValue::from_static("9.9.9.9"));
+    let docker_caddy: IpAddr = "172.18.0.2".parse().unwrap();
+    assert_eq!(
+        resolve_client_ip(docker_caddy, &multi_xff, &cidrs),
+        "198.51.100.77".parse::<IpAddr>().unwrap()
+    );
+
+    // 3. IPv6 loopback trusted proxy (::1) + IPv6 client address
+    let mut v6_xff = HeaderMap::new();
+    v6_xff.append(
+        "x-forwarded-for",
+        HeaderValue::from_static("2001:db8:cafe::42, ::1"),
+    );
+    assert_eq!(
+        resolve_client_ip("::1".parse().unwrap(), &v6_xff, &cidrs),
+        "2001:db8:cafe::42".parse::<IpAddr>().unwrap()
+    );
+
+    // 4. Malformed injected XFF token fails closed to peer IP
+    let mut bad_xff = HeaderMap::new();
+    bad_xff.append(
+        "x-forwarded-for",
+        HeaderValue::from_static("198.51.100.77, not-an-ip"),
+    );
+    assert_eq!(resolve_client_ip(docker_caddy, &bad_xff, &cidrs), docker_caddy);
+
+    // 5. Empty trusted_cidrs ignores headers even from 127.0.0.1
+    assert_eq!(
+        resolve_client_ip("127.0.0.1".parse().unwrap(), &multi_xff, &[]),
+        "127.0.0.1".parse::<IpAddr>().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn v41_three_socket_fanout_control_priority_epoch_confirm_and_binary_rejection() {
+    let relay = start_relay_server(RelayServerOptions {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Connect 3 sockets (Host + Peer A + Peer B)
+    let (ws_h, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (mut h_tx, mut h_rx) = ws_h.split();
+    let _ = handshake_v41(&mut h_tx, &mut h_rx).await;
+
+    let rt = "5".repeat(64);
+    let inv = "6".repeat(64);
+    let exp = now_ms() + 600_000;
+    send_client_frame(
+        &mut h_tx,
+        &ClientFrame::CreateRoom {
+            routing_token: rt.clone(),
+            expires_at_ms: exp,
+            invite_auth_token: inv.clone(),
+            invite_single_use: false,
+            invite_max_uses: Some(4),
+            invite_expires_at_ms: exp,
+        },
+    )
+    .await;
+    let _ = next_server_frame(&mut h_rx).await; // RoomReady
+
+    let (ws_a, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (mut a_tx, mut a_rx) = ws_a.split();
+    let _ = handshake_v41(&mut a_tx, &mut a_rx).await;
+    send_client_frame(
+        &mut a_tx,
+        &ClientFrame::JoinRequest {
+            routing_token: rt.clone(),
+            invite_auth_token: inv.clone(),
+            sealed_join_blob: to_raw_value(&serde_json::json!({ "p": "a" })).unwrap(),
+        },
+    )
+    .await;
+    let _ = next_server_frame(&mut a_rx).await;
+    let _ = next_server_frame(&mut a_rx).await;
+
+    let (ws_b, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (mut b_tx, mut b_rx) = ws_b.split();
+    let _ = handshake_v41(&mut b_tx, &mut b_rx).await;
+    send_client_frame(
+        &mut b_tx,
+        &ClientFrame::JoinRequest {
+            routing_token: rt.clone(),
+            invite_auth_token: inv,
+            sealed_join_blob: to_raw_value(&serde_json::json!({ "p": "b" })).unwrap(),
+        },
+    )
+    .await;
+    let _ = next_server_frame(&mut b_rx).await;
+    let _ = next_server_frame(&mut b_rx).await;
+
+    // Stream 64 x 32 KiB chunks (~2 MiB x 2 fan-out = 4 MiB) + interleave RoomEpochConfirm on priority ctrl lane
+    let payload_32k = to_raw_value(&serde_json::json!({ "b": "x".repeat(32 * 1024) })).unwrap();
+    for idx in 0..64u64 {
+        send_client_frame(
+            &mut h_tx,
+            &ClientFrame::RoomChunk {
+                routing_token: rt.clone(),
+                transfer_id: "tx-stress".into(),
+                chunk_index: idx,
+                chunk: payload_32k.clone(),
+            },
+        )
+        .await;
+    }
+    send_client_frame(
+        &mut h_tx,
+        &ClientFrame::RoomEpochConfirm {
+            routing_token: rt.clone(),
+            confirm: to_raw_value(&serde_json::json!({ "v": 41, "epoch": 2 })).unwrap(),
+        },
+    )
+    .await;
+
+    // Peer A MUST receive RoomEpochConfirm without being starved behind chunks!
+    let mut saw_confirm = false;
+    for _ in 0..80 {
+        if matches!(
+            next_server_frame(&mut a_rx).await,
+            ServerFrame::RoomEpochConfirm { .. }
+        ) {
+            saw_confirm = true;
+            break;
+        }
+    }
+    assert!(
+        saw_confirm,
+        "RoomEpochConfirm must deliver on priority ctrl lane under bulk chunk fan-out"
+    );
+
+    // Binary WebSocket frame MUST be rejected and close the offending socket cleanly
+    let (ws_bin, _) = connect_async(&relay.ws_url).await.unwrap();
+    let (mut bin_tx, mut bin_rx) = ws_bin.split();
+    let _ = handshake_v41(&mut bin_tx, &mut bin_rx).await;
+    bin_tx.send(Message::Binary(vec![0u8, 1, 2, 3].into())).await.unwrap();
+    let closed = timeout(Duration::from_secs(2), bin_rx.next()).await;
+    assert!(
+        matches!(closed, Ok(None) | Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_)))),
+        "binary WS frame must close connection"
+    );
+
+    relay.shutdown().await;
 }

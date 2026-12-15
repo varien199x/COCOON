@@ -149,8 +149,17 @@ if (typeof globalThis.WebSocket !== 'undefined' && second.startMs > 0) {
 
   const a = await openWs();
   const b = await openWs();
-  await a.next();
-  await b.next();
+  const completeAttest = async (client) => {
+    const firstFrame = await client.next();
+    if (firstFrame.t === 'challenge_ready') {
+      const nonce = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString('base64url');
+      client.send({ t: 'attest_challenge', version: 41, random_128_bit_nonce: nonce, issued_at_ms: Date.now() });
+      return client.next();
+    }
+    return firstFrame;
+  };
+  await completeAttest(a);
+  await completeAttest(b);
 
   const now = Date.now();
   const host = new WasmRoom('WsBench', 'Host', 300_000, false, now);

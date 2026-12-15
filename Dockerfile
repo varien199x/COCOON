@@ -1,5 +1,5 @@
 # Stage 1: Build Rust WASM core + native zero-knowledge relay
-FROM rust:1.86-slim AS rust-builder
+FROM rust:1.94.1-slim-bookworm AS rust-builder
 WORKDIR /src
 RUN rustup target add wasm32-unknown-unknown && cargo install --locked wasm-bindgen-cli --version 0.2.130
 COPY Cargo.toml Cargo.lock ./

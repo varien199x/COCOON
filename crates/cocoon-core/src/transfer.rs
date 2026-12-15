@@ -223,16 +223,20 @@ impl FileTransferSender {
     }
 
     pub fn transfer_key(&self) -> Result<&[u8; 32]> {
-        if self.cancelled || self.finished {
-            return Err(CocoonError::ExpiredOrTerminated);
+        if self.cancelled || self.finished || is_all_zero(&self.transfer_key) {
+            return Err(CocoonError::TransferExpired(
+                "file transfer key has been zeroized or closed".into(),
+            ));
         }
         Ok(&self.transfer_key)
     }
 
     /// Encrypts the next sequential chunk in bounded memory and advances the streaming SHA-384.
     pub fn encrypt_next_chunk(&mut self, chunk_index: u64, plaintext: &[u8]) -> Result<EncryptedFileChunk> {
-        if self.cancelled || self.finished {
-            return Err(CocoonError::ExpiredOrTerminated);
+        if self.cancelled || self.finished || is_all_zero(&self.transfer_key) {
+            return Err(CocoonError::TransferExpired(
+                "outbound file transfer is expired, cancelled, or finished".into(),
+            ));
         }
         if chunk_index != self.next_chunk || chunk_index >= self.total_chunks {
             return Err(CocoonError::MalformedInput(format!(
@@ -300,7 +304,9 @@ impl FileTransferSender {
         plaintext: &[u8],
     ) -> Result<EncryptedFileChunk> {
         if self.cancelled || is_all_zero(&self.transfer_key) {
-            return Err(CocoonError::ExpiredOrTerminated);
+            return Err(CocoonError::TransferExpired(
+                "retransmit blocked: transfer key has been zeroized or cancelled".into(),
+            ));
         }
         if chunk_index >= self.next_chunk || plaintext.len() > self.chunk_size {
             return Err(CocoonError::MalformedInput("invalid retransmit chunk".into()));
@@ -438,8 +444,10 @@ impl FileTransferReceiver {
     /// Authenticates and decrypts the next sequential chunk in bounded memory.
     /// Rejects replayed, reordered, modified, oversized, or prematurely final chunks without mutating state.
     pub fn decrypt_chunk(&mut self, chunk: &EncryptedFileChunk) -> Result<Vec<u8>> {
-        if self.cancelled || self.saw_final {
-            return Err(CocoonError::ExpiredOrTerminated);
+        if self.cancelled || self.saw_final || is_all_zero(&self.transfer_key) {
+            return Err(CocoonError::TransferExpired(
+                "inbound file transfer is expired, cancelled, or complete".into(),
+            ));
         }
         if chunk.v != PROTOCOL_VERSION {
             return Err(CocoonError::DowngradeOrVersionMismatch(
@@ -522,7 +530,9 @@ impl FileTransferReceiver {
     /// Verifies complete receipt and constant-time SHA-384 digest match, then zeroizes `transfer_key`.
     pub fn verify_completion(&mut self, expected_sha384_hex: &str) -> Result<()> {
         if self.cancelled || is_all_zero(&self.transfer_key) {
-            return Err(CocoonError::ExpiredOrTerminated);
+            return Err(CocoonError::TransferExpired(
+                "cannot verify expired or cancelled file transfer".into(),
+            ));
         }
         if !self.saw_final
             || self.next_expected_chunk != self.total_chunks

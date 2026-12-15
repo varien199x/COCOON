@@ -252,9 +252,11 @@ export default function App() {
             inviteUrl={controller.getInviteUrl()}
             inviteToken={state.activeInviteToken}
             singleUse={state.activeInviteSingleUse}
+            remainingUses={state.activeInviteRemainingUses}
             countdown={countdownText}
             reachability={state.reachability}
-            onMintSingleUse={() => controller.mintInvite(true)}
+            onMintSingleUse={() => controller.mintInvite(true, 1)}
+            onMintMultiUse={() => controller.mintInvite(false, 8)}
             onClose={() => setInviteOpen(false)}
           />
         </Suspense>

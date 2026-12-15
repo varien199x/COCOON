@@ -1,11 +1,128 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::sync::Arc;
 use tokio::sync::mpsc;
+
+pub const DEFAULT_TRUSTED_PROXY_CIDRS: &str =
+    "127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
+pub const MAX_USED_ATTEST_CHALLENGES: usize = 8192;
+pub const ATTEST_CHALLENGE_CACHE_TTL_MS: u64 = 120_000;
+
+/// Pure-Rust IPv4/IPv6 CIDR matcher for trusted reverse-proxy allowlisting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpCidr {
+    V4 { network: u32, prefix_len: u8 },
+    V6 { network: u128, prefix_len: u8 },
+}
+
+impl IpCidr {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        let (addr_str, prefix_opt) = match s.split_once('/') {
+            Some((a, p)) => (a.trim(), Some(p.trim())),
+            None => (s, None),
+        };
+        let ip: IpAddr = addr_str.parse().ok()?;
+        match ip {
+            IpAddr::V4(v4) => {
+                let prefix_len = match prefix_opt {
+                    Some(p) => p.parse::<u8>().ok()?,
+                    None => 32,
+                };
+                if prefix_len > 32 {
+                    return None;
+                }
+                let mask = if prefix_len == 0 {
+                    0u32
+                } else {
+                    u32::MAX << (32 - prefix_len)
+                };
+                Some(IpCidr::V4 {
+                    network: u32::from(v4) & mask,
+                    prefix_len,
+                })
+            }
+            IpAddr::V6(v6) => {
+                let prefix_len = match prefix_opt {
+                    Some(p) => p.parse::<u8>().ok()?,
+                    None => 128,
+                };
+                if prefix_len > 128 {
+                    return None;
+                }
+                let mask = if prefix_len == 0 {
+                    0u128
+                } else {
+                    u128::MAX << (128 - prefix_len)
+                };
+                Some(IpCidr::V6 {
+                    network: u128::from(v6) & mask,
+                    prefix_len,
+                })
+            }
+        }
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let normalized = normalize_ip(ip);
+        match (self, normalized) {
+            (IpCidr::V4 { network, prefix_len }, IpAddr::V4(v4)) => {
+                let mask = if *prefix_len == 0 {
+                    0u32
+                } else {
+                    u32::MAX << (32 - *prefix_len)
+                };
+                (u32::from(v4) & mask) == *network
+            }
+            (IpCidr::V6 { network, prefix_len }, IpAddr::V6(v6)) => {
+                let mask = if *prefix_len == 0 {
+                    0u128
+                } else {
+                    u128::MAX << (128 - *prefix_len)
+                };
+                (u128::from(v6) & mask) == *network
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Normalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to plain IPv4 so CIDR checks
+/// and IP rate-limit buckets treat dual-stack sockets consistently.
+pub fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                IpAddr::V4(v4)
+            } else {
+                IpAddr::V6(v6)
+            }
+        }
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+pub fn parse_trusted_proxy_cidrs(csv: &str) -> Vec<IpCidr> {
+    if csv.trim().eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    csv.split(',')
+        .filter_map(IpCidr::parse)
+        .collect()
+}
+
+pub fn is_trusted_proxy_ip(ip: IpAddr, cidrs: &[IpCidr]) -> bool {
+    let norm = normalize_ip(ip);
+    let _ = (Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST);
+    cidrs.iter().any(|c| c.contains(norm))
+}
 
 /// Separate bounded outbound channels per WebSocket connection:
 /// - `ctrl`: control/chat frames (`RoomCommit`, `RoomMsg`, `RoomExpired`, `SlotCount`, `Err`)
@@ -83,6 +200,9 @@ pub struct RelayConfig {
     /// Only trust X-Forwarded-For / X-Real-IP when peer socket is loopback (e.g. Caddy on VPS).
     /// Disabled by default so directly exposed relays never trust spoofed proxy headers.
     pub trust_loopback_proxy: bool,
+    /// Explicit trusted reverse-proxy CIDR allowlist (e.g. `127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`).
+    /// When empty and `trust_loopback_proxy` is false, all proxy forwarding headers are ignored.
+    pub trusted_proxy_cidrs: Vec<IpCidr>,
 }
 
 impl Default for RelayConfig {
@@ -106,6 +226,19 @@ impl Default for RelayConfig {
             ip_rate_burst: DEFAULT_IP_RATE_BURST,
             allowed_origins: Vec::new(),
             trust_loopback_proxy: false,
+            trusted_proxy_cidrs: Vec::new(),
+        }
+    }
+}
+
+impl RelayConfig {
+    pub fn effective_trusted_proxy_cidrs(&self) -> Vec<IpCidr> {
+        if !self.trusted_proxy_cidrs.is_empty() {
+            self.trusted_proxy_cidrs.clone()
+        } else if self.trust_loopback_proxy {
+            parse_trusted_proxy_cidrs(DEFAULT_TRUSTED_PROXY_CIDRS)
+        } else {
+            Vec::new()
         }
     }
 }
@@ -113,20 +246,35 @@ impl Default for RelayConfig {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientFrame {
+    /// Client-generated 128-bit single-use attestation challenge (v4.1 mandatory first frame).
+    AttestChallenge {
+        version: u16,
+        random_128_bit_nonce: String,
+        issued_at_ms: u64,
+    },
     /// Host creates an opaque room slot bound to `routing_token` and `expires_at_ms`.
     CreateRoom {
         routing_token: String,
         expires_at_ms: u64,
         invite_auth_token: String,
         invite_single_use: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invite_max_uses: Option<u8>,
         invite_expires_at_ms: u64,
     },
-    /// Host registers an additional single-use or multi-use opaque invite auth token.
+    /// Host registers an additional single-use or bounded multi-use opaque invite auth token.
     RegisterInvite {
         routing_token: String,
         invite_auth_token: String,
         single_use: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_uses: Option<u8>,
         expires_at_ms: u64,
+    },
+    /// Host revokes one or all active invitations on the relay.
+    RevokeInvite {
+        routing_token: String,
+        invite_auth_token: Option<String>,
     },
     /// Joiner attaches to an opaque room slot presenting `invite_auth_token` + encrypted join blob.
     JoinRequest {
@@ -146,6 +294,11 @@ pub enum ClientFrame {
         target_conn_id: Option<String>,
         terminate: bool,
         revoke_conn_id: Option<String>,
+    },
+    /// Broadcast a v4.1 fork-readable `SealedEpochConfirmV41` frame over priority control lane.
+    RoomEpochConfirm {
+        routing_token: String,
+        confirm: Box<RawValue>,
     },
     /// Broadcast an opaque encrypted RoomMessageEnvelope to all room connections.
     RoomMsg {
@@ -175,15 +328,21 @@ pub enum ClientFrame {
 #[derive(Deserialize)]
 struct WireClientFrame {
     t: String,
+    version: Option<u16>,
+    random_128_bit_nonce: Option<String>,
+    issued_at_ms: Option<u64>,
     routing_token: Option<String>,
     expires_at_ms: Option<u64>,
     invite_auth_token: Option<String>,
     invite_single_use: Option<bool>,
+    invite_max_uses: Option<u8>,
     invite_expires_at_ms: Option<u64>,
     single_use: Option<bool>,
+    max_uses: Option<u8>,
     sealed_join_blob: Option<Box<RawValue>>,
     reconnect_token: Option<String>,
     commit: Option<Box<RawValue>>,
+    confirm: Option<Box<RawValue>>,
     target_conn_id: Option<String>,
     terminate: Option<bool>,
     revoke_conn_id: Option<String>,
@@ -200,11 +359,19 @@ impl ClientFrame {
     pub fn parse_json(raw: &str) -> Result<Self, &'static str> {
         let w: WireClientFrame = serde_json::from_str(raw).map_err(|_| "invalid JSON")?;
         match w.t.as_str() {
+            "attest_challenge" => Ok(ClientFrame::AttestChallenge {
+                version: w.version.ok_or("missing version")?,
+                random_128_bit_nonce: w
+                    .random_128_bit_nonce
+                    .ok_or("missing random_128_bit_nonce")?,
+                issued_at_ms: w.issued_at_ms.ok_or("missing issued_at_ms")?,
+            }),
             "create_room" => Ok(ClientFrame::CreateRoom {
                 routing_token: w.routing_token.ok_or("missing routing_token")?,
                 expires_at_ms: w.expires_at_ms.ok_or("missing expires_at_ms")?,
                 invite_auth_token: w.invite_auth_token.ok_or("missing invite_auth_token")?,
-                invite_single_use: w.invite_single_use.ok_or("missing invite_single_use")?,
+                invite_single_use: w.invite_single_use.unwrap_or(true),
+                invite_max_uses: w.invite_max_uses,
                 invite_expires_at_ms: w
                     .invite_expires_at_ms
                     .ok_or("missing invite_expires_at_ms")?,
@@ -212,8 +379,13 @@ impl ClientFrame {
             "register_invite" => Ok(ClientFrame::RegisterInvite {
                 routing_token: w.routing_token.ok_or("missing routing_token")?,
                 invite_auth_token: w.invite_auth_token.ok_or("missing invite_auth_token")?,
-                single_use: w.single_use.ok_or("missing single_use")?,
+                single_use: w.single_use.unwrap_or(true),
+                max_uses: w.max_uses,
                 expires_at_ms: w.expires_at_ms.ok_or("missing expires_at_ms")?,
+            }),
+            "revoke_invite" => Ok(ClientFrame::RevokeInvite {
+                routing_token: w.routing_token.ok_or("missing routing_token")?,
+                invite_auth_token: w.invite_auth_token,
             }),
             "join_request" => Ok(ClientFrame::JoinRequest {
                 routing_token: w.routing_token.ok_or("missing routing_token")?,
@@ -230,6 +402,10 @@ impl ClientFrame {
                 target_conn_id: w.target_conn_id,
                 terminate: w.terminate.unwrap_or(false),
                 revoke_conn_id: w.revoke_conn_id,
+            }),
+            "room_epoch_confirm" => Ok(ClientFrame::RoomEpochConfirm {
+                routing_token: w.routing_token.ok_or("missing routing_token")?,
+                confirm: w.confirm.ok_or("missing confirm")?,
             }),
             "room_msg" => Ok(ClientFrame::RoomMsg {
                 routing_token: w.routing_token.ok_or("missing routing_token")?,
@@ -257,6 +433,14 @@ impl ClientFrame {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerFrame {
+    /// Sent immediately on WS open so the client can bind its fresh 128-bit `AttestChallenge`
+    /// to `(conn_id, relay_protocol_version, relay_instance_id)`.
+    ChallengeReady {
+        conn_id: String,
+        relay_protocol_version: u16,
+        relay_instance_id: String,
+        supported_versions: Vec<u16>,
+    },
     Hello {
         conn_id: String,
         nonce: String,
@@ -273,6 +457,9 @@ pub enum ServerFrame {
     InviteRegistered {
         routing_token: String,
     },
+    InviteRevoked {
+        routing_token: String,
+    },
     JoinRequest {
         routing_token: String,
         from_conn_id: String,
@@ -282,6 +469,11 @@ pub enum ServerFrame {
         routing_token: String,
         from_conn_id: String,
         commit: Box<RawValue>,
+    },
+    RoomEpochConfirm {
+        routing_token: String,
+        from_conn_id: String,
+        confirm: Box<RawValue>,
     },
     RoomMsg {
         routing_token: String,
@@ -316,8 +508,10 @@ pub enum ServerFrame {
 #[derive(Debug, Clone)]
 pub struct InviteSlot {
     pub single_use: bool,
+    pub remaining_uses: u8,
     pub expires_at_ms: u64,
     pub consumed: bool,
+    pub revoked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -461,6 +655,7 @@ pub struct RelayState {
     conn_ips: HashMap<String, IpAddr>,
     conn_rooms: HashMap<String, HashSet<String>>,
     rooms: HashMap<String, OpaqueRoom>,
+    used_attest_challenges: HashMap<String, u64>,
     total_queued_bytes: usize,
     pub metrics: RelayMetrics,
 }
@@ -477,9 +672,32 @@ impl RelayState {
             conn_ips: HashMap::new(),
             conn_rooms: HashMap::new(),
             rooms: HashMap::new(),
+            used_attest_challenges: HashMap::new(),
             total_queued_bytes: 0,
             metrics: RelayMetrics::default(),
         }
+    }
+
+    /// Enforces single-use client attestation challenge nonces with bounded expiry cache.
+    pub fn consume_attest_challenge(
+        &mut self,
+        nonce: &str,
+        now: u64,
+    ) -> Result<(), (&'static str, &'static str)> {
+        self.used_attest_challenges.retain(|_, exp| *exp > now);
+        if self.used_attest_challenges.contains_key(nonce) {
+            return Err(("ATTESTATION_FAILED", "replayed client attestation challenge nonce"));
+        }
+        if self.used_attest_challenges.len() >= MAX_USED_ATTEST_CHALLENGES {
+            // Evict oldest half when under scanner flood while keeping active entries
+            self.used_attest_challenges.retain(|_, exp| *exp > now + ATTEST_CHALLENGE_CACHE_TTL_MS / 2);
+            if self.used_attest_challenges.len() >= MAX_USED_ATTEST_CHALLENGES {
+                self.used_attest_challenges.clear();
+            }
+        }
+        self.used_attest_challenges
+            .insert(nonce.to_string(), now.saturating_add(ATTEST_CHALLENGE_CACHE_TTL_MS));
+        Ok(())
     }
 
     /// Dual-key aggregate rate check per IPv4 address / IPv6 /64 prefix so opening 32 sockets
@@ -626,11 +844,20 @@ impl RelayState {
 
     pub fn handle_frame(&mut self, conn_id: &str, frame: ClientFrame, now: u64) {
         match frame {
+            ClientFrame::AttestChallenge { .. } => {
+                self.reject(
+                    conn_id,
+                    "ATTESTATION_FAILED",
+                    "attestation already completed for this connection",
+                );
+            }
+
             ClientFrame::CreateRoom {
                 routing_token,
                 expires_at_ms,
                 invite_auth_token,
                 invite_single_use,
+                invite_max_uses,
                 invite_expires_at_ms,
             } => {
                 if !is_valid_hex_token(&routing_token, 64) || !is_valid_hex_token(&invite_auth_token, 64) {
@@ -672,12 +899,19 @@ impl RelayState {
                         is_host: true,
                     },
                 );
+                let remaining_uses = if invite_single_use {
+                    1
+                } else {
+                    invite_max_uses.unwrap_or(16).clamp(1, 16)
+                };
                 room.invites.insert(
                     invite_auth_token,
                     InviteSlot {
                         single_use: invite_single_use,
+                        remaining_uses,
                         expires_at_ms: invite_expires_at_ms.min(expires_at_ms),
                         consumed: false,
+                        revoked: false,
                     },
                 );
                 self.rooms.insert(routing_token.clone(), room);
@@ -701,6 +935,7 @@ impl RelayState {
                 routing_token,
                 invite_auth_token,
                 single_use,
+                max_uses,
                 expires_at_ms,
             } => {
                 if !is_valid_hex_token(&routing_token, 64) || !is_valid_hex_token(&invite_auth_token, 64) {
@@ -721,18 +956,60 @@ impl RelayState {
                     return;
                 }
                 if room.invites.len() >= 32 {
+                    // Evict already-consumed/revoked/expired slots first before rejecting
+                    room.invites
+                        .retain(|_, inv| !inv.consumed && !inv.revoked && inv.expires_at_ms > now);
+                }
+                if room.invites.len() >= 32 {
                     self.reject(conn_id, "invite_cap", "too many active invites for room");
                     return;
                 }
+                let remaining_uses = if single_use {
+                    1
+                } else {
+                    max_uses.unwrap_or(16).clamp(1, 16)
+                };
                 room.invites.insert(
                     invite_auth_token,
                     InviteSlot {
                         single_use,
+                        remaining_uses,
                         expires_at_ms: expires_at_ms.min(room.expires_at_ms),
                         consumed: false,
+                        revoked: false,
                     },
                 );
                 self.send_frame(conn_id, &ServerFrame::InviteRegistered { routing_token });
+            }
+
+            ClientFrame::RevokeInvite {
+                routing_token,
+                invite_auth_token,
+            } => {
+                if !is_valid_hex_token(&routing_token, 64) {
+                    self.reject(conn_id, "invalid_token", "malformed token");
+                    return;
+                }
+                let Some(room) = self.rooms.get_mut(&routing_token) else {
+                    self.reject(conn_id, "not_found", "room not found or expired");
+                    return;
+                };
+                if room.host_conn_id != conn_id {
+                    self.reject(conn_id, "forbidden", "only room host may revoke invites");
+                    return;
+                }
+                if let Some(tok) = invite_auth_token {
+                    if let Some(inv) = room.invites.get_mut(&tok) {
+                        inv.revoked = true;
+                        inv.remaining_uses = 0;
+                    }
+                } else {
+                    for inv in room.invites.values_mut() {
+                        inv.revoked = true;
+                        inv.remaining_uses = 0;
+                    }
+                }
+                self.send_frame(conn_id, &ServerFrame::InviteRevoked { routing_token });
             }
 
             ClientFrame::JoinRequest {
@@ -758,22 +1035,28 @@ impl RelayState {
                     return;
                 }
                 let Some(inv) = room.invites.get_mut(&invite_auth_token) else {
-                    self.reject(conn_id, "invalid_invite", "invitation invalid or revoked");
+                    self.reject(conn_id, "INVITE_REVOKED", "invitation invalid or revoked");
                     return;
                 };
-                if inv.expires_at_ms <= now {
-                    self.reject(conn_id, "invite_expired", "invitation has expired");
+                if inv.revoked {
+                    self.reject(conn_id, "INVITE_REVOKED", "invitation has been revoked");
                     return;
                 }
-                if inv.single_use && inv.consumed {
-                    self.reject(conn_id, "invite_used", "single-use invitation already consumed");
+                if inv.expires_at_ms <= now {
+                    self.reject(conn_id, "EXPIRED_OR_TERMINATED", "invitation has expired");
+                    return;
+                }
+                if inv.consumed || inv.remaining_uses == 0 {
+                    self.reject(conn_id, "INVITE_CONSUMED", "invitation has already been consumed");
                     return;
                 }
                 let Ok(reconnect_token) = generate_reconnect_token() else {
                     self.reject(conn_id, "rng_error", "cryptographic entropy unavailable");
                     return;
                 };
-                if inv.single_use {
+                // Atomic consumption BEFORE forwarding join request or mutating membership
+                inv.remaining_uses = inv.remaining_uses.saturating_sub(1);
+                if inv.single_use || inv.remaining_uses == 0 {
                     inv.consumed = true;
                 }
 
@@ -988,9 +1271,12 @@ impl RelayState {
                         if let Some(room_mut) = self.rooms.get_mut(&routing_token) {
                             room_mut.members.remove(&revoked);
                             room_mut.reconnect_tokens.retain(|_, g| g.conn_id != revoked);
-                            // Also revoke relay-side invites so an evicted member holding a
-                            // multi-use invite cannot immediately re-enter room.members.
-                            room_mut.invites.clear();
+                            // Mark all relay-side invites revoked so an evicted member holding any
+                            // invite receives an explicit INVITE_REVOKED and cannot re-enter room.members.
+                            for inv in room_mut.invites.values_mut() {
+                                inv.revoked = true;
+                                inv.remaining_uses = 0;
+                            }
                             count = room_mut.members.len();
                             if count == 0 {
                                 room_mut.empty_since_ms.get_or_insert(now);
@@ -1006,6 +1292,52 @@ impl RelayState {
                         };
                         for cid in notify {
                             self.send_frame(&cid, &slot_frame);
+                        }
+                    }
+                }
+            }
+
+            ClientFrame::RoomEpochConfirm {
+                routing_token,
+                confirm,
+            } => {
+                if !is_valid_hex_token(&routing_token, 64) {
+                    self.reject(conn_id, "invalid_token", "malformed token");
+                    return;
+                }
+                let Some(room) = self.rooms.get(&routing_token) else {
+                    self.reject(conn_id, "not_found", "room not found or expired");
+                    return;
+                };
+                if room.expires_at_ms <= now {
+                    self.purge_room(&routing_token);
+                    self.reject(conn_id, "expired", "room has expired");
+                    return;
+                }
+                if !room.members.contains(conn_id) {
+                    self.reject(conn_id, "forbidden", "connection not subscribed to room");
+                    return;
+                }
+                let recipients: Vec<String> = room
+                    .members
+                    .iter()
+                    .filter(|id| id.as_str() != conn_id)
+                    .cloned()
+                    .collect();
+                let fwd = ServerFrame::RoomEpochConfirm {
+                    routing_token: routing_token.clone(),
+                    from_conn_id: conn_id.to_string(),
+                    confirm,
+                };
+                if let Ok(json) = serde_json::to_string(&fwd) {
+                    if !self.charge_broadcast_egress(&routing_token, json.len(), recipients.len(), now) {
+                        self.reject(conn_id, "room_egress_throttled", "room bandwidth ceiling exceeded");
+                        return;
+                    }
+                    let shared: Arc<str> = Arc::from(json);
+                    for cid in recipients {
+                        if let Some(tx) = self.connections.get(&cid) {
+                            let _ = tx.ctrl.try_send(Arc::clone(&shared));
                         }
                     }
                 }
@@ -1235,6 +1567,7 @@ impl RelayState {
         }
         self.metrics.total_queued_bytes = self.total_queued_bytes;
         self.metrics.active_rooms = self.rooms.len();
+        self.used_attest_challenges.retain(|_, exp| *exp > now);
         // Age out idle IP rate buckets (>60s) first so legitimate/active penalty state
         // survives scanner bursts instead of resetting via a flush-all race.
         let now_s = now as f64 / 1000.0;

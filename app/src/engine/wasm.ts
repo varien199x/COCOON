@@ -1,4 +1,5 @@
 import initWasm, {
+  create_client_attest_challenge_json,
   export_archive_passphrase_json,
   export_archive_recovery_json,
   generate_archive_recovery_secret,
@@ -7,6 +8,7 @@ import initWasm, {
   protocol_info_json,
   sanitize_filename_wasm,
   verify_relay_attestation_json,
+  verify_relay_attestation_v41_json,
   WasmPendingJoin,
   WasmRoom,
 } from '../wasm/cocoon_wasm.js';
@@ -14,6 +16,7 @@ import wasmUrl from '../wasm/cocoon_wasm_bg.wasm?url';
 
 export interface ProtocolInfo {
   version: number;
+  legacy_version?: number;
   suite_id: string;
   engine: string;
   primitives: string[];
@@ -30,6 +33,9 @@ export interface RoomMemberPublic {
 }
 
 export interface RoomSnapshot {
+  protocol_version: number;
+  is_legacy_v40: boolean;
+  locked_for_fork: boolean;
   room_id_hex: string;
   routing_token: string;
   room_name: string;
@@ -41,6 +47,7 @@ export interface RoomSnapshot {
   expires_at_ms: number;
   terminated: boolean;
   transcript_hash_hex: string;
+  roster_hash_hex: string;
   members: RoomMemberPublic[];
   confirmed_member_ids: string[];
   active_invites: number;
@@ -52,7 +59,9 @@ export interface CreatedRoomBundle {
   invite_fragment_token: string;
   invite_id_hex: string;
   invite_auth_token: string;
+  invite_version: number;
   invite_single_use: boolean;
+  invite_remaining_uses: number;
   invite_expires_at_ms: number;
   room_safety_fingerprint: string;
 }
@@ -61,15 +70,23 @@ export interface MintedInvite {
   invite_fragment_token: string;
   invite_id_hex: string;
   invite_auth_token: string;
+  version: number;
   single_use: boolean;
+  remaining_uses: number;
   expires_at_ms: number;
 }
 
 export interface PendingJoinBundle {
+  invite_version: number;
+  is_legacy_v40: boolean;
   room_id_hex: string;
   routing_token: string;
   invite_id_hex: string;
   invite_auth_token: string;
+  host_member_id?: string | null;
+  host_dsa_key_fingerprint?: string | null;
+  single_use: boolean;
+  remaining_uses: number;
   member_id: string;
   display_name: string;
   expires_at_ms: number;
@@ -77,12 +94,32 @@ export interface PendingJoinBundle {
 }
 
 export interface DecodedInvitePublic {
+  version: number;
+  is_legacy_v40: boolean;
   room_id_hex: string;
   routing_token: string;
   invite_id_hex: string;
   invite_auth_token: string;
+  host_member_id?: string | null;
+  host_dsa_key_fingerprint?: string | null;
   single_use: boolean;
+  remaining_uses: number;
+  issued_at_ms: number;
   expires_at_ms: number;
+}
+
+export interface ClientAttestChallenge {
+  version: number;
+  random_128_bit_nonce: string;
+  issued_at_ms: number;
+}
+
+export interface EpochConfirmOutcome {
+  status: 'confirmed' | 'duplicate' | 'lagging_peer' | 'ahead_peer';
+  sender_member_id?: string;
+  epoch?: number;
+  peer_epoch?: number;
+  local_epoch?: number;
 }
 
 export interface RoomAttachment {
@@ -204,6 +241,10 @@ export interface RelayAttestationQuote {
   ephemeral_kem_pub_b64: string;
   attestation_dsa_pub_b64: string;
   challenge_nonce: string;
+  conn_id?: string;
+  relay_protocol_version?: number;
+  relay_instance_id?: string;
+  challenge_timestamp_ms?: number;
   issued_at_ms: number;
   expires_at_ms: number;
   sev_snp_report_b64?: string;
@@ -262,6 +303,30 @@ export function getProtocolInfo(): ProtocolInfo {
 
 export function inspectInviteToken(raw: string): DecodedInvitePublic {
   return JSON.parse(inspect_invite_token_json(raw)) as DecodedInvitePublic;
+}
+
+export function createClientAttestChallengeWasm(nowMs = Date.now()): ClientAttestChallenge {
+  return JSON.parse(create_client_attest_challenge_json(nowMs)) as ClientAttestChallenge;
+}
+
+export function verifyRelayAttestationV41Wasm(
+  quote: RelayAttestationQuote,
+  challenge: ClientAttestChallenge,
+  expectedConnId: string,
+  expectedRelayInstanceId: string | null,
+  pinned: PinnedRelay | null,
+  nowMs = Date.now(),
+): AttestationVerification {
+  return JSON.parse(
+    verify_relay_attestation_v41_json(
+      JSON.stringify(quote),
+      JSON.stringify(challenge),
+      expectedConnId,
+      expectedRelayInstanceId ?? undefined,
+      pinned ? JSON.stringify(pinned) : undefined,
+      nowMs,
+    ),
+  ) as AttestationVerification;
 }
 
 export function verifyRelayAttestationWasm(

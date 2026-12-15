@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 
-use cocoon_core::attestation::{sign_relay_quote, RelayAttestationQuote};
-use cocoon_core::primitives::{sha384_hex, DsaKeypair, MlKemKeypair};
+use cocoon_core::attestation::{
+    sign_relay_quote, sign_relay_quote_v41, ClientAttestChallenge, RelayAttestationQuote,
+};
+use cocoon_core::primitives::{random_bytes, sha384_hex, DsaKeypair, MlKemKeypair};
 use cocoon_core::Result;
 
 const LINUX_TSM_PATHS: &[&str] = &[
@@ -11,6 +13,7 @@ const LINUX_TSM_PATHS: &[&str] = &[
 
 pub struct RelayEnclave {
     pub relay_id: String,
+    pub relay_instance_id: String,
     pub claimed_mode: String,
     pub platform: String,
     pub code_measurement_sha384: String,
@@ -24,6 +27,7 @@ impl RelayEnclave {
         let dsa = DsaKeypair::generate()?;
         let kem = MlKemKeypair::generate()?;
         let relay_id = sha384_hex(dsa.public_key())[..24].to_string();
+        let relay_instance_id = hex::encode(random_bytes::<16>()?);
         let code_measurement_sha384 = measure_running_binary();
 
         let (claimed_mode, platform, sev_snp_report) = match load_hardware_report(custom_report_path) {
@@ -41,6 +45,7 @@ impl RelayEnclave {
 
         Ok(Self {
             relay_id,
+            relay_instance_id,
             claimed_mode,
             platform,
             code_measurement_sha384,
@@ -58,6 +63,27 @@ impl RelayEnclave {
             &self.platform,
             &self.code_measurement_sha384,
             challenge_nonce,
+            self.sev_snp_report.as_deref(),
+            now_ms,
+            120_000,
+        )
+    }
+
+    pub fn issue_quote_v41(
+        &self,
+        challenge: &ClientAttestChallenge,
+        conn_id: &str,
+        now_ms: u64,
+    ) -> Result<RelayAttestationQuote> {
+        sign_relay_quote_v41(
+            &self.dsa,
+            self.kem.public_key(),
+            &self.claimed_mode,
+            &self.platform,
+            &self.code_measurement_sha384,
+            challenge,
+            conn_id,
+            &self.relay_instance_id,
             self.sev_snp_report.as_deref(),
             now_ms,
             120_000,

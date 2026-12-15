@@ -15,24 +15,31 @@ use cocoon_core::archive::{
     open_archive, ArchivePayload, EncryptedArchive,
 };
 use cocoon_core::attestation::{
-    verify_relay_attestation, PinnedRelay, RelayAttestationQuote,
+    verify_relay_attestation, verify_relay_attestation_v41, ClientAttestChallenge, PinnedRelay,
+    RelayAttestationQuote,
 };
 use cocoon_core::identity::SignedKeyPackage;
 use cocoon_core::room::{
     CommitAction, InviteCapability, PendingRoomJoin, RoomAppPayload, RoomMessageEnvelope,
-    RoomSession, SealedInviteBlob, SealedRoomCommit,
+    RoomSession, SealedEpochConfirmV41, SealedInviteBlob, SealedRoomCommit,
 };
 use cocoon_core::transfer::{
     sanitize_filename, EncryptedFileChunk, FileTransferReceiver, FileTransferSender,
     DEFAULT_DROP_CHUNK_BYTES, MAX_CONCURRENT_TRANSFERS,
 };
-use cocoon_core::{PROTOCOL_VERSION, SUITE_ID};
+use cocoon_core::{CocoonError, PROTOCOL_VERSION, PROTOCOL_VERSION_V41, SUITE_ID};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
 
+fn to_cocoon_js_err(err: CocoonError) -> JsValue {
+    JsError::new(&err.to_wire_json()).into()
+}
+
 fn to_js_err(err: impl core::fmt::Display) -> JsValue {
-    JsError::new(&err.to_string()).into()
+    let msg = err.to_string();
+    let wrapped = CocoonError::MalformedInput(msg);
+    JsError::new(&wrapped.to_wire_json()).into()
 }
 
 fn to_json<T: Serialize>(val: &T) -> Result<String, JsValue> {
@@ -42,6 +49,7 @@ fn to_json<T: Serialize>(val: &T) -> Result<String, JsValue> {
 #[derive(Serialize)]
 struct ProtocolInfo {
     version: u16,
+    legacy_version: u16,
     suite_id: &'static str,
     engine: &'static str,
     primitives: [&'static str; 5],
@@ -50,7 +58,8 @@ struct ProtocolInfo {
 #[wasm_bindgen]
 pub fn protocol_info_json() -> Result<String, JsValue> {
     to_json(&ProtocolInfo {
-        version: PROTOCOL_VERSION,
+        version: PROTOCOL_VERSION_V41,
+        legacy_version: PROTOCOL_VERSION,
         suite_id: SUITE_ID,
         engine: "Rust/WebAssembly (zero-JS-secret linear memory)",
         primitives: [
@@ -65,25 +74,74 @@ pub fn protocol_info_json() -> Result<String, JsValue> {
 
 #[derive(Serialize)]
 struct DecodedInvitePublic {
+    version: u8,
+    is_legacy_v40: bool,
     room_id_hex: String,
     routing_token: String,
     invite_id_hex: String,
     invite_auth_token: String,
+    host_member_id: Option<String>,
+    host_dsa_key_fingerprint: Option<String>,
     single_use: bool,
+    remaining_uses: u8,
+    issued_at_ms: u64,
     expires_at_ms: u64,
 }
 
 #[wasm_bindgen]
 pub fn inspect_invite_token_json(raw_input: &str) -> Result<String, JsValue> {
-    let cap = InviteCapability::decode_fragment_token(raw_input).map_err(to_js_err)?;
+    let cap = InviteCapability::decode_fragment_token(raw_input).map_err(to_cocoon_js_err)?;
     to_json(&DecodedInvitePublic {
+        version: cap.version,
+        is_legacy_v40: cap.is_legacy_v40(),
         room_id_hex: cap.room_id_hex(),
         routing_token: cap.room_routing_token(),
         invite_id_hex: cap.invite_id_hex(),
         invite_auth_token: cap.invite_auth_token(),
+        host_member_id: cap.host_member_id_hex(),
+        host_dsa_key_fingerprint: cap.host_dsa_key_fingerprint_hex(),
         single_use: cap.single_use,
+        remaining_uses: cap.remaining_uses,
+        issued_at_ms: cap.issued_at_ms,
         expires_at_ms: cap.expires_at_ms,
     })
+}
+
+#[wasm_bindgen]
+pub fn create_client_attest_challenge_json(now_ms: f64) -> Result<String, JsValue> {
+    let ch = ClientAttestChallenge::generate(now_ms.max(0.0) as u64).map_err(to_cocoon_js_err)?;
+    to_json(&ch)
+}
+
+#[wasm_bindgen]
+pub fn verify_relay_attestation_v41_json(
+    quote_json: &str,
+    challenge_json: &str,
+    expected_conn_id: &str,
+    expected_relay_instance_id: Option<String>,
+    pinned_json: Option<String>,
+    now_ms: f64,
+) -> Result<String, JsValue> {
+    let quote: RelayAttestationQuote = serde_json::from_str(quote_json).map_err(to_js_err)?;
+    let challenge: ClientAttestChallenge =
+        serde_json::from_str(challenge_json).map_err(to_js_err)?;
+    let pinned: Option<PinnedRelay> = match pinned_json {
+        Some(ref s) if !s.trim().is_empty() => Some(serde_json::from_str(s).map_err(to_js_err)?),
+        _ => None,
+    };
+    let res = verify_relay_attestation_v41(
+        &quote,
+        &challenge,
+        expected_conn_id,
+        expected_relay_instance_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty()),
+        pinned.as_ref(),
+        None,
+        None,
+        now_ms.max(0.0) as u64,
+    );
+    to_json(&res)
 }
 
 #[wasm_bindgen]
@@ -119,7 +177,9 @@ struct CreatedRoomResult {
     invite_fragment_token: String,
     invite_id_hex: String,
     invite_auth_token: String,
+    invite_version: u8,
     invite_single_use: bool,
+    invite_remaining_uses: u8,
     invite_expires_at_ms: u64,
     room_safety_fingerprint: String,
 }
@@ -129,7 +189,9 @@ struct MintedInviteResult {
     invite_fragment_token: String,
     invite_id_hex: String,
     invite_auth_token: String,
+    version: u8,
     single_use: bool,
+    remaining_uses: u8,
     expires_at_ms: u64,
 }
 
@@ -165,7 +227,7 @@ impl WasmRoom {
             require_approval,
             now_ms.max(0.0) as u64,
         )
-        .map_err(to_js_err)?;
+        .map_err(to_cocoon_js_err)?;
 
         let invite_fragment = invite.encode_fragment_token();
         let invite_auth = invite.invite_auth_token();
@@ -178,7 +240,7 @@ impl WasmRoom {
         })
     }
 
-    /// Returns creation metadata (initial invite capability token, auth token, snapshot).
+    /// Returns creation metadata (initial host-bound single-use invite token, auth token, snapshot).
     pub fn take_creation_bundle_json(&mut self) -> Result<String, JsValue> {
         let snap = self.inner.snapshot();
         let frag = self
@@ -186,19 +248,15 @@ impl WasmRoom {
             .take()
             .ok_or_else(|| to_js_err("creation bundle already taken or joined room"))?;
         let auth = self.initial_invite_auth.take().unwrap_or_default();
-        let invite_id_hex = if !frag.is_empty() {
-            InviteCapability::decode_fragment_token(&frag)
-                .map(|c| c.invite_id_hex())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let decoded = InviteCapability::decode_fragment_token(&frag).ok();
         to_json(&CreatedRoomResult {
             room_safety_fingerprint: self.inner.room_safety_fingerprint(),
-            invite_expires_at_ms: snap.expires_at_ms,
-            invite_single_use: false,
+            invite_expires_at_ms: decoded.as_ref().map(|c| c.expires_at_ms).unwrap_or(snap.expires_at_ms),
+            invite_version: decoded.as_ref().map(|c| c.version).unwrap_or(41),
+            invite_single_use: decoded.as_ref().map(|c| c.single_use).unwrap_or(true),
+            invite_remaining_uses: decoded.as_ref().map(|c| c.remaining_uses).unwrap_or(1),
             invite_fragment_token: frag,
-            invite_id_hex,
+            invite_id_hex: decoded.as_ref().map(|c| c.invite_id_hex()).unwrap_or_default(),
             invite_auth_token: auth,
             snapshot: snap,
         })
@@ -221,7 +279,7 @@ impl WasmRoom {
     }
 
     pub fn safety_number_with_json(&self, peer_member_id: &str) -> Result<String, JsValue> {
-        let sn = self.inner.safety_number_with(peer_member_id).map_err(to_js_err)?;
+        let sn = self.inner.safety_number_with(peer_member_id).map_err(to_cocoon_js_err)?;
         to_json(&sn)
     }
 
@@ -231,21 +289,43 @@ impl WasmRoom {
         invite_ttl_ms: f64,
         now_ms: f64,
     ) -> Result<String, JsValue> {
+        let max_uses = if single_use { 1 } else { 16 };
+        self.mint_invite_with_uses_json(single_use, max_uses, invite_ttl_ms, now_ms)
+    }
+
+    pub fn mint_invite_with_uses_json(
+        &mut self,
+        single_use: bool,
+        max_uses: u8,
+        invite_ttl_ms: f64,
+        now_ms: f64,
+    ) -> Result<String, JsValue> {
         let cap = self
             .inner
-            .create_invite(
+            .create_invite_with_uses(
                 single_use,
+                max_uses,
                 invite_ttl_ms.max(60_000.0) as u64,
                 now_ms.max(0.0) as u64,
             )
-            .map_err(to_js_err)?;
+            .map_err(to_cocoon_js_err)?;
         to_json(&MintedInviteResult {
             invite_fragment_token: cap.encode_fragment_token(),
             invite_id_hex: cap.invite_id_hex(),
             invite_auth_token: cap.invite_auth_token(),
+            version: cap.version,
             single_use: cap.single_use,
+            remaining_uses: cap.remaining_uses,
             expires_at_ms: cap.expires_at_ms,
         })
+    }
+
+    pub fn revoke_invite(&mut self, invite_id_hex: &str) -> bool {
+        self.inner.revoke_invite(invite_id_hex)
+    }
+
+    pub fn revoke_all_invites(&mut self) {
+        self.inner.revoke_all_invites();
     }
 
     /// Host unwraps an encrypted `SealedInviteBlob` join request into a verified `SignedKeyPackage` JSON.
@@ -254,7 +334,7 @@ impl WasmRoom {
         let pkg = self
             .inner
             .unwrap_join_request(&blob, now_ms.max(0.0) as u64)
-            .map_err(to_js_err)?;
+            .map_err(to_cocoon_js_err)?;
         to_json(&pkg)
     }
 
@@ -269,7 +349,7 @@ impl WasmRoom {
         let commit = self
             .inner
             .add_member(&pkg, invite_id_hex.as_deref(), now_ms.max(0.0) as u64)
-            .map_err(to_js_err)?;
+            .map_err(to_cocoon_js_err)?;
         to_json(&commit)
     }
 
@@ -278,7 +358,7 @@ impl WasmRoom {
         let commit = self
             .inner
             .remove_member(member_id, now_ms.max(0.0) as u64)
-            .map_err(to_js_err)?;
+            .map_err(to_cocoon_js_err)?;
         self.wipe_transfers();
         to_json(&commit)
     }
@@ -288,7 +368,7 @@ impl WasmRoom {
         let commit = self
             .inner
             .rekey_room(now_ms.max(0.0) as u64)
-            .map_err(to_js_err)?;
+            .map_err(to_cocoon_js_err)?;
         to_json(&commit)
     }
 
@@ -298,18 +378,49 @@ impl WasmRoom {
         let env = self
             .inner
             .rotate_local_prekey(now_ms.max(0.0) as u64)
-            .map_err(to_js_err)?;
+            .map_err(to_cocoon_js_err)?;
         to_json(&env)
     }
 
-    /// Creates a sealed-sender, ML-DSA-87 signed `EpochConfirm` envelope attesting our current
-    /// epoch transcript hash and room safety fingerprint.
+    /// Creates a legacy v4.0 epoch-keyed `EpochConfirm` envelope.
     pub fn create_epoch_confirm_json(&mut self, now_ms: f64) -> Result<String, JsValue> {
         let env = self
             .inner
             .create_epoch_confirm(now_ms.max(0.0) as u64)
-            .map_err(to_js_err)?;
+            .map_err(to_cocoon_js_err)?;
         to_json(&env)
+    }
+
+    /// Creates a v4.1 fork-readable, ML-DSA-87 authenticated `SealedEpochConfirmV41` JSON.
+    pub fn create_epoch_confirm_v41_json(&mut self, now_ms: f64) -> Result<String, JsValue> {
+        let confirm = self
+            .inner
+            .create_epoch_confirm_v41(now_ms.max(0.0) as u64)
+            .map_err(to_cocoon_js_err)?;
+        to_json(&confirm)
+    }
+
+    /// Processes an incoming `SealedEpochConfirmV41` JSON in normative 6-step order.
+    /// Locks and wipes all room & transfer secrets on `ROOM_FORK`.
+    pub fn apply_epoch_confirm_v41_json(
+        &mut self,
+        confirm_json: &str,
+        now_ms: f64,
+    ) -> Result<String, JsValue> {
+        let confirm: SealedEpochConfirmV41 =
+            serde_json::from_str(confirm_json).map_err(to_js_err)?;
+        match self
+            .inner
+            .apply_epoch_confirm_v41(&confirm, now_ms.max(0.0) as u64)
+        {
+            Ok(outcome) => to_json(&outcome),
+            Err(err) => {
+                if self.inner.snapshot().terminated || self.inner.is_locked_for_fork() {
+                    self.wipe_transfers();
+                }
+                Err(to_cocoon_js_err(err))
+            }
+        }
     }
 
     /// Host explicitly terminates the room, wipes all secrets, and returns sealed termination commit JSON.
@@ -317,13 +428,13 @@ impl WasmRoom {
         let commit = self
             .inner
             .terminate_room(now_ms.max(0.0) as u64)
-            .map_err(to_js_err)?;
+            .map_err(to_cocoon_js_err)?;
         self.wipe_transfers();
         to_json(&commit)
     }
 
     /// Decrypts and applies an incoming `SealedRoomCommit` JSON and returns the updated `RoomSnapshot` JSON.
-    /// Automatically wipes active file transfer keys on any membership removal, leave, or termination.
+    /// Automatically wipes active file transfer keys on any membership removal, leave, fork, or termination.
     pub fn apply_commit_json(&mut self, commit_json: &str, now_ms: f64) -> Result<String, JsValue> {
         let sealed: SealedRoomCommit = serde_json::from_str(commit_json).map_err(to_js_err)?;
         match self.inner.apply_commit(&sealed, now_ms.max(0.0) as u64) {
@@ -339,10 +450,10 @@ impl WasmRoom {
                 self.snapshot_json()
             }
             Err(err) => {
-                if self.inner.snapshot().terminated {
+                if self.inner.snapshot().terminated || self.inner.is_locked_for_fork() {
                     self.wipe_transfers();
                 }
-                Err(to_js_err(err))
+                Err(to_cocoon_js_err(err))
             }
         }
     }
@@ -353,18 +464,22 @@ impl WasmRoom {
         let env = self
             .inner
             .encrypt_message(&payload, now_ms.max(0.0) as u64)
-            .map_err(to_js_err)?;
+            .map_err(to_cocoon_js_err)?;
         to_json(&env)
     }
 
     /// Decrypts a `RoomMessageEnvelope` JSON into a `RoomAppPayload` JSON (after ML-DSA-87 verification).
     pub fn decrypt_envelope_json(&mut self, envelope_json: &str, now_ms: f64) -> Result<String, JsValue> {
         let env: RoomMessageEnvelope = serde_json::from_str(envelope_json).map_err(to_js_err)?;
-        let payload = self
-            .inner
-            .decrypt_message(&env, now_ms.max(0.0) as u64)
-            .map_err(to_js_err)?;
-        to_json(&payload)
+        match self.inner.decrypt_message(&env, now_ms.max(0.0) as u64) {
+            Ok(payload) => to_json(&payload),
+            Err(err) => {
+                if self.inner.snapshot().terminated || self.inner.is_locked_for_fork() {
+                    self.wipe_transfers();
+                }
+                Err(to_cocoon_js_err(err))
+            }
+        }
     }
 
     /// Decrypts a `RoomMessageEnvelope` JSON and returns `{ sender_member_id, seq, epoch, payload }`
@@ -375,11 +490,15 @@ impl WasmRoom {
         now_ms: f64,
     ) -> Result<String, JsValue> {
         let env: RoomMessageEnvelope = serde_json::from_str(envelope_json).map_err(to_js_err)?;
-        let verified = self
-            .inner
-            .decrypt_message_verified(&env, now_ms.max(0.0) as u64)
-            .map_err(to_js_err)?;
-        to_json(&verified)
+        match self.inner.decrypt_message_verified(&env, now_ms.max(0.0) as u64) {
+            Ok(verified) => to_json(&verified),
+            Err(err) => {
+                if self.inner.snapshot().terminated || self.inner.is_locked_for_fork() {
+                    self.wipe_transfers();
+                }
+                Err(to_cocoon_js_err(err))
+            }
+        }
     }
 
     /// Changes local display name without altering cryptographic identity; returns encrypted Rename envelope.
@@ -387,7 +506,7 @@ impl WasmRoom {
         let env = self
             .inner
             .set_local_display_name(name, now_ms.max(0.0) as u64)
-            .map_err(to_js_err)?;
+            .map_err(to_cocoon_js_err)?;
         to_json(&env)
     }
 
@@ -418,7 +537,7 @@ impl WasmRoom {
             total_bytes.max(0.0) as u64,
             req_chunk,
         )
-        .map_err(to_js_err)?;
+        .map_err(to_cocoon_js_err)?;
 
         let offer_payload = RoomAppPayload::FileOffer {
             transfer_id: sender.transfer_id.clone(),
@@ -431,7 +550,7 @@ impl WasmRoom {
         let env = self
             .inner
             .encrypt_message(&offer_payload, now_ms.max(0.0) as u64)
-            .map_err(to_js_err)?;
+            .map_err(to_cocoon_js_err)?;
 
         #[derive(Serialize)]
         struct OfferOut {
@@ -467,7 +586,7 @@ impl WasmRoom {
                 .senders
                 .get(transfer_id)
                 .ok_or_else(|| to_js_err("unknown outbound transfer"))?;
-            *sender.transfer_key().map_err(to_js_err)?
+            *sender.transfer_key().map_err(to_cocoon_js_err)?
         });
         let grant_payload = self
             .inner
@@ -477,11 +596,11 @@ impl WasmRoom {
                 &key_copy,
                 now_ms.max(0.0) as u64,
             )
-            .map_err(to_js_err)?;
+            .map_err(to_cocoon_js_err)?;
         let env = self
             .inner
             .encrypt_message(&grant_payload, now_ms.max(0.0) as u64)
-            .map_err(to_js_err)?;
+            .map_err(to_cocoon_js_err)?;
         to_json(&env)
     }
 
@@ -494,10 +613,10 @@ impl WasmRoom {
         let sender = self
             .senders
             .get_mut(transfer_id)
-            .ok_or_else(|| to_js_err("unknown outbound transfer"))?;
+            .ok_or_else(|| to_cocoon_js_err(CocoonError::TransferExpired("unknown or closed outbound transfer".into())))?;
         let chunk = sender
             .encrypt_next_chunk(chunk_index.max(0.0) as u64, plaintext)
-            .map_err(to_js_err)?;
+            .map_err(to_cocoon_js_err)?;
         to_json(&chunk)
     }
 
@@ -505,10 +624,10 @@ impl WasmRoom {
         let mut sender = self
             .senders
             .remove(transfer_id)
-            .ok_or_else(|| to_js_err("unknown outbound transfer"))?;
+            .ok_or_else(|| to_cocoon_js_err(CocoonError::TransferExpired("unknown or closed outbound transfer".into())))?;
         let total_bytes = sender.total_bytes;
         let total_chunks = sender.total_chunks;
-        let sha384_hex = sender.finish_digest_hex().map_err(to_js_err)?;
+        let sha384_hex = sender.finish_digest_hex().map_err(to_cocoon_js_err)?;
         let complete_payload = RoomAppPayload::FileComplete {
             transfer_id: transfer_id.to_string(),
             total_bytes,
@@ -518,7 +637,7 @@ impl WasmRoom {
         let env = self
             .inner
             .encrypt_message(&complete_payload, now_ms.max(0.0) as u64)
-            .map_err(to_js_err)?;
+            .map_err(to_cocoon_js_err)?;
         #[derive(Serialize)]
         struct CompleteOut {
             sha384_hex: String,
@@ -548,7 +667,7 @@ impl WasmRoom {
         let (transfer_id, transfer_key) = self
             .inner
             .unwrap_transfer_key(&payload, verified_sender_member_id, now_ms.max(0.0) as u64)
-            .map_err(to_js_err)?;
+            .map_err(to_cocoon_js_err)?;
         let receiver = FileTransferReceiver::new(
             transfer_id.clone(),
             *self.inner.room_id(),
@@ -560,7 +679,7 @@ impl WasmRoom {
             total_chunks.max(0.0) as u64,
             *transfer_key,
         )
-        .map_err(to_js_err)?;
+        .map_err(to_cocoon_js_err)?;
         self.receivers.insert(transfer_id.clone(), receiver);
         Ok(transfer_id)
     }
@@ -570,8 +689,8 @@ impl WasmRoom {
         let receiver = self
             .receivers
             .get_mut(&chunk.transfer_id)
-            .ok_or_else(|| to_js_err("unknown or unaccepted inbound transfer"))?;
-        receiver.decrypt_chunk(&chunk).map_err(to_js_err)
+            .ok_or_else(|| to_cocoon_js_err(CocoonError::TransferExpired("unknown or unaccepted inbound transfer".into())))?;
+        receiver.decrypt_chunk(&chunk).map_err(to_cocoon_js_err)
     }
 
     pub fn verify_file_complete(
@@ -582,10 +701,10 @@ impl WasmRoom {
         let mut receiver = self
             .receivers
             .remove(transfer_id)
-            .ok_or_else(|| to_js_err("unknown inbound transfer"))?;
+            .ok_or_else(|| to_cocoon_js_err(CocoonError::TransferExpired("unknown inbound transfer".into())))?;
         receiver
             .verify_completion(expected_sha384_hex)
-            .map_err(to_js_err)?;
+            .map_err(to_cocoon_js_err)?;
         Ok(true)
     }
 
@@ -605,6 +724,15 @@ impl WasmRoom {
         for (_, mut r) in self.receivers.drain() {
             r.cancel();
         }
+    }
+
+    pub fn secrets_wiped(&self) -> bool {
+        self.inner.secrets_wiped() && self.senders.is_empty() && self.receivers.is_empty()
+    }
+
+    pub fn lock_for_fork_and_wipe(&mut self) {
+        self.wipe_transfers();
+        self.inner.lock_for_fork_and_wipe();
     }
 
     pub fn check_expiration(&mut self, now_ms: f64) -> bool {
@@ -627,10 +755,16 @@ impl WasmRoom {
 
 #[derive(Serialize)]
 struct PendingJoinBundle {
+    invite_version: u8,
+    is_legacy_v40: bool,
     room_id_hex: String,
     routing_token: String,
     invite_id_hex: String,
     invite_auth_token: String,
+    host_member_id: Option<String>,
+    host_dsa_key_fingerprint: Option<String>,
+    single_use: bool,
+    remaining_uses: u8,
     member_id: String,
     display_name: String,
     expires_at_ms: u64,
@@ -651,19 +785,25 @@ impl WasmPendingJoin {
         display_name: Option<String>,
         now_ms: f64,
     ) -> Result<WasmPendingJoin, JsValue> {
-        let cap = InviteCapability::decode_fragment_token(raw_invite_input).map_err(to_js_err)?;
+        let cap = InviteCapability::decode_fragment_token(raw_invite_input).map_err(to_cocoon_js_err)?;
         let (pending, _pkg, sealed_join_blob) = RoomSession::prepare_join(
             &cap,
             display_name.as_deref().filter(|s| !s.trim().is_empty()),
             now_ms.max(0.0) as u64,
         )
-        .map_err(to_js_err)?;
+        .map_err(to_cocoon_js_err)?;
 
         let bundle = PendingJoinBundle {
+            invite_version: cap.version,
+            is_legacy_v40: cap.is_legacy_v40(),
             room_id_hex: cap.room_id_hex(),
             routing_token: cap.room_routing_token(),
             invite_id_hex: cap.invite_id_hex(),
             invite_auth_token: cap.invite_auth_token(),
+            host_member_id: cap.host_member_id_hex(),
+            host_dsa_key_fingerprint: cap.host_dsa_key_fingerprint_hex(),
+            single_use: cap.single_use,
+            remaining_uses: cap.remaining_uses,
             member_id: pending.identity.member_id().to_string(),
             display_name: pending.identity.display_name().to_string(),
             expires_at_ms: cap.expires_at_ms,
@@ -688,7 +828,9 @@ impl WasmPendingJoin {
         // Concurrent-join safety: do NOT consume PendingRoomJoin if this sealed commit targets
         // a different participant (no matching anonymous recipient tag).
         if !pending_ref.matches_commit(&sealed) {
-            return Err(to_js_err("sealed commit does not target this pending joiner"));
+            return Err(to_cocoon_js_err(CocoonError::Unauthorized(
+                "sealed commit does not target this pending joiner".into(),
+            )));
         }
         let pending = self
             .inner
@@ -696,7 +838,7 @@ impl WasmPendingJoin {
             .ok_or_else(|| to_js_err("pending join already consumed"))?;
         let session = pending
             .complete_join(&sealed, now_ms.max(0.0) as u64)
-            .map_err(to_js_err)?;
+            .map_err(to_cocoon_js_err)?;
         Ok(WasmRoom {
             inner: session,
             initial_invite_fragment: None,
@@ -713,7 +855,7 @@ impl WasmPendingJoin {
 
 #[wasm_bindgen]
 pub fn generate_archive_recovery_secret() -> Result<String, JsValue> {
-    generate_recovery_secret().map_err(to_js_err)
+    generate_recovery_secret().map_err(to_cocoon_js_err)
 }
 
 #[wasm_bindgen]
@@ -722,7 +864,7 @@ pub fn export_archive_passphrase_json(
     passphrase: &str,
 ) -> Result<String, JsValue> {
     let payload: ArchivePayload = serde_json::from_str(payload_json).map_err(to_js_err)?;
-    let archive = export_archive_with_passphrase(&payload, passphrase).map_err(to_js_err)?;
+    let archive = export_archive_with_passphrase(&payload, passphrase).map_err(to_cocoon_js_err)?;
     to_json(&archive)
 }
 
@@ -733,13 +875,13 @@ pub fn export_archive_recovery_json(
 ) -> Result<String, JsValue> {
     let payload: ArchivePayload = serde_json::from_str(payload_json).map_err(to_js_err)?;
     let archive =
-        export_archive_with_recovery_secret(&payload, recovery_secret).map_err(to_js_err)?;
+        export_archive_with_recovery_secret(&payload, recovery_secret).map_err(to_cocoon_js_err)?;
     to_json(&archive)
 }
 
 #[wasm_bindgen]
 pub fn open_archive_json(archive_json: &str, secret: &str) -> Result<String, JsValue> {
     let archive: EncryptedArchive = serde_json::from_str(archive_json).map_err(to_js_err)?;
-    let payload = open_archive(&archive, secret).map_err(to_js_err)?;
+    let payload = open_archive(&archive, secret).map_err(to_cocoon_js_err)?;
     to_json(&payload)
 }

@@ -18,15 +18,16 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
-use cocoon_core::primitives::{b64_encode, random_bytes};
+use cocoon_core::attestation::ClientAttestChallenge;
+use cocoon_core::primitives::random_bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Mutex};
 
 use crate::enclave::RelayEnclave;
 use crate::state::{
-    now_ms, ClientFrame, RelayConfig, RelayMetrics, RelayState, ServerFrame, TokenBucket,
-    DEFAULT_CHUNK_RATE_BURST, DEFAULT_CHUNK_RATE_PER_SEC,
+    is_trusted_proxy_ip, normalize_ip, now_ms, ClientFrame, IpCidr, RelayConfig, RelayMetrics,
+    RelayState, ServerFrame, TokenBucket, DEFAULT_CHUNK_RATE_BURST, DEFAULT_CHUNK_RATE_PER_SEC,
 };
 
 pub const STRICT_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
@@ -206,8 +207,10 @@ fn apply_security_headers(headers: &mut HeaderMap, is_html: bool) {
 async fn health_handler(State(ctx): State<Arc<AppContext>>) -> Response {
     let body = serde_json::json!({
         "ok": true,
-        "version": cocoon_core::PROTOCOL_VERSION,
+        "version": cocoon_core::PROTOCOL_VERSION_V41,
+        "supported_versions": [cocoon_core::PROTOCOL_VERSION_V41, cocoon_core::PROTOCOL_VERSION],
         "relay_id": ctx.enclave.relay_id,
+        "relay_instance_id": ctx.enclave.relay_instance_id,
         "claimed_mode": ctx.enclave.claimed_mode,
         "serving_app": ctx.static_dir.is_some(),
         "loopback_only": ctx.loopback_only,
@@ -289,6 +292,64 @@ async fn ws_handler(
     handle_ws_upgrade(ws, addr, headers, ctx).await
 }
 
+/// Resolves the true client IP when behind a configured trusted reverse proxy.
+///
+/// Security invariants:
+/// - If `trusted_cidrs` is empty OR `peer_ip` is NOT inside `trusted_cidrs`, returns `peer_ip`
+///   directly and ignores ALL `X-Forwarded-For` / `X-Real-IP` headers (prevents spoofing).
+/// - When `peer_ip` IS a trusted proxy (e.g., loopback or Docker Caddy bridge), walks EVERY
+///   entry across ALL `X-Forwarded-For` headers RIGHT-TO-LEFT, skipping hops inside `trusted_cidrs`,
+///   and returns the first untrusted IP. Any malformed token stops the walk and falls back to `peer_ip`.
+/// - `X-Real-IP` is consulted ONLY if `peer_ip` is trusted AND no `X-Forwarded-For` header exists.
+pub fn resolve_client_ip(
+    peer_ip: std::net::IpAddr,
+    headers: &HeaderMap,
+    trusted_cidrs: &[IpCidr],
+) -> std::net::IpAddr {
+    let norm_peer = normalize_ip(peer_ip);
+    if trusted_cidrs.is_empty() || !is_trusted_proxy_ip(norm_peer, trusted_cidrs) {
+        return norm_peer;
+    }
+
+    let mut xff_entries: Vec<&str> = Vec::new();
+    for val in headers.get_all("x-forwarded-for") {
+        let Ok(s) = val.to_str() else {
+            return norm_peer;
+        };
+        for part in s.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                xff_entries.push(trimmed);
+            }
+        }
+    }
+
+    if !xff_entries.is_empty() {
+        for raw in xff_entries.into_iter().rev() {
+            let Ok(parsed) = raw.parse::<std::net::IpAddr>() else {
+                // Fail closed on injected garbage in X-Forwarded-For
+                return norm_peer;
+            };
+            let norm = normalize_ip(parsed);
+            if !is_trusted_proxy_ip(norm, trusted_cidrs) {
+                return norm;
+            }
+        }
+        return norm_peer;
+    }
+
+    // Fallback to X-Real-IP strictly when peer is a trusted proxy and no X-Forwarded-For exists
+    if let Some(real_ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
+    {
+        return normalize_ip(real_ip);
+    }
+
+    norm_peer
+}
+
 async fn handle_ws_upgrade(
     ws: WebSocketUpgrade,
     addr: SocketAddr,
@@ -316,20 +377,8 @@ async fn handle_ws_upgrade(
                 }
             }
         }
-        let resolved_ip = if guard.config.trust_loopback_proxy && addr.ip().is_loopback() {
-            // Only trust the rightmost entry of the last X-Forwarded-For header appended by
-            // the loopback reverse proxy; never trust client-spoofable X-Real-IP or earlier headers.
-            headers
-                .get_all("x-forwarded-for")
-                .iter()
-                .last()
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.rsplit(',').next())
-                .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
-                .unwrap_or_else(|| addr.ip())
-        } else {
-            addr.ip()
-        };
+        let trusted_cidrs = guard.config.effective_trusted_proxy_cidrs();
+        let resolved_ip = resolve_client_ip(addr.ip(), &headers, &trusted_cidrs);
         (guard.config.max_frame_bytes, resolved_ip)
     };
 
@@ -350,7 +399,7 @@ async fn handle_socket(socket: WebSocket, client_ip: std::net::IpAddr, ctx: Arc<
         chunk: chunk_tx,
     };
     let (ping_tx, mut ping_rx) = mpsc::channel::<()>(4);
-    // Enforce global & per-IP connection caps BEFORE expensive ML-DSA-87 attestation signing
+    // Enforce global & per-IP connection caps BEFORE any attestation signing (C-12)
     let (rate_per_sec, rate_burst, max_frame_bytes, idle_timeout_ms) = {
         let mut guard = ctx.state.lock().await;
         if let Err((code, msg)) = guard.try_register_conn(conn_id.clone(), client_ip, tx.clone()) {
@@ -371,21 +420,112 @@ async fn handle_socket(socket: WebSocket, client_ip: std::net::IpAddr, ctx: Arc<
         )
     };
 
-    let Ok(nonce_bytes) = random_bytes::<32>() else {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    // v4.1 Client-Challenge Relay Attestation (C-10):
+    // 1. Send `ChallengeReady` advertising `conn_id`, `relay_protocol_version`, `relay_instance_id`.
+    // 2. Require a fresh, single-use 128-bit `AttestChallenge` from the client before signing.
+    // 3. Sign quote committing to `(client_nonce, conn_id, relay_protocol_version, relay_instance_id,
+    //    relay_public_identity, challenge_timestamp_ms)` and reply with `Hello`.
+    let ready_json = serde_json::to_string(&ServerFrame::ChallengeReady {
+        conn_id: conn_id.clone(),
+        relay_protocol_version: cocoon_core::PROTOCOL_VERSION_V41,
+        relay_instance_id: ctx.enclave.relay_instance_id.clone(),
+        supported_versions: vec![
+            cocoon_core::PROTOCOL_VERSION_V41,
+            cocoon_core::PROTOCOL_VERSION,
+        ],
+    })
+    .unwrap_or_default();
+    if ws_tx.send(Message::Text(ready_json.into())).await.is_err() {
         ctx.state.lock().await.unregister_conn(&conn_id);
         return;
-    };
-    let nonce = b64_encode(&nonce_bytes);
-    let Ok(attestation) = ctx.enclave.issue_quote(&nonce, now_ms()) else {
-        ctx.state.lock().await.unregister_conn(&conn_id);
-        return;
+    }
+
+    let attest_deadline = Duration::from_millis(idle_timeout_ms.clamp(300, 10_000));
+    let challenge = match tokio::time::timeout(attest_deadline, ws_rx.next()).await {
+        Ok(Some(Ok(Message::Text(text)))) => {
+            if text.len() > 2048 {
+                let err_json = serde_json::to_string(&ServerFrame::Err {
+                    code: "ATTESTATION_FAILED".into(),
+                    error: "attestation challenge frame too large".into(),
+                })
+                .unwrap_or_default();
+                let _ = ws_tx.send(Message::Text(err_json.into())).await;
+                ctx.state.lock().await.unregister_conn(&conn_id);
+                return;
+            }
+            match ClientFrame::parse_json(&text) {
+                Ok(ClientFrame::AttestChallenge {
+                    version,
+                    random_128_bit_nonce,
+                    issued_at_ms,
+                }) => ClientAttestChallenge {
+                    version,
+                    random_128_bit_nonce,
+                    issued_at_ms,
+                },
+                _ => {
+                    let err_json = serde_json::to_string(&ServerFrame::Err {
+                        code: "ATTESTATION_FAILED".into(),
+                        error: "client attest_challenge frame required before room operations".into(),
+                    })
+                    .unwrap_or_default();
+                    let _ = ws_tx.send(Message::Text(err_json.into())).await;
+                    ctx.state.lock().await.unregister_conn(&conn_id);
+                    return;
+                }
+            }
+        }
+        _ => {
+            ctx.state.lock().await.unregister_conn(&conn_id);
+            return;
+        }
     };
 
-    let (mut ws_tx, mut ws_rx) = socket.split();
+    let attest_now = now_ms();
+    if let Err(err) = challenge.validate(attest_now) {
+        let err_json = serde_json::to_string(&ServerFrame::Err {
+            code: err.code().into(),
+            error: err.to_string(),
+        })
+        .unwrap_or_default();
+        let _ = ws_tx.send(Message::Text(err_json.into())).await;
+        ctx.state.lock().await.unregister_conn(&conn_id);
+        return;
+    }
+    {
+        let mut guard = ctx.state.lock().await;
+        if let Err((code, msg)) =
+            guard.consume_attest_challenge(&challenge.random_128_bit_nonce, attest_now)
+        {
+            guard.metrics.rejected_frames += 1;
+            let err_json = serde_json::to_string(&ServerFrame::Err {
+                code: code.to_string(),
+                error: msg.to_string(),
+            })
+            .unwrap_or_default();
+            drop(guard);
+            let _ = ws_tx.send(Message::Text(err_json.into())).await;
+            ctx.state.lock().await.unregister_conn(&conn_id);
+            return;
+        }
+    }
+
+    let Ok(attestation) = ctx.enclave.issue_quote_v41(&challenge, &conn_id, attest_now) else {
+        let err_json = serde_json::to_string(&ServerFrame::Err {
+            code: "ATTESTATION_FAILED".into(),
+            error: "relay failed to sign client attestation quote".into(),
+        })
+        .unwrap_or_default();
+        let _ = ws_tx.send(Message::Text(err_json.into())).await;
+        ctx.state.lock().await.unregister_conn(&conn_id);
+        return;
+    };
 
     let hello_json = serde_json::to_string(&ServerFrame::Hello {
         conn_id: conn_id.clone(),
-        nonce,
+        nonce: challenge.random_128_bit_nonce,
         attestation,
     })
     .unwrap_or_default();

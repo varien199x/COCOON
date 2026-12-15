@@ -20,7 +20,7 @@ export class WasmPendingJoin {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
             const val2 = +now_ms;
-            const ptr0 = passStringToWasm0(commit_json, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const ptr0 = passStringToWasm0(commit_json, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
             const len0 = WASM_VECTOR_LEN;
             wasm.wasmpendingjoin_complete_join(retptr, this.__wbg_ptr, ptr0, len0, val2);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
@@ -50,7 +50,7 @@ export class WasmPendingJoin {
             return getStringFromWasm0(r0, r1);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred1_0, deferred1_1, 1);
+            wasm.__wbindgen_export4(deferred1_0, deferred1_1, 1);
         }
     }
     /**
@@ -64,13 +64,13 @@ export class WasmPendingJoin {
             const val3 = +now_ms;
             let ptr0, len0, ptr1, len1;
             try {
-                ptr0 = passStringToWasm0(raw_invite_input, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+                ptr0 = passStringToWasm0(raw_invite_input, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
                 len0 = WASM_VECTOR_LEN;
-                ptr1 = isLikeNone(display_name) ? 0 : passStringToWasm0(display_name, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+                ptr1 = isLikeNone(display_name) ? 0 : passStringToWasm0(display_name, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
                 len1 = WASM_VECTOR_LEN;
             } catch (e) {
-                if (ptr1) { wasm.__wbindgen_export5(ptr1, len1 * 1, 1); }
-                if (ptr0) { wasm.__wbindgen_export5(ptr0, len0 * 1, 1); }
+                if (ptr1) { wasm.__wbindgen_export4(ptr1, len1 * 1, 1); }
+                if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
                 throw e;
             }
             wasm.wasmpendingjoin_prepare(retptr, ptr0, len0, ptr1, len1, val3);
@@ -128,16 +128,16 @@ export class WasmRoom {
             const val7 = +now_ms;
             let ptr0, len0, ptr1, len1, ptr2, len2;
             try {
-                ptr0 = passStringToWasm0(grant_payload_json, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+                ptr0 = passStringToWasm0(grant_payload_json, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
                 len0 = WASM_VECTOR_LEN;
-                ptr1 = passStringToWasm0(verified_sender_member_id, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+                ptr1 = passStringToWasm0(verified_sender_member_id, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
                 len1 = WASM_VECTOR_LEN;
-                ptr2 = passStringToWasm0(file_name, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+                ptr2 = passStringToWasm0(file_name, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
                 len2 = WASM_VECTOR_LEN;
             } catch (e) {
-                if (ptr2) { wasm.__wbindgen_export5(ptr2, len2 * 1, 1); }
-                if (ptr1) { wasm.__wbindgen_export5(ptr1, len1 * 1, 1); }
-                if (ptr0) { wasm.__wbindgen_export5(ptr0, len0 * 1, 1); }
+                if (ptr2) { wasm.__wbindgen_export4(ptr2, len2 * 1, 1); }
+                if (ptr1) { wasm.__wbindgen_export4(ptr1, len1 * 1, 1); }
+                if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
                 throw e;
             }
             wasm.wasmroom_accept_file_key_grant(retptr, this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, val4, val5, val6, val7);
@@ -156,7 +156,7 @@ export class WasmRoom {
             return getStringFromWasm0(ptr8, len8);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred9_0, deferred9_1, 1);
+            wasm.__wbindgen_export4(deferred9_0, deferred9_1, 1);
         }
     }
     /**
@@ -174,13 +174,13 @@ export class WasmRoom {
             const val3 = +now_ms;
             let ptr0, len0, ptr1, len1;
             try {
-                ptr0 = passStringToWasm0(key_package_json, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+                ptr0 = passStringToWasm0(key_package_json, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
                 len0 = WASM_VECTOR_LEN;
-                ptr1 = isLikeNone(invite_id_hex) ? 0 : passStringToWasm0(invite_id_hex, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+                ptr1 = isLikeNone(invite_id_hex) ? 0 : passStringToWasm0(invite_id_hex, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
                 len1 = WASM_VECTOR_LEN;
             } catch (e) {
-                if (ptr1) { wasm.__wbindgen_export5(ptr1, len1 * 1, 1); }
-                if (ptr0) { wasm.__wbindgen_export5(ptr0, len0 * 1, 1); }
+                if (ptr1) { wasm.__wbindgen_export4(ptr1, len1 * 1, 1); }
+                if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
                 throw e;
             }
             wasm.wasmroom_admit_member_json(retptr, this.__wbg_ptr, ptr0, len0, ptr1, len1, val3);
@@ -199,12 +199,12 @@ export class WasmRoom {
             return getStringFromWasm0(ptr4, len4);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred5_0, deferred5_1, 1);
+            wasm.__wbindgen_export4(deferred5_0, deferred5_1, 1);
         }
     }
     /**
      * Decrypts and applies an incoming `SealedRoomCommit` JSON and returns the updated `RoomSnapshot` JSON.
-     * Automatically wipes active file transfer keys on any membership removal, leave, or termination.
+     * Automatically wipes active file transfer keys on any membership removal, leave, fork, or termination.
      * @param {string} commit_json
      * @param {number} now_ms
      * @returns {string}
@@ -215,7 +215,7 @@ export class WasmRoom {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
             const val2 = +now_ms;
-            const ptr0 = passStringToWasm0(commit_json, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const ptr0 = passStringToWasm0(commit_json, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
             const len0 = WASM_VECTOR_LEN;
             wasm.wasmroom_apply_commit_json(retptr, this.__wbg_ptr, ptr0, len0, val2);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
@@ -233,14 +233,48 @@ export class WasmRoom {
             return getStringFromWasm0(ptr3, len3);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred4_0, deferred4_1, 1);
+            wasm.__wbindgen_export4(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * Processes an incoming `SealedEpochConfirmV41` JSON in normative 6-step order.
+     * Locks and wipes all room & transfer secrets on `ROOM_FORK`.
+     * @param {string} confirm_json
+     * @param {number} now_ms
+     * @returns {string}
+     */
+    apply_epoch_confirm_v41_json(confirm_json, now_ms) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            const val2 = +now_ms;
+            const ptr0 = passStringToWasm0(confirm_json, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
+            const len0 = WASM_VECTOR_LEN;
+            wasm.wasmroom_apply_epoch_confirm_v41_json(retptr, this.__wbg_ptr, ptr0, len0, val2);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+            var ptr3 = r0;
+            var len3 = r1;
+            if (r3) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(r2);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export4(deferred4_0, deferred4_1, 1);
         }
     }
     /**
      * @param {string} transfer_id
      */
     cancel_file_transfer(transfer_id) {
-        const ptr0 = passStringToWasm0(transfer_id, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+        const ptr0 = passStringToWasm0(transfer_id, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
         const len0 = WASM_VECTOR_LEN;
         wasm.wasmroom_cancel_file_transfer(this.__wbg_ptr, ptr0, len0);
     }
@@ -268,13 +302,13 @@ export class WasmRoom {
             const val5 = +now_ms;
             let ptr0, len0, ptr1, len1;
             try {
-                ptr0 = passStringToWasm0(room_name, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+                ptr0 = passStringToWasm0(room_name, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
                 len0 = WASM_VECTOR_LEN;
-                ptr1 = isLikeNone(display_name) ? 0 : passStringToWasm0(display_name, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+                ptr1 = isLikeNone(display_name) ? 0 : passStringToWasm0(display_name, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
                 len1 = WASM_VECTOR_LEN;
             } catch (e) {
-                if (ptr1) { wasm.__wbindgen_export5(ptr1, len1 * 1, 1); }
-                if (ptr0) { wasm.__wbindgen_export5(ptr0, len0 * 1, 1); }
+                if (ptr1) { wasm.__wbindgen_export4(ptr1, len1 * 1, 1); }
+                if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
                 throw e;
             }
             wasm.wasmroom_create(retptr, ptr0, len0, ptr1, len1, val3, val4, val5);
@@ -292,8 +326,7 @@ export class WasmRoom {
         }
     }
     /**
-     * Creates a sealed-sender, ML-DSA-87 signed `EpochConfirm` envelope attesting our current
-     * epoch transcript hash and room safety fingerprint.
+     * Creates a legacy v4.0 epoch-keyed `EpochConfirm` envelope.
      * @param {number} now_ms
      * @returns {string}
      */
@@ -318,7 +351,36 @@ export class WasmRoom {
             return getStringFromWasm0(ptr1, len1);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred2_0, deferred2_1, 1);
+            wasm.__wbindgen_export4(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Creates a v4.1 fork-readable, ML-DSA-87 authenticated `SealedEpochConfirmV41` JSON.
+     * @param {number} now_ms
+     * @returns {string}
+     */
+    create_epoch_confirm_v41_json(now_ms) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            wasm.wasmroom_create_epoch_confirm_v41_json(retptr, this.__wbg_ptr, now_ms);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+            var ptr1 = r0;
+            var len1 = r1;
+            if (r3) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(r2);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export4(deferred2_0, deferred2_1, 1);
         }
     }
     /**
@@ -333,7 +395,7 @@ export class WasmRoom {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
             const val2 = +now_ms;
-            const ptr0 = passStringToWasm0(envelope_json, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const ptr0 = passStringToWasm0(envelope_json, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
             const len0 = WASM_VECTOR_LEN;
             wasm.wasmroom_decrypt_envelope_json(retptr, this.__wbg_ptr, ptr0, len0, val2);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
@@ -351,7 +413,7 @@ export class WasmRoom {
             return getStringFromWasm0(ptr3, len3);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred4_0, deferred4_1, 1);
+            wasm.__wbindgen_export4(deferred4_0, deferred4_1, 1);
         }
     }
     /**
@@ -367,7 +429,7 @@ export class WasmRoom {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
             const val2 = +now_ms;
-            const ptr0 = passStringToWasm0(envelope_json, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const ptr0 = passStringToWasm0(envelope_json, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
             const len0 = WASM_VECTOR_LEN;
             wasm.wasmroom_decrypt_envelope_verified_json(retptr, this.__wbg_ptr, ptr0, len0, val2);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
@@ -385,7 +447,7 @@ export class WasmRoom {
             return getStringFromWasm0(ptr3, len3);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred4_0, deferred4_1, 1);
+            wasm.__wbindgen_export4(deferred4_0, deferred4_1, 1);
         }
     }
     /**
@@ -395,7 +457,7 @@ export class WasmRoom {
     decrypt_file_chunk_bytes(chunk_json) {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
-            const ptr0 = passStringToWasm0(chunk_json, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const ptr0 = passStringToWasm0(chunk_json, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
             const len0 = WASM_VECTOR_LEN;
             wasm.wasmroom_decrypt_file_chunk_bytes(retptr, this.__wbg_ptr, ptr0, len0);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
@@ -406,7 +468,7 @@ export class WasmRoom {
                 throw takeFromExternrefTable0(r2);
             }
             var v2 = getArrayU8FromWasm0(r0, r1).slice();
-            wasm.__wbindgen_export5(r0, r1 * 1, 1);
+            wasm.__wbindgen_export4(r0, r1 * 1, 1);
             return v2;
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
@@ -426,13 +488,13 @@ export class WasmRoom {
             const val3 = +chunk_index;
             let ptr0, len0, ptr1, len1;
             try {
-                ptr0 = passStringToWasm0(transfer_id, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+                ptr0 = passStringToWasm0(transfer_id, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
                 len0 = WASM_VECTOR_LEN;
-                ptr1 = passArray8ToWasm0(plaintext, wasm.__wbindgen_export3);
+                ptr1 = passArray8ToWasm0(plaintext, wasm.__wbindgen_export5);
                 len1 = WASM_VECTOR_LEN;
             } catch (e) {
-                if (ptr1) { wasm.__wbindgen_export5(ptr1, len1 * 1, 1); }
-                if (ptr0) { wasm.__wbindgen_export5(ptr0, len0 * 1, 1); }
+                if (ptr1) { wasm.__wbindgen_export4(ptr1, len1 * 1, 1); }
+                if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
                 throw e;
             }
             wasm.wasmroom_encrypt_file_chunk_json(retptr, this.__wbg_ptr, ptr0, len0, val3, ptr1, len1);
@@ -451,7 +513,7 @@ export class WasmRoom {
             return getStringFromWasm0(ptr4, len4);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred5_0, deferred5_1, 1);
+            wasm.__wbindgen_export4(deferred5_0, deferred5_1, 1);
         }
     }
     /**
@@ -466,7 +528,7 @@ export class WasmRoom {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
             const val2 = +now_ms;
-            const ptr0 = passStringToWasm0(payload_json, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const ptr0 = passStringToWasm0(payload_json, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
             const len0 = WASM_VECTOR_LEN;
             wasm.wasmroom_encrypt_payload_json(retptr, this.__wbg_ptr, ptr0, len0, val2);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
@@ -484,7 +546,7 @@ export class WasmRoom {
             return getStringFromWasm0(ptr3, len3);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred4_0, deferred4_1, 1);
+            wasm.__wbindgen_export4(deferred4_0, deferred4_1, 1);
         }
     }
     /**
@@ -498,7 +560,7 @@ export class WasmRoom {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
             const val2 = +now_ms;
-            const ptr0 = passStringToWasm0(transfer_id, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const ptr0 = passStringToWasm0(transfer_id, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
             const len0 = WASM_VECTOR_LEN;
             wasm.wasmroom_finish_file_send_json(retptr, this.__wbg_ptr, ptr0, len0, val2);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
@@ -516,7 +578,7 @@ export class WasmRoom {
             return getStringFromWasm0(ptr3, len3);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred4_0, deferred4_1, 1);
+            wasm.__wbindgen_export4(deferred4_0, deferred4_1, 1);
         }
     }
     /**
@@ -533,13 +595,13 @@ export class WasmRoom {
             const val3 = +now_ms;
             let ptr0, len0, ptr1, len1;
             try {
-                ptr0 = passStringToWasm0(transfer_id, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+                ptr0 = passStringToWasm0(transfer_id, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
                 len0 = WASM_VECTOR_LEN;
-                ptr1 = passStringToWasm0(recipient_member_id, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+                ptr1 = passStringToWasm0(recipient_member_id, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
                 len1 = WASM_VECTOR_LEN;
             } catch (e) {
-                if (ptr1) { wasm.__wbindgen_export5(ptr1, len1 * 1, 1); }
-                if (ptr0) { wasm.__wbindgen_export5(ptr0, len0 * 1, 1); }
+                if (ptr1) { wasm.__wbindgen_export4(ptr1, len1 * 1, 1); }
+                if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
                 throw e;
             }
             wasm.wasmroom_grant_file_key_json(retptr, this.__wbg_ptr, ptr0, len0, ptr1, len1, val3);
@@ -558,7 +620,7 @@ export class WasmRoom {
             return getStringFromWasm0(ptr4, len4);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred5_0, deferred5_1, 1);
+            wasm.__wbindgen_export4(deferred5_0, deferred5_1, 1);
         }
     }
     leave_and_wipe() {
@@ -580,8 +642,11 @@ export class WasmRoom {
             return getStringFromWasm0(r0, r1);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred1_0, deferred1_1, 1);
+            wasm.__wbindgen_export4(deferred1_0, deferred1_1, 1);
         }
+    }
+    lock_for_fork_and_wipe() {
+        wasm.wasmroom_lock_for_fork_and_wipe(this.__wbg_ptr);
     }
     /**
      * @param {boolean} single_use
@@ -610,7 +675,38 @@ export class WasmRoom {
             return getStringFromWasm0(ptr1, len1);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred2_0, deferred2_1, 1);
+            wasm.__wbindgen_export4(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * @param {boolean} single_use
+     * @param {number} max_uses
+     * @param {number} invite_ttl_ms
+     * @param {number} now_ms
+     * @returns {string}
+     */
+    mint_invite_with_uses_json(single_use, max_uses, invite_ttl_ms, now_ms) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            wasm.wasmroom_mint_invite_with_uses_json(retptr, this.__wbg_ptr, single_use, max_uses, invite_ttl_ms, now_ms);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+            var ptr1 = r0;
+            var len1 = r1;
+            if (r3) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(r2);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export4(deferred2_0, deferred2_1, 1);
         }
     }
     /**
@@ -639,7 +735,7 @@ export class WasmRoom {
             return getStringFromWasm0(ptr1, len1);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred2_0, deferred2_1, 1);
+            wasm.__wbindgen_export4(deferred2_0, deferred2_1, 1);
         }
     }
     /**
@@ -654,7 +750,7 @@ export class WasmRoom {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
             const val2 = +now_ms;
-            const ptr0 = passStringToWasm0(member_id, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const ptr0 = passStringToWasm0(member_id, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
             const len0 = WASM_VECTOR_LEN;
             wasm.wasmroom_remove_member_json(retptr, this.__wbg_ptr, ptr0, len0, val2);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
@@ -672,8 +768,21 @@ export class WasmRoom {
             return getStringFromWasm0(ptr3, len3);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred4_0, deferred4_1, 1);
+            wasm.__wbindgen_export4(deferred4_0, deferred4_1, 1);
         }
+    }
+    revoke_all_invites() {
+        wasm.wasmroom_revoke_all_invites(this.__wbg_ptr);
+    }
+    /**
+     * @param {string} invite_id_hex
+     * @returns {boolean}
+     */
+    revoke_invite(invite_id_hex) {
+        const ptr0 = passStringToWasm0(invite_id_hex, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmroom_revoke_invite(this.__wbg_ptr, ptr0, len0);
+        return ret !== 0;
     }
     /**
      * @returns {string}
@@ -691,7 +800,7 @@ export class WasmRoom {
             return getStringFromWasm0(r0, r1);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred1_0, deferred1_1, 1);
+            wasm.__wbindgen_export4(deferred1_0, deferred1_1, 1);
         }
     }
     /**
@@ -721,7 +830,7 @@ export class WasmRoom {
             return getStringFromWasm0(ptr1, len1);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred2_0, deferred2_1, 1);
+            wasm.__wbindgen_export4(deferred2_0, deferred2_1, 1);
         }
     }
     /**
@@ -740,7 +849,7 @@ export class WasmRoom {
             return getStringFromWasm0(r0, r1);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred1_0, deferred1_1, 1);
+            wasm.__wbindgen_export4(deferred1_0, deferred1_1, 1);
         }
     }
     /**
@@ -752,7 +861,7 @@ export class WasmRoom {
         let deferred3_1;
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
-            const ptr0 = passStringToWasm0(peer_member_id, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const ptr0 = passStringToWasm0(peer_member_id, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
             const len0 = WASM_VECTOR_LEN;
             wasm.wasmroom_safety_number_with_json(retptr, this.__wbg_ptr, ptr0, len0);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
@@ -770,8 +879,15 @@ export class WasmRoom {
             return getStringFromWasm0(ptr2, len2);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred3_0, deferred3_1, 1);
+            wasm.__wbindgen_export4(deferred3_0, deferred3_1, 1);
         }
+    }
+    /**
+     * @returns {boolean}
+     */
+    secrets_wiped() {
+        const ret = wasm.wasmroom_secrets_wiped(this.__wbg_ptr);
+        return ret !== 0;
     }
     /**
      * Changes local display name without altering cryptographic identity; returns encrypted Rename envelope.
@@ -785,7 +901,7 @@ export class WasmRoom {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
             const val2 = +now_ms;
-            const ptr0 = passStringToWasm0(name, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const ptr0 = passStringToWasm0(name, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
             const len0 = WASM_VECTOR_LEN;
             wasm.wasmroom_set_display_name_json(retptr, this.__wbg_ptr, ptr0, len0, val2);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
@@ -803,7 +919,7 @@ export class WasmRoom {
             return getStringFromWasm0(ptr3, len3);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred4_0, deferred4_1, 1);
+            wasm.__wbindgen_export4(deferred4_0, deferred4_1, 1);
         }
     }
     /**
@@ -830,7 +946,7 @@ export class WasmRoom {
             return getStringFromWasm0(ptr1, len1);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred2_0, deferred2_1, 1);
+            wasm.__wbindgen_export4(deferred2_0, deferred2_1, 1);
         }
     }
     /**
@@ -851,13 +967,13 @@ export class WasmRoom {
             const val5 = +now_ms;
             let ptr0, len0, ptr1, len1;
             try {
-                ptr0 = passStringToWasm0(file_name, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+                ptr0 = passStringToWasm0(file_name, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
                 len0 = WASM_VECTOR_LEN;
-                ptr1 = passStringToWasm0(mime, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+                ptr1 = passStringToWasm0(mime, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
                 len1 = WASM_VECTOR_LEN;
             } catch (e) {
-                if (ptr1) { wasm.__wbindgen_export5(ptr1, len1 * 1, 1); }
-                if (ptr0) { wasm.__wbindgen_export5(ptr0, len0 * 1, 1); }
+                if (ptr1) { wasm.__wbindgen_export4(ptr1, len1 * 1, 1); }
+                if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
                 throw e;
             }
             wasm.wasmroom_start_file_offer_json(retptr, this.__wbg_ptr, ptr0, len0, ptr1, len1, val3, val4, val5);
@@ -876,11 +992,11 @@ export class WasmRoom {
             return getStringFromWasm0(ptr6, len6);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred7_0, deferred7_1, 1);
+            wasm.__wbindgen_export4(deferred7_0, deferred7_1, 1);
         }
     }
     /**
-     * Returns creation metadata (initial invite capability token, auth token, snapshot).
+     * Returns creation metadata (initial host-bound single-use invite token, auth token, snapshot).
      * @returns {string}
      */
     take_creation_bundle_json() {
@@ -904,7 +1020,7 @@ export class WasmRoom {
             return getStringFromWasm0(ptr1, len1);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred2_0, deferred2_1, 1);
+            wasm.__wbindgen_export4(deferred2_0, deferred2_1, 1);
         }
     }
     /**
@@ -933,7 +1049,7 @@ export class WasmRoom {
             return getStringFromWasm0(ptr1, len1);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred2_0, deferred2_1, 1);
+            wasm.__wbindgen_export4(deferred2_0, deferred2_1, 1);
         }
     }
     /**
@@ -948,7 +1064,7 @@ export class WasmRoom {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
             const val2 = +now_ms;
-            const ptr0 = passStringToWasm0(blob_json, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            const ptr0 = passStringToWasm0(blob_json, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
             const len0 = WASM_VECTOR_LEN;
             wasm.wasmroom_unwrap_join_request_json(retptr, this.__wbg_ptr, ptr0, len0, val2);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
@@ -966,7 +1082,7 @@ export class WasmRoom {
             return getStringFromWasm0(ptr3, len3);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
-            wasm.__wbindgen_export5(deferred4_0, deferred4_1, 1);
+            wasm.__wbindgen_export4(deferred4_0, deferred4_1, 1);
         }
     }
     /**
@@ -979,13 +1095,13 @@ export class WasmRoom {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
             let ptr0, len0, ptr1, len1;
             try {
-                ptr0 = passStringToWasm0(transfer_id, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+                ptr0 = passStringToWasm0(transfer_id, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
                 len0 = WASM_VECTOR_LEN;
-                ptr1 = passStringToWasm0(expected_sha384_hex, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+                ptr1 = passStringToWasm0(expected_sha384_hex, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
                 len1 = WASM_VECTOR_LEN;
             } catch (e) {
-                if (ptr1) { wasm.__wbindgen_export5(ptr1, len1 * 1, 1); }
-                if (ptr0) { wasm.__wbindgen_export5(ptr0, len0 * 1, 1); }
+                if (ptr1) { wasm.__wbindgen_export4(ptr1, len1 * 1, 1); }
+                if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
                 throw e;
             }
             wasm.wasmroom_verify_file_complete(retptr, this.__wbg_ptr, ptr0, len0, ptr1, len1);
@@ -1004,6 +1120,35 @@ export class WasmRoom {
 if (Symbol.dispose) WasmRoom.prototype[Symbol.dispose] = WasmRoom.prototype.free;
 
 /**
+ * @param {number} now_ms
+ * @returns {string}
+ */
+export function create_client_attest_challenge_json(now_ms) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+        wasm.create_client_attest_challenge_json(retptr, now_ms);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+        var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+        var ptr1 = r0;
+        var len1 = r1;
+        if (r3) {
+            ptr1 = 0; len1 = 0;
+            throw takeFromExternrefTable0(r2);
+        }
+        deferred2_0 = ptr1;
+        deferred2_1 = len1;
+        return getStringFromWasm0(ptr1, len1);
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+        wasm.__wbindgen_export4(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
  * @param {string} payload_json
  * @param {string} passphrase
  * @returns {string}
@@ -1015,13 +1160,13 @@ export function export_archive_passphrase_json(payload_json, passphrase) {
         const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
         let ptr0, len0, ptr1, len1;
         try {
-            ptr0 = passStringToWasm0(payload_json, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            ptr0 = passStringToWasm0(payload_json, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
             len0 = WASM_VECTOR_LEN;
-            ptr1 = passStringToWasm0(passphrase, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            ptr1 = passStringToWasm0(passphrase, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
             len1 = WASM_VECTOR_LEN;
         } catch (e) {
-            if (ptr1) { wasm.__wbindgen_export5(ptr1, len1 * 1, 1); }
-            if (ptr0) { wasm.__wbindgen_export5(ptr0, len0 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_export4(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
             throw e;
         }
         wasm.export_archive_passphrase_json(retptr, ptr0, len0, ptr1, len1);
@@ -1040,7 +1185,7 @@ export function export_archive_passphrase_json(payload_json, passphrase) {
         return getStringFromWasm0(ptr3, len3);
     } finally {
         wasm.__wbindgen_add_to_stack_pointer(16);
-        wasm.__wbindgen_export5(deferred4_0, deferred4_1, 1);
+        wasm.__wbindgen_export4(deferred4_0, deferred4_1, 1);
     }
 }
 
@@ -1056,13 +1201,13 @@ export function export_archive_recovery_json(payload_json, recovery_secret) {
         const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
         let ptr0, len0, ptr1, len1;
         try {
-            ptr0 = passStringToWasm0(payload_json, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            ptr0 = passStringToWasm0(payload_json, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
             len0 = WASM_VECTOR_LEN;
-            ptr1 = passStringToWasm0(recovery_secret, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            ptr1 = passStringToWasm0(recovery_secret, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
             len1 = WASM_VECTOR_LEN;
         } catch (e) {
-            if (ptr1) { wasm.__wbindgen_export5(ptr1, len1 * 1, 1); }
-            if (ptr0) { wasm.__wbindgen_export5(ptr0, len0 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_export4(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
             throw e;
         }
         wasm.export_archive_recovery_json(retptr, ptr0, len0, ptr1, len1);
@@ -1081,7 +1226,7 @@ export function export_archive_recovery_json(payload_json, recovery_secret) {
         return getStringFromWasm0(ptr3, len3);
     } finally {
         wasm.__wbindgen_add_to_stack_pointer(16);
-        wasm.__wbindgen_export5(deferred4_0, deferred4_1, 1);
+        wasm.__wbindgen_export4(deferred4_0, deferred4_1, 1);
     }
 }
 
@@ -1109,7 +1254,7 @@ export function generate_archive_recovery_secret() {
         return getStringFromWasm0(ptr1, len1);
     } finally {
         wasm.__wbindgen_add_to_stack_pointer(16);
-        wasm.__wbindgen_export5(deferred2_0, deferred2_1, 1);
+        wasm.__wbindgen_export4(deferred2_0, deferred2_1, 1);
     }
 }
 
@@ -1122,7 +1267,7 @@ export function inspect_invite_token_json(raw_input) {
     let deferred3_1;
     try {
         const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
-        const ptr0 = passStringToWasm0(raw_input, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+        const ptr0 = passStringToWasm0(raw_input, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
         const len0 = WASM_VECTOR_LEN;
         wasm.inspect_invite_token_json(retptr, ptr0, len0);
         var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
@@ -1140,7 +1285,7 @@ export function inspect_invite_token_json(raw_input) {
         return getStringFromWasm0(ptr2, len2);
     } finally {
         wasm.__wbindgen_add_to_stack_pointer(16);
-        wasm.__wbindgen_export5(deferred3_0, deferred3_1, 1);
+        wasm.__wbindgen_export4(deferred3_0, deferred3_1, 1);
     }
 }
 
@@ -1156,13 +1301,13 @@ export function open_archive_json(archive_json, secret) {
         const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
         let ptr0, len0, ptr1, len1;
         try {
-            ptr0 = passStringToWasm0(archive_json, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            ptr0 = passStringToWasm0(archive_json, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
             len0 = WASM_VECTOR_LEN;
-            ptr1 = passStringToWasm0(secret, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            ptr1 = passStringToWasm0(secret, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
             len1 = WASM_VECTOR_LEN;
         } catch (e) {
-            if (ptr1) { wasm.__wbindgen_export5(ptr1, len1 * 1, 1); }
-            if (ptr0) { wasm.__wbindgen_export5(ptr0, len0 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_export4(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
             throw e;
         }
         wasm.open_archive_json(retptr, ptr0, len0, ptr1, len1);
@@ -1181,7 +1326,7 @@ export function open_archive_json(archive_json, secret) {
         return getStringFromWasm0(ptr3, len3);
     } finally {
         wasm.__wbindgen_add_to_stack_pointer(16);
-        wasm.__wbindgen_export5(deferred4_0, deferred4_1, 1);
+        wasm.__wbindgen_export4(deferred4_0, deferred4_1, 1);
     }
 }
 
@@ -1209,7 +1354,7 @@ export function protocol_info_json() {
         return getStringFromWasm0(ptr1, len1);
     } finally {
         wasm.__wbindgen_add_to_stack_pointer(16);
-        wasm.__wbindgen_export5(deferred2_0, deferred2_1, 1);
+        wasm.__wbindgen_export4(deferred2_0, deferred2_1, 1);
     }
 }
 
@@ -1222,7 +1367,7 @@ export function sanitize_filename_wasm(raw) {
     let deferred2_1;
     try {
         const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
-        const ptr0 = passStringToWasm0(raw, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+        const ptr0 = passStringToWasm0(raw, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
         const len0 = WASM_VECTOR_LEN;
         wasm.sanitize_filename_wasm(retptr, ptr0, len0);
         var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
@@ -1232,7 +1377,7 @@ export function sanitize_filename_wasm(raw) {
         return getStringFromWasm0(r0, r1);
     } finally {
         wasm.__wbindgen_add_to_stack_pointer(16);
-        wasm.__wbindgen_export5(deferred2_0, deferred2_1, 1);
+        wasm.__wbindgen_export4(deferred2_0, deferred2_1, 1);
     }
 }
 
@@ -1251,16 +1396,16 @@ export function verify_relay_attestation_json(quote_json, expected_nonce, pinned
         const val4 = +now_ms;
         let ptr0, len0, ptr1, len1, ptr2, len2;
         try {
-            ptr0 = passStringToWasm0(quote_json, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            ptr0 = passStringToWasm0(quote_json, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
             len0 = WASM_VECTOR_LEN;
-            ptr1 = passStringToWasm0(expected_nonce, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            ptr1 = passStringToWasm0(expected_nonce, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
             len1 = WASM_VECTOR_LEN;
-            ptr2 = isLikeNone(pinned_json) ? 0 : passStringToWasm0(pinned_json, wasm.__wbindgen_export3, wasm.__wbindgen_export4);
+            ptr2 = isLikeNone(pinned_json) ? 0 : passStringToWasm0(pinned_json, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
             len2 = WASM_VECTOR_LEN;
         } catch (e) {
-            if (ptr2) { wasm.__wbindgen_export5(ptr2, len2 * 1, 1); }
-            if (ptr1) { wasm.__wbindgen_export5(ptr1, len1 * 1, 1); }
-            if (ptr0) { wasm.__wbindgen_export5(ptr0, len0 * 1, 1); }
+            if (ptr2) { wasm.__wbindgen_export4(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_export4(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
             throw e;
         }
         wasm.verify_relay_attestation_json(retptr, ptr0, len0, ptr1, len1, ptr2, len2, val4);
@@ -1279,23 +1424,77 @@ export function verify_relay_attestation_json(quote_json, expected_nonce, pinned
         return getStringFromWasm0(ptr5, len5);
     } finally {
         wasm.__wbindgen_add_to_stack_pointer(16);
-        wasm.__wbindgen_export5(deferred6_0, deferred6_1, 1);
+        wasm.__wbindgen_export4(deferred6_0, deferred6_1, 1);
+    }
+}
+
+/**
+ * @param {string} quote_json
+ * @param {string} challenge_json
+ * @param {string} expected_conn_id
+ * @param {string | null | undefined} expected_relay_instance_id
+ * @param {string | null | undefined} pinned_json
+ * @param {number} now_ms
+ * @returns {string}
+ */
+export function verify_relay_attestation_v41_json(quote_json, challenge_json, expected_conn_id, expected_relay_instance_id, pinned_json, now_ms) {
+    let deferred8_0;
+    let deferred8_1;
+    try {
+        const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+        const val6 = +now_ms;
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4;
+        try {
+            ptr0 = passStringToWasm0(quote_json, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(challenge_json, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passStringToWasm0(expected_conn_id, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
+            len2 = WASM_VECTOR_LEN;
+            ptr3 = isLikeNone(expected_relay_instance_id) ? 0 : passStringToWasm0(expected_relay_instance_id, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
+            len3 = WASM_VECTOR_LEN;
+            ptr4 = isLikeNone(pinned_json) ? 0 : passStringToWasm0(pinned_json, wasm.__wbindgen_export5, wasm.__wbindgen_export6);
+            len4 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr4) { wasm.__wbindgen_export4(ptr4, len4 * 1, 1); }
+            if (ptr3) { wasm.__wbindgen_export4(ptr3, len3 * 1, 1); }
+            if (ptr2) { wasm.__wbindgen_export4(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_export4(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_export4(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        wasm.verify_relay_attestation_v41_json(retptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, val6);
+        var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+        var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+        var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+        var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+        var ptr7 = r0;
+        var len7 = r1;
+        if (r3) {
+            ptr7 = 0; len7 = 0;
+            throw takeFromExternrefTable0(r2);
+        }
+        deferred8_0 = ptr7;
+        deferred8_1 = len7;
+        return getStringFromWasm0(ptr7, len7);
+    } finally {
+        wasm.__wbindgen_add_to_stack_pointer(16);
+        wasm.__wbindgen_export4(deferred8_0, deferred8_1, 1);
     }
 }
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,
+        __wbg_Error_208446807d0d1e30: function(arg0, arg1) {
+            const ret = Error(getStringFromWasm0(arg0, arg1));
+            return ret;
+        },
         __wbg___wbindgen_throw_4c88d8bf264fd984: function(arg0, arg1) {
             throw new Error(getStringFromWasm0(arg0, arg1));
         },
         __wbg_getRandomValues_2dd18d196cda08aa: function() { return handleError(function (arg0, arg1) {
             globalThis.crypto.getRandomValues(getArrayU8FromWasm0(arg0, arg1));
         }, arguments); },
-        __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Ref(String) -> Externref`.
-            const ret = getStringFromWasm0(arg0, arg1);
-            return ret;
-        },
         __wbindgen_init_externref_table: function() {
             const table = wasm.__wbindgen_externrefs;
             table.set(0, undefined);
@@ -1409,7 +1608,7 @@ function passStringToWasm0(arg, malloc, realloc) {
 
 function takeFromExternrefTable0(idx) {
     const value = wasm.__wbindgen_externrefs.get(idx);
-    wasm.__wbindgen_export6(idx);
+    wasm.__wbindgen_export3(idx);
     return value;
 }
 

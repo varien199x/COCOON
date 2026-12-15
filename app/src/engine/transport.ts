@@ -1,9 +1,15 @@
 import {
-  verifyRelayAttestationWasm,
+  createClientAttestChallengeWasm,
+  verifyRelayAttestationV41Wasm,
   type AttestationVerification,
+  type ClientAttestChallenge,
   type PinnedRelay,
   type RelayAttestationQuote,
 } from './wasm';
+
+export function isAllowedP2pFrameType(frameType: string): boolean {
+  return frameType === 'room_msg' || frameType === 'room_chunk' || frameType === 'room_epoch_confirm';
+}
 
 export const LOCAL_MESH_URL = 'local://browser-mesh';
 const LOCAL_MESH_CHANNEL = 'cocoon-v4-local-room-mesh';
@@ -31,6 +37,13 @@ export interface WireTapEntry {
 }
 
 type ServerFrame =
+  | {
+      t: 'challenge_ready';
+      conn_id: string;
+      relay_protocol_version: number;
+      relay_instance_id: string;
+      supported_versions?: number[];
+    }
   | { t: 'hello'; conn_id: string; nonce: string; attestation: RelayAttestationQuote }
   | {
       t: 'room_ready';
@@ -40,6 +53,7 @@ type ServerFrame =
       online_slots: number;
     }
   | { t: 'invite_registered'; routing_token: string }
+  | { t: 'invite_revoked'; routing_token: string }
   | {
       t: 'join_request';
       routing_token: string;
@@ -51,6 +65,12 @@ type ServerFrame =
       routing_token: string;
       from_conn_id: string;
       commit: Record<string, unknown>;
+    }
+  | {
+      t: 'room_epoch_confirm';
+      routing_token: string;
+      from_conn_id: string;
+      confirm: Record<string, unknown>;
     }
   | {
       t: 'room_msg';
@@ -86,6 +106,7 @@ export interface TransportCallbacks {
   onSlotCount: (routingToken: string, onlineSlots: number) => void;
   onJoinRequest: (routingToken: string, fromConnId: string, sealedBlob: Record<string, unknown>) => void;
   onRoomCommit: (routingToken: string, fromConnId: string, commit: Record<string, unknown>) => void;
+  onRoomEpochConfirm: (routingToken: string, fromConnId: string, confirm: Record<string, unknown>) => void;
   onRoomMsg: (routingToken: string, fromConnId: string, envelope: Record<string, unknown>) => void;
   onRoomChunk: (
     routingToken: string,
@@ -149,14 +170,20 @@ export function classifyReachability(relayUrl: string): ReachabilityInfo {
 
 function summarizeFrame(obj: Record<string, unknown>): string {
   switch (String(obj.t ?? 'frame')) {
+    case 'challenge_ready':
+      return 'Relay ready for client attestation challenge';
+    case 'attest_challenge':
+      return 'Fresh 128-bit client attestation challenge';
     case 'hello':
-      return 'Relay challenge + ML-DSA-87 attestation quote';
+      return 'Client-bound ML-DSA-87 relay attestation quote';
     case 'create_room':
       return 'Register opaque 32B room routing token';
     case 'join_request':
       return 'Encrypted join request blob';
     case 'room_commit':
       return 'Encrypted SealedRoomCommit + anonymous hybrid KEM wraps';
+    case 'room_epoch_confirm':
+      return 'Fork-readable ML-DSA-87 EpochConfirmV41';
     case 'room_msg':
       return 'Sealed-sender ML-DSA-87 + XChaCha20-Poly1305 message';
     case 'room_chunk':
@@ -207,6 +234,9 @@ export class RoomTransport {
   private targetUrl = '';
   private reconnectTimer: number | null = null;
   private reconnectAttempt = 0;
+  private pendingChallenge: ClientAttestChallenge | null = null;
+  private pendingConnId = '';
+  private pendingRelayInstanceId = '';
 
   public connect(url: string, callbacks: TransportCallbacks): void {
     this.disconnect();
@@ -291,16 +321,60 @@ export class RoomTransport {
       }
       this.tap('rx', 'relay-ws', frame as unknown as Record<string, unknown>, ev.data.length);
 
+      if (frame.t === 'challenge_ready') {
+        if (frame.relay_protocol_version !== 41) {
+          this.setStatus('error', 'Protocol upgrade required', 'offline');
+          this.callbacks?.onError('UPGRADE_REQUIRED', 'Relay does not support COCOON v4.1 client-challenge attestation.');
+          ws.close(4010, 'upgrade_required');
+          return;
+        }
+        try {
+          const ch = createClientAttestChallengeWasm(Date.now());
+          this.pendingChallenge = ch;
+          this.pendingConnId = frame.conn_id;
+          this.pendingRelayInstanceId = frame.relay_instance_id;
+          this.sendViaWsOnly({
+            t: 'attest_challenge',
+            version: ch.version,
+            random_128_bit_nonce: ch.random_128_bit_nonce,
+            issued_at_ms: ch.issued_at_ms,
+          });
+        } catch {
+          this.setStatus('error', 'Relay identity could not be verified', 'offline');
+          this.callbacks?.onError('ATTESTATION_FAILED', 'Could not generate client attestation challenge.');
+          ws.close(4010, 'attestation_failed');
+        }
+        return;
+      }
+
       if (frame.t === 'hello') {
-        const ver = verifyRelayAttestationWasm(
+        const ch = this.pendingChallenge;
+        const expectedConnId = this.pendingConnId;
+        const expectedInstanceId = this.pendingRelayInstanceId;
+        this.pendingChallenge = null;
+        this.pendingConnId = '';
+        this.pendingRelayInstanceId = '';
+
+        if (!ch || !expectedConnId) {
+          // Never accept an unsolicited server-generated nonce as v4.1 freshness proof
+          this.setStatus('error', 'Relay identity could not be verified', 'offline');
+          this.callbacks?.onError('ATTESTATION_FAILED', 'Relay sent attestation without answering client challenge.');
+          ws.close(4010, 'missing_client_challenge');
+          return;
+        }
+
+        const ver = verifyRelayAttestationV41Wasm(
           frame.attestation,
-          frame.nonce,
+          ch,
+          expectedConnId,
+          expectedInstanceId || null,
           this.callbacks?.pinnedRelay ?? null,
           Date.now(),
         );
         this.callbacks?.onAttestation(ver, frame.attestation);
         if (!ver.signature_valid) {
-          this.setStatus('error', ver.reason, 'offline');
+          this.setStatus('error', 'Relay identity could not be verified', 'offline');
+          this.callbacks?.onError('ATTESTATION_FAILED', ver.reason);
           ws.close(4010, ver.pin_mismatch ? 'relay_pin_mismatch' : 'invalid_relay_quote');
           return;
         }
@@ -377,6 +451,9 @@ export class RoomTransport {
         }
         break;
       }
+      case 'room_epoch_confirm':
+        this.callbacks?.onRoomEpochConfirm(rt, fromId, frame.confirm as Record<string, unknown>);
+        break;
       case 'room_msg':
         this.callbacks?.onRoomMsg(rt, fromId, frame.envelope as Record<string, unknown>);
         break;
@@ -515,9 +592,9 @@ export class RoomTransport {
       try {
         const frame = JSON.parse(ev.data) as Record<string, unknown>;
         const t = String(frame.t ?? '');
-        // Only allow end-to-end encrypted application frames over P2P data channels;
-        // never let a peer inject relay control frames (room_expired, room_ready, slot_count, err).
-        if (t !== 'room_msg' && t !== 'room_chunk') return;
+        // Only allow end-to-end encrypted application & signed confirmation frames over P2P data channels;
+        // never let a peer inject relay control frames (room_expired, room_ready, slot_count, err, room_commit).
+        if (!isAllowedP2pFrameType(t)) return;
         this.tap('rx', 'webrtc-p2p', frame, ev.data.length);
         this.dispatchInbound(frame, peerConnId);
       } catch {
@@ -631,6 +708,9 @@ export class RoomTransport {
     this.generation += 1;
     this.routingToken = null;
     this.reconnectToken = null;
+    this.pendingChallenge = null;
+    this.pendingConnId = '';
+    this.pendingRelayInstanceId = '';
     this.pendingOutbound = [];
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);

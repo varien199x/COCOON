@@ -11,12 +11,12 @@ permissions:
 jobs:
   rust-wasm-and-web:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install pinned Rust toolchain + wasm32 target
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.94.1"
           targets: wasm32-unknown-unknown
@@ -25,11 +25,11 @@ jobs:
         run: cargo install --locked wasm-bindgen-cli --version 0.2.130
 
       - name: Test Rust cryptographic core & content-blind relay
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked -- --test-threads=1
 
       - name: RustSec advisory audit (cargo audit)
         run: |
-          cargo install --locked cargo-audit --version 0.21.2
+          cargo install --locked cargo-audit --version 0.23.0
           cargo audit --deny warnings
 
       - name: Build release WASM module & single-binary relay
@@ -39,7 +39,7 @@ jobs:
           cargo build -p cocoon-relay --release --locked
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
 
@@ -55,9 +55,9 @@ jobs:
 
   formal-verification-proverif:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Build pinned ProVerif 2.05 (headless native)
         run: |
@@ -70,13 +70,98 @@ jobs:
           sudo cp /tmp/proverif2.05/proverif /usr/local/bin/proverif
           proverif -help | head -n 2
 
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
       - name: Execute ProVerif model and assert all security + reachability queries
         run: |
-          timeout 180 proverif docs/formal/cocoon_v4.pv | tee proverif-ci-output.txt
+          timeout 240 proverif docs/formal/cocoon_v4.pv | tee proverif-ci-output.txt
           node scripts/check-proverif-output.mjs proverif-ci-output.txt docs/formal/proverif-output.txt
 
       - name: Upload ProVerif verification artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: proverif-2.05-verification-output
           path: proverif-ci-output.txt
+
+  docker-vps-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Validate VPS Compose config and boot cocoon-relay container
+        env:
+          COCOON_DOMAIN: localhost
+        run: |
+          docker compose -f deploy/docker-compose.vps.yml config -q
+          docker compose -f deploy/docker-compose.vps.yml build cocoon-relay
+          docker run -d --name cocoon-vps-test \
+            -p 127.0.0.1:8787:8787 \
+            -e HOST=0.0.0.0 \
+            -e PORT=8787 \
+            -e STATIC_DIR=/app/client \
+            -e COCOON_TRUST_LOOPBACK_PROXY=1 \
+            -e COCOON_TRUSTED_PROXY_CIDRS="127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16" \
+            -e COCOON_NO_BROWSER=1 \
+            --read-only \
+            --security-opt no-new-privileges:true \
+            --cap-drop ALL \
+            --memory 128m \
+            "$(docker compose -f deploy/docker-compose.vps.yml config --images | head -n 1)"
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8787/health | grep -q '"ok":true'; then
+              break
+            fi
+            sleep 1
+          done
+
+          curl -fsS http://127.0.0.1:8787/health | grep -q '"version":41'
+          curl -fsSI http://127.0.0.1:8787/ | grep -iq 'content-security-policy:'
+          curl -fsSI http://127.0.0.1:8787/ | grep -iq 'x-content-type-options: nosniff'
+
+          # Verify live v4.1 client-challenge WebSocket attestation handshake
+          node -e '
+            const ws = new WebSocket("ws://127.0.0.1:8787/ws");
+            let stage = 0;
+            let sentNonce = "";
+            ws.onmessage = (ev) => {
+              const f = JSON.parse(String(ev.data));
+              if (stage === 0) {
+                if (f.t !== "challenge_ready" || f.relay_protocol_version !== 41) {
+                  console.error("Expected challenge_ready v41, got:", f);
+                  process.exit(1);
+                }
+                stage = 1;
+                sentNonce = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64url");
+                ws.send(JSON.stringify({
+                  t: "attest_challenge",
+                  version: 41,
+                  random_128_bit_nonce: sentNonce,
+                  issued_at_ms: Date.now(),
+                }));
+              } else if (stage === 1) {
+                if (f.t !== "hello" || !f.attestation || !f.attestation.signature_b64 || f.attestation.nonce !== sentNonce) {
+                  console.error("Expected attested hello v41 matching client nonce, got:", f);
+                  process.exit(1);
+                }
+                console.log("PASS: Docker VPS container served /health, CSP headers, and v4.1 client-challenge WS attestation.");
+                ws.close();
+                process.exit(0);
+              }
+            };
+            ws.onerror = (e) => { console.error(e); process.exit(1); };
+            setTimeout(() => { console.error("WS handshake timeout"); process.exit(1); }, 10000);
+          '
+
+      - name: Teardown container
+        if: always()
+        run: docker rm -f cocoon-vps-test || true

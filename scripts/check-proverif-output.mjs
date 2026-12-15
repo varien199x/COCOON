@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
  * Verifies ProVerif 2.05 execution output for `docs/formal/cocoon_v4.pv`:
- *   1. All 8 security queries MUST report `is true.`
- *   2. All 5 reachability sanity checks (`SanityReached*`) MUST report `is false.` (non-vacuous!)
- *   3. If a committed reference output path is passed as argv[3], ensures its `RESULT` summary
+ *   1. ZERO `cannot be proved` results anywhere in the output.
+ *   2. All 12 security queries MUST report `is true.`
+ *   3. All 9 reachability sanity checks (`SanityReached*`) MUST report `is false.` (non-vacuous!)
+ *   4. If a committed reference output path is passed as argv[3], ensures its `RESULT` summary
  *      matches the live execution so stale verification output cannot drift silently in CI.
  */
 import { readFileSync } from 'node:fs';
@@ -22,7 +23,8 @@ const extractResults = (text) =>
     .map((l) => l.trim())
     .filter((l) => l.startsWith('RESULT '));
 
-const liveResults = extractResults(readFileSync(livePath, 'utf8'));
+const liveText = readFileSync(livePath, 'utf8');
+const liveResults = extractResults(liveText);
 
 const REQUIRED_TRUE = [
   'RESULT not attacker_p1(msg_epoch2_fs[]) is true.',
@@ -31,19 +33,33 @@ const REQUIRED_TRUE = [
   'RESULT not attacker_p1(msg_after_eve_removal[]) is true.',
   'RESULT not attacker_p1(epoch3_roster_secret[]) is true.',
   'RESULT not attacker_p1(drop_file_for_bob[]) is true.',
-  'RESULT inj-event(JoinerAccepted(hpk,jpk,rid,th)) ==> inj-event(HostAdmitted(jpk,rid,th)) is true.',
+  'RESULT inj-event(JoinerAcceptedV41(hpk,jpk,rid,inv,th)) ==> inj-event(HostAdmittedV41(hpk,jpk,rid,inv,th)) is true.',
   'RESULT event(RecvAuthMsg(spk,th,m)) ==> event(SenderSentMsg(spk,th,m)) is true.',
+  'RESULT event(PeerConfirmedEpochV41(spk,rid,th,rh)) ==> event(SenderEmittedConfirmV41(spk,rid,th,rh)) is true.',
+  'RESULT event(MemberAcceptedTerminate(hpk,rid,pth)) ==> event(HostIssuedTerminate(hpk,rid,pth)) is true.',
+  'RESULT inj-event(ClientVerifiedAttestV41(rpk_1,cnonce,cid,inst)) ==> inj-event(RelaySignedAttestV41(rpk_1,cnonce,cid,inst)) is true.',
+  'RESULT not event(DowngradeAccepted) is true.',
 ];
 
 const REQUIRED_REACHABLE_FALSE = [
-  'RESULT not event(SanityReachedWelcome) is false.',
+  'RESULT not event(SanityReachedWelcomeV41) is false.',
+  'RESULT not event(SanityReachedLeakedInviteWelcome) is false.',
   'RESULT not event(SanityReachedAuthMsg) is false.',
   'RESULT not event(SanityReachedPcsRecovered) is false.',
   'RESULT not event(SanityReachedDropChunk) is false.',
   'RESULT not event(SanityReachedPostRemoval) is false.',
+  'RESULT not event(SanityReachedEpochConfirmV41) is false.',
+  'RESULT not event(SanityReachedTerminate) is false.',
+  'RESULT not event(SanityReachedRelayAttestV41) is false.',
 ];
 
 let failed = false;
+
+const unproved = liveResults.filter((r) => r.includes('cannot be proved'));
+if (unproved.length > 0) {
+  console.error('FAIL (unproved queries): ProVerif reported cannot be proved:', unproved);
+  failed = true;
+}
 
 for (const expected of REQUIRED_TRUE) {
   if (!liveResults.includes(expected)) {
@@ -57,6 +73,12 @@ for (const expected of REQUIRED_REACHABLE_FALSE) {
     console.error(`FAIL (reachability sanity check): missing "${expected}"`);
     failed = true;
   }
+}
+
+const totalExpected = REQUIRED_TRUE.length + REQUIRED_REACHABLE_FALSE.length;
+if (liveResults.length !== totalExpected) {
+  console.error(`FAIL (query count mismatch): expected ${totalExpected} RESULT lines, found ${liveResults.length}`);
+  failed = true;
 }
 
 if (committedPath) {
@@ -74,5 +96,5 @@ if (failed) {
 }
 
 console.log(
-  `PASS: ProVerif 2.05 verified ${REQUIRED_TRUE.length}/${REQUIRED_TRUE.length} security queries TRUE and ${REQUIRED_REACHABLE_FALSE.length}/${REQUIRED_REACHABLE_FALSE.length} reachability sanity checks REACHABLE.`,
+  `PASS: ProVerif 2.05 verified ${REQUIRED_TRUE.length}/${REQUIRED_TRUE.length} security queries TRUE and ${REQUIRED_REACHABLE_FALSE.length}/${REQUIRED_REACHABLE_FALSE.length} reachability sanity checks REACHABLE (0 cannot be proved).`,
 );

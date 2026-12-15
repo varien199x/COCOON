@@ -1,107 +1,87 @@
-# COCOON v4 — Final Release Hardening Engineering Report
+# COCOON v4.1 — Trust Closure & Production Hardening Report
 
-Baseline: commit `8d54e8cb95503b038c55dd0decf16fe2dae5ecf1` (`2.10 MiB` portable / `426.6 KiB` compressed client).
-All measurements below were reproduced directly on Windows x86_64 (`rustc 1.100.1`, `wasm-bindgen 0.2.130`, Node `v22`) and Linux x86_64 (WSL2 Ubuntu, `rustc 1.100.1`, ProVerif `2.05`).
+Baseline: commit `43b8d3b` (v4.0 Final RC) + external hardening PR #3 (`pnaaberi`, integrated as v4.0.1) -> **v4.1.0-rc1**.
+All measurements below were reproduced directly on Windows x86_64 (`rustc 1.100.1`, `wasm-bindgen 0.2.130`, Node `v22`) and Linux x86_64 (WSL2 Ubuntu, ProVerif `2.05`).
 
 ---
 
 ## 1. Before vs. After Measurements & Budgets
 
-| Metric | Baseline (`8d54e8c`) | Final Hardened RC | Release Target | Notes |
+| Metric | v4.0 Final RC (`43b8d3b`) | v4.1.0-rc1 Hardened | Budget / Target | Notes |
 | :--- | :---: | :---: | :---: | :--- |
-| Portable distribution (`dist-portable/`, Windows) | `2.10 MiB` (`2,197,221 B`) | **`2.14 MiB`** (`2,249,316 B`) | `~2.10 MiB` | `+50.9 KiB` net from `SealedRoomCommit` + `EpochConfirm` + release policy verifier |
-| Compressed static client (`client/`, gzip) | `426.6 KiB` (`436,797 B`) | **`440.9 KiB`** (`451,433 B`) | `< 500 KiB` | Well under `500 KiB` target |
-| Initial landing JS (`index.js`, gzip) | `65.59 KiB` | **`66.09 KiB`** | No material regression | `+0.50 KiB` (`+0.76%`) for `EpochConfirm` + sync warnings + debounced host rekey |
-| Relay binary (Windows / Linux x86_64) | `1,085.5 KiB` / `1,221.6 KiB` | **`1,080.0 KiB`** / **`1,215.4 KiB`** | Smaller | **-5.5 KiB Win / -6.2 KiB Linux** after pruning dead `Mesh` + `pbkdf2` from `cocoon-relay` |
-| Relay idle RAM (WorkingSet / Private) | `6.08 / 2.14 MiB` | **`6.02 / 2.12 MiB`** | `< 10 MiB` | `0.0 s` idle CPU |
-| Relay startup (Cold / Warm to `/health` 200) | `40.62 ms` / `16.90 ms` | **`32.59 ms`** / **`17.53 ms`** | Fast | Measured separately |
-| Local room creation (`avg / p50 / p95 / max`) | `5.95 / 3.74 / 11.00 / 15.23 ms` | **`5.38 / 3.82 / 9.69 / 18.09 ms`** | `< 10 ms` p50 | Meets budget |
-| Room join + `SealedRoomCommit` (`avg / p50 / p95 / max`) | `13.48 / 13.05 / 15.74 / 24.65 ms` | **`14.39 / 12.83 / 19.78 / 30.46 ms`** | — | Includes full encrypted `SealedRoomCommit` + `welcome_auth` |
-| Signed group message crypto (`avg / p50 / p95 / max`) | `4.36 / 3.90 / 6.14 / 7.55 ms` | **`4.56 / 4.38 / 6.67 / 7.04 ms`** | No regression | Sealed-sender AEAD + `ML-DSA-87` sign & verify |
-| Loopback WS delivery* (`avg / p50 / p95 / max`) | `4.15 / 4.07 / 5.53 / 6.49 ms` | **`3.96 / 3.56 / 5.27 / 7.03 ms`** | — | *Loopback TCP only; NOT WAN internet latency |
-| Loopback WS `100 MiB` Drop stream | `10.45 MiB/s`, `7.12 MiB` relay RAM | **`9.55 MiB/s`**, **`7.12 MiB`** relay RAM | Flat relay RAM | Concurrent chat `16.17 ms`, `verifiedSha384: true` |
-| Mandatory runtime JS deps / vulnerabilities / local external reqs | `3` / `0` / `0` | **`3`** / **`0`** / **`0`** | `<= 3` / `0` / `0` | `npm audit --omit=dev`: `0` vulnerabilities |
-| Automated tests passing | `22 / 22` | **`23 / 23`** | All pass | `14` Rust core + `3` Rust relay + `6` WASM Vitest |
-| ProVerif 2.05 formal verification | `5/5` queries | **`13/13`** (`8/8` security TRUE + `5/5` reachability) | CI-enforced | Automated in `.github/workflows/ci.yml` |
+| Portable distribution (`dist-portable/`, Windows) | `2.14 MiB` (`2,249,316 B`) | **`2.22 MiB`** (`2,323,731 B`) | `< 2.5 MiB` | Includes v4.1 host-bound invites, `EpochConfirmV41`, client-challenge attestation, CIDR proxy walker, structured errors |
+| Compressed static client (`client/`, gzip) | `440.9 KiB` (`451,433 B`) | **`442.0 KiB`** (`452,580 B`) | `< 500 KiB` | `+1.1 KiB` gzip total |
+| Initial landing JS (`index.js`, gzip) | `66.09 KiB` | **`68.18 KiB`** | No material regression | Structured `CocoonError` module + v4.1 handshake + legacy banner |
+| Relay binary (Windows x86_64) | `1,080.0 KiB` | **`1,079.5 KiB`** (`1,105,408 B`) | Compact | Includes pure-Rust IPv4/IPv6 CIDR parser + priority ctrl/data queues |
+| Relay idle RAM (WorkingSet / Private) | `6.02 / 2.12 MiB` | **`6.11 / 2.12 MiB`** | `< 10 MiB` | `0.0156 s` idle CPU |
+| Relay startup (Cold / Warm to `/health` 200) | `32.59 ms` / `17.53 ms` | **`34.23 ms`** / **`17.11 ms`** | Fast | Measured separately |
+| Local room creation (`avg / p50 / p95 / max`) | `5.38 / 3.82 / 9.69 / 18.09 ms` | **`9.46 / 8.31 / 15.44 / 26.81 ms`** | `< 10 ms` p50 | Now includes `ML-DSA-87` signed `InviteCapabilityV41` |
+| Room join + host-bound `SealedRoomCommit` (`avg / p50 / p95 / max`) | `14.39 / 12.83 / 19.78 / 30.46 ms` | **`16.30 / 15.32 / 19.30 / 32.73 ms`** | — | Includes host fingerprint + `ML-DSA-87` invite sig + `welcome_auth` verification |
+| Signed group message crypto (`avg / p50 / p95 / max`) | `4.56 / 4.38 / 6.67 / 7.04 ms` | **`4.25 / 4.25 / 6.09 / 6.21 ms`** | No regression | Sealed-sender AEAD + `ML-DSA-87` sign & verify |
+| Loopback WS delivery* (`avg / p50 / p95 / max`) | `3.96 / 3.56 / 5.27 / 7.03 ms` | **`4.29 / 4.06 / 5.17 / 8.41 ms`** | — | *Loopback TCP only; NOT WAN internet latency |
+| Loopback WS `100 MiB` Drop stream | `9.55 MiB/s`, `7.12 MiB` RAM, `16.17 ms` chat | **`16.39 MiB/s`**, **`7.66 MiB`** RAM, **`10.63 ms`** chat | Flat relay RAM | Priority ctrl/data channels + `Arc<str>` fan-out; `verifiedSha384: true` |
+| Mandatory runtime JS deps / vulnerabilities / local external reqs | `3` / `0` / `0` | **`3`** / **`0`** / **`0`** | `<= 3` / `0` / `0` | `npm --prefix app audit --omit=dev`: `0` vulnerabilities |
+| Automated tests passing | `23 / 23` | **`42 / 42`** | All pass | `22` Rust core (incl. 10,000-seq model test) + `11` Rust relay + `9` WASM Vitest |
+| ProVerif 2.05 formal verification | `13/13` (`8` sec + `5` sanity) | **`21/21`** (`12/12` sec `TRUE` + `9/9` sanity `FALSE`) | CI-enforced | `0 cannot be proved`; enforced in `.github/workflows/ci.yml` |
 
 ---
 
-## 2. Confirmed Vulnerabilities & Resolutions in Final Hardening Pass
+## 2. Finding-to-Fix Accountability Matrix (`C-01` – `C-18`)
 
-1. **Plaintext Membership Metadata Exposure in `RoomCommit` (P0)**:
-   - *Before (`8d54e8c`)*: `RoomCommit` transmitted `room_name`, raw `room_id_hex`, `host_member_id`, `committer_member_id`, full `roster` (display names, member IDs, ML-DSA-87 / X25519 / ML-KEM-1024 public keys), `key_wraps` (`recipient_member_id`, `recipient_key_id`), and `action` in cleartext JSON to the relay.
-   - *Fix*: Replaced wire commits with encrypted **`SealedRoomCommit`** (`crates/cocoon-core/src/room.rs`). Outer envelope contains only opaque `room_routing_token`, `epoch`, `expires_at_ms`, anonymous per-epoch `SealedKeyWrap`s (`recipient_tag_b64` derived from secret `room_id`), padded `sealed_commit_ct_b64`, and `sealed_notice_b64`. Non-circular decryption uses `new_epoch_secret` for active transitions and `prev_metadata_key` for `Terminate` + Host-signed `MemberRemoved` anti-DoS notices.
-2. **2-Party Removal Empty-Wrap Edge Case (Caught Live During Canary Audit)**:
-   - *Finding*: Removing the sole non-host member in a 2-party room produced `key_wraps = []`, which initially entered the `Terminate` decryption path before checking the Host-signed `MemberRemoved` notice.
-   - *Fix*: `apply_commit` falls through to `verify_removal_notice_for_self` when a zero-wrap commit is not a `Terminate` commit; verified by both Rust unit test and live WebSocket audit (`removedMemberVerifiedExclusion: true`).
-3. **Concurrent Joiner Pending-Handle Consumption**:
-   - *Finding*: `WasmPendingJoin::complete_join` called `self.inner.take()` unconditionally, destroying a waiting joiner's handle if another joiner's commit arrived first.
-   - *Fix*: Added `PendingRoomJoin::matches_commit` check before taking `self.inner`; verified by concurrent-joiner Vitest regression.
-4. **Unused Anti-Rollback Helper & Integrity vs. Authenticity Ambiguity (P0)**:
-   - *Before*: `verify_release_manifest_with_floor` was never called by `cocoon-relay`, and `--verify` checksum output did not warn when a signed manifest was present without `--verify-key`.
-   - *Fix*: Implemented `ReleaseVerifyPolicy` (`--verify-key`, `--expect-version`, `--expect-target`, `--min-build-time`, `--print-release-key-id`, required-asset checks, zero fallback to checksums), updated launchers (`start-cocoon.bat` / `start-cocoon.sh`) to honor `COCOON_RELEASE_PUBKEY_FILE` / `COCOON_RELEASE_PUBKEY_B64`, and authored **[docs/RELEASE-SIGNING.md](RELEASE-SIGNING.md)**.
-5. **Group Consistency & Non-Host Transfer Exclusion (P0)**:
-   - Added sealed-sender, ML-DSA-87 signed `RoomAppPayload::EpochConfirm` tracking `confirmed_member_ids`, surfacing `epochSyncWarning` on missed-epoch gaps, and triggering fail-closed `Lock session` on conflicting transcript/roster confirmations.
-   - Added 300 ms Host debounce coalescing simultaneous `PrekeyUpdate`s into one PCS rekey commit and scheduled post-commit prekey rotation for existing non-host members.
-   - Ensured `WasmRoom::apply_commit_json` and `RoomSessionController::handleRoomCommit` immediately wipe active outbound & inbound file transfers for non-host participants on any `RemoveMember`, `Leave`, or `Terminate`.
+Every item below is backed by code changes and executable regression tests (none marked closed from source inspection alone):
 
----
-
-## 3. Wire Metadata Exposure Matrix (Verified Across `200` Live Frames)
-
-Executed via `node scripts/e2e-network-drop-and-metadata.mjs` capturing ALL frames across create, join, chat, `EpochConfirm`, rename, `PrekeyUpdate`, rekey, `1 MiB` + `100 MiB` COCOON Drop transfers, removal, reconnect (`subscribe_room`), and termination (`4` `SealedRoomCommit` frames inspected; **`0` leaks** across all `11` canary classes):
-
-| Observer | Verified Concealed (`0` Canary Leaks) | Externally Observable Residual Metadata (and Why Required) |
-| :--- | :--- | :--- |
-| **Relay / Reverse Proxy / VPS Host** | Message plaintext, file plaintext, filenames, MIME types, **room names**, **raw `room_id`**, **display names**, **cryptographic `member_id`s**, **rosters & public keys**, **membership actions**, invite secrets, private keys, `sender_member_id`, `seq` | Client IP addresses (TCP/HTTP transport), ephemeral `conn_id`, opaque 32B `routing_token` & `invite_auth_token` (routing & single-use caps), `epoch` & `expires_at_ms` (TTL enforcement), `key_wraps.len()` & `online_slots` (fanout/member cap), `terminate` boolean (immediate RAM purge), `transfer_id` & `chunk_index` (non-queued streaming), timing, padded bucket sizes, total transfer volume |
-| **Passive Network Observer (TLS/WSS)** | All WebSocket frame contents | TLS SNI / destination IP, connection timing, encrypted volume |
-| **Other Room Participants** | Your IP address (in default `Hide my IP` relay-only mode), unaccepted file keys, post-removal epochs & rosters | Messages & accepted files in shared epochs, room roster & display names, peer IP **only** if `Automatic connection` direct WebRTC is explicitly enabled |
-| **External Website (clicked link)** | Room state & invite secrets (`Referrer-Policy: no-referrer`, `rel="noopener noreferrer"`) | Target URL request & client IP once user deliberately clicks **Confirm open** |
+| ID | Finding | Fix Implementation | Executable Regression Evidence | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **C-01** | Browser error-type mismatch disables fail-closed behavior | Structured `COCOON_ERR:{json}` wire prefix in `crates/cocoon-core/src/lib.rs` & `crates/cocoon-wasm/src/lib.rs`; typed `CocoonError` parser in `app/src/engine/errors.ts` & `app/src/engine/session.ts` | `cocoon_core::tests::v41_structured_error_codes_and_secret_wiping_lifecycle`, Vitest `v4.1 structured error codes, fail-closed EpochConfirmV41 fork locking, and complete secret wiping` | **Closed** |
+| **C-02** | `EpochConfirm` unreachable during actual forks | Stable room confirmation channel `EpochConfirmV41` (`HKDF-SHA-384(room_id, "cocoon/v4.1/epoch-confirm", sender)`) with normative sig-before-decrypt in `crates/cocoon-core/src/room.rs`, relayed via `room_epoch_confirm` | `cocoon_core::tests::v41_fork_readable_epoch_confirm_locks_divergent_peers`, `cocoon_relay::tests::v41_three_socket_fanout_control_priority_epoch_confirm_and_binary_rejection`, ProVerif `Q9` | **Closed** |
+| **C-03** | Multi-use invite & unpinned host permit re-entry/MITM | `InviteCapabilityV41` (139B, default `single_use = true`, `remaining_uses = 1`, `host_member_id`, `host_dsa_key_fingerprint`, host `ML-DSA-87` sig); atomic relay slot decrement + `INVITE_CONSUMED`/`INVITE_REVOKED` | `cocoon_core::tests::v41_host_bound_single_use_invites_and_adversarial_rejection`, `cocoon_relay::tests::e2e_disposable_room_single_use_invite_removal_and_active_expiration`, ProVerif `Q7` (leaked invite under `!`) | **Closed** |
+| **C-04** | Self-committed `Leave` retains next-epoch keys | PR #3 zeroization on `Leave` + `wipe_secrets()` in `crates/cocoon-core/src/room.rs` | `cocoon_core::tests::audit_hardening_regressions`, `cocoon_core::tests::v41_structured_error_codes_and_secret_wiping_lifecycle`, `v41_model_based_10000_operation_sequences_deterministic` | **Closed** |
+| **C-05** | Padding overflow aborts WASM | Overflow-checked bucket calculation in `crates/cocoon-core/src/padding.rs` (PR #3) + randomized boundary fuzzing | `cocoon_core::tests::audit_hardening_regressions`, `cocoon_core::tests::v41_randomized_padding_and_malformed_hybrid_key_fuzzing` | **Closed** |
+| **C-06** | Incomplete secret wiping | Complete `wipe_secrets()` & `secrets_wiped()` covering room, metadata, chain, skipped, prekey, identity, and transfer secrets on `Leave`/`Lock`/`Expire`/`Remove`/`Fork`/`Terminate`/`pagehide` | `cocoon_core::tests::v41_structured_error_codes_and_secret_wiping_lifecycle`, Vitest `v4.1 structured error codes...` | **Closed** |
+| **C-07** | Retransmit uses zeroized transfer key | Cancelled/finished/zeroized transfers return `CocoonError::TransferExpired` in `crates/cocoon-core/src/transfer.rs` | `cocoon_core::tests::audit_hardening_regressions`, `cocoon_core::tests::cocoon_drop_streaming_file_transfer_adversarial_and_filename_sanitization` | **Closed** |
+| **C-08** | Malformed hybrid keys poison commits | Strict `X25519` RFC 7748 low-order point checks + `ML-KEM-1024` modulus validation before encapsulation/commit | `cocoon_core::tests::audit_hardening_regressions`, `cocoon_core::tests::v41_randomized_padding_and_malformed_hybrid_key_fuzzing` | **Closed** |
+| **C-09** | Unauthenticated terminate / P2P control injection | Host `ML-DSA-87` signature required on `Terminate`; `isAllowedP2pFrameType` allowlist in `app/src/engine/transport.ts` drops control frames on WebRTC DataChannel | `cocoon_core::tests::audit_hardening_regressions`, Vitest `v4.1 P2P control-frame injection rejection & client-challenge relay attestation`, ProVerif `Q10` | **Closed** |
+| **C-10** | Relay attestation replay (server-chosen nonce) | Mandatory v4.1 3-step `ChallengeReady` -> `AttestChallenge` (128-bit client nonce) -> `Hello` with `ML-DSA-87` quote bound to `conn_id`/`instance_id`/`nonce`/`ts` + single-use replay cache | `cocoon_core::tests::v41_client_challenge_relay_attestation_and_replay_rejection`, `cocoon_relay::tests::v41_attestation_challenge_replay_expiry_and_skip_rejected`, ProVerif `Q11` | **Closed** |
+| **C-11** | Proxy-IP spoofing / trusted Docker networking | Pure-Rust IPv4/IPv6 `IpCidr` allowlist (`COCOON_TRUSTED_PROXY_CIDRS`), right-to-left `X-Forwarded-For` walk, untrusted `X-Real-IP` ignored (`crates/cocoon-relay/src/{lib,state}.rs`, `deploy/docker-compose.vps.yml`) | `cocoon_relay::tests::v41_trusted_proxy_cidr_walk_and_spoof_resistance` | **Closed** |
+| **C-12** | Pre-cap ML-DSA CPU DoS | `try_register_conn` executes before attestation quote signing or frame parsing (`crates/cocoon-relay/src/lib.rs`) | `cocoon_relay::tests::adversarial_relay_enforces_ip_limits_malformed_frames_active_ttl_and_csp_headers`, `v41_attestation_challenge_replay_expiry_and_skip_rejected` | **Closed** |
+| **C-13** | Fan-out OOM & control starvation | Split bounded control vs. data writer channels, biased `select!`, shared `Arc<str>` fan-out payloads (`crates/cocoon-relay/src/{lib,state}.rs`) | `cocoon_relay::tests::audit_relay_ipv6_slash64_caps_and_ctrl_chunk_isolation`, `v41_three_socket_fanout_control_priority_epoch_confirm_and_binary_rejection`, `100 MiB` live WS stream (`7.66 MiB` peak RAM) | **Closed** |
+| **C-14** | Official VPS deployment broken | Hardened `Dockerfile` (`rust:1.94.1-slim-bookworm` matching `ml-kem`/`ml-dsa` MSRV 1.87 and `bookworm-slim` runtime `glibc`) + `deploy/docker-compose.vps.yml` healthcheck & `COCOON_TRUSTED_PROXY_CIDRS`, plus new `docker-vps-integration` job in `.github/workflows/ci.yml` | Automated in `.github/workflows/ci.yml` (`docker-vps-integration` builds `deploy/docker-compose.vps.yml`, boots hardened container, verifies `/health` `version:41`, CSP headers, and live v4.1 WS client-challenge attestation) | **Closed (CI-verified)** |
+| **C-15** | Archive cap inconsistency | Consistent multi-MiB encrypted archive framing in `crates/cocoon-core/src/archive.rs` | `cocoon_core::tests::audit_hardening_regressions`, Vitest `v4.1 multi-MiB encrypted archive round-trip (1.5 MiB payload)` | **Closed** |
+| **C-16** | Reconnect-token growth & IPv6 bypass | Bounded reconnect-token map + IPv6 `/64` prefix normalization for connection/rate-limit buckets | `cocoon_relay::tests::audit_relay_ipv6_slash64_caps_and_ctrl_chunk_isolation` | **Closed** |
+| **C-17** | Release-seed permissions & unlisted files | `0600` key permission enforcement + strict unexpected/unlisted active asset rejection in `crates/cocoon-relay/src/verify.rs` | `cocoon_relay::tests::signed_portable_release_verification_detects_tampering_rollback_and_unexpected_executables` | **Closed** |
+| **C-18** | ProVerif model omissions | Expanded `docs/formal/cocoon_v4.pv` with `!` replication, leaked invites, insider Eve, evicted replay, `EpochConfirmV41`, `Terminate`, client-challenge attestation, downgrade resistance, 9 sanity checks; exact query-identity CI validator | `proverif docs/formal/cocoon_v4.pv` (`12/12` security `TRUE`, `9/9` sanity `FALSE`, `0` unproved) + `scripts/check-proverif-output.mjs` | **Closed** |
 
 ---
 
-## 4. Machine-Checked ProVerif 2.05 Results (Reproducible in CI)
+## 3. Wire Metadata Exposure Audit (`200` Live Frames)
 
-Executed via `proverif docs/formal/cocoon_v4.pv` in WSL2 Ubuntu (verbatim log in `docs/formal/proverif-output.txt`; enforced in `.github/workflows/ci.yml` with pinned ProVerif 2.05 tarball SHA-256 `4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4` and `scripts/check-proverif-output.mjs`):
-
-- **8/8 Security Queries PROVED `TRUE`** (under full `phase 1` retained-state compromise of BOTH Host and Bob + malicious authorized insider `Eve`):
-  - `not attacker_p1(msg_epoch2_fs[])` → `true`
-  - `not attacker_p1(msg_pcs_recovered[])` → `true`
-  - `not attacker_p1(room_name_secret[])` → `true`
-  - `not attacker_p1(msg_after_eve_removal[])` → `true`
-  - `not attacker_p1(epoch3_roster_secret[])` → `true`
-  - `not attacker_p1(drop_file_for_bob[])` → `true`
-  - `inj-event(JoinerAccepted(...)) ==> inj-event(HostAdmitted(...))` → `true`
-  - `event(RecvAuthMsg(...)) ==> event(SenderSentMsg(...))` → `true`
-- **5/5 Reachability Sanity Checks PROVED `FALSE` (= reachable, non-vacuous)**:
-  - `SanityReachedWelcome`, `SanityReachedAuthMsg`, `SanityReachedPcsRecovered`, `SanityReachedDropChunk`, `SanityReachedPostRemoval`.
+Executed via `node scripts/e2e-network-drop-and-metadata.mjs` against the rebuilt v4.1 portable relay (`dist-portable/cocoon-relay.exe`), capturing frames across v4.1 client-challenge attestation, create, join, chat, rename, `PrekeyUpdate`, rekey, `1 MiB` + `100 MiB` Drop transfers, removal, reconnect, and termination (`4` `SealedRoomCommit` frames inspected; **`0` leaks** across all `11` canary classes, `postRemovalTransferAborted: true`, `removedMemberVerifiedExclusion: true`).
 
 ---
 
-## 5. Radical Reduction Summary (Final Pass)
+## 4. Machine-Checked ProVerif 2.05 Results (`docs/formal/proverif-output.txt`)
 
-- Removed dead `ClientFrame::Mesh` / `ServerFrame::Mesh` / `seen_mesh_ids` / `relayed_mesh_packets` from `crates/cocoon-relay/src/state.rs`.
-- Switched `crates/cocoon-relay/Cargo.toml` to `cocoon-core = { path = "../cocoon-core", default-features = false }`, stripping `pbkdf2`, `ratchet`, `lora`, `mesh`, and `vault` from the native relay executable (`-5.5 KiB` Win / `-6.2 KiB` Linux).
-- Removed unused `initial_commit_json` / `commit` field from `WasmRoom` creation bundles (`crates/cocoon-wasm/src/lib.rs`).
+- **12/12 Security Queries PROVED `TRUE`** (`0 cannot be proved`):
+  1. `not attacker_p1(msg_epoch2_fs[])`
+  2. `not attacker_p1(msg_pcs_recovered[])`
+  3. `not attacker_p1(room_name_secret[])`
+  4. `not attacker_p1(msg_after_eve_removal[])`
+  5. `not attacker_p1(epoch3_roster_secret[])`
+  6. `not attacker_p1(drop_file_for_bob[])`
+  7. `inj-event(JoinerAcceptedV41(hpk,jpk,rid,inv,th)) ==> inj-event(HostAdmittedV41(hpk,jpk,rid,inv,th))` *(even with leaked invite secret under `!` replication)*
+  8. `event(RecvAuthMsg(spk,th,m)) ==> event(SenderSentMsg(spk,th,m))`
+  9. `event(PeerConfirmedEpochV41(spk,rid,th,rh)) ==> event(SenderEmittedConfirmV41(spk,rid,th,rh))`
+  10. `event(MemberAcceptedTerminate(hpk,rid,pth)) ==> event(HostIssuedTerminate(hpk,rid,pth))`
+  11. `inj-event(ClientVerifiedAttestV41(rpk_1,cnonce,cid,inst)) ==> inj-event(RelaySignedAttestV41(rpk_1,cnonce,cid,inst))` *(under `!` replication)*
+  12. `not event(DowngradeAccepted)`
+- **9/9 Reachability Sanity Checks PROVED `FALSE` (= reachable, non-vacuous)**:
+  `SanityReachedWelcomeV41`, `SanityReachedLeakedInviteWelcome`, `SanityReachedAuthMsg`, `SanityReachedPcsRecovered`, `SanityReachedDropChunk`, `SanityReachedPostRemoval`, `SanityReachedEpochConfirmV41`, `SanityReachedTerminate`, `SanityReachedRelayAttestV41`.
 
 ---
 
-## 6. Cross-Platform & Environment Verification Matrix
+## 5. Remaining Release Gates & Explicit Limitations
 
-| Platform / Browser / Network | Status | Evidence |
-| :--- | :--- | :--- |
-| **Windows x86_64** (`dist-portable/`) | **Verified** | Built (`2.14 MiB`), tested in Unicode/space path (`cocoon portable café verify`), offline ML-DSA-87 sign/verify (`rc=0`), anti-rollback rejection (`rc=2`), rogue-JS rejection (`rc=2`) |
-| **Linux x86_64** (WSL2 Ubuntu) | **Verified** | Built (`1,215.4 KiB` binary), offline ML-DSA-87 sign/verify, anti-rollback & target-mismatch rejection, executed from `/tmp/cocoon linux café test`, `/health` 200 OK, clean `SIGTERM` shutdown |
-| **Chromium Desktop** | **Verified** | Live UI + asset + session-lock + invite + archive + Drop verification |
-| **Real WAN Internet Tunnel (manual)** | **User-verified** | Manually verified live chat across two remote devices via `cloudflared` HTTPS/WSS quick tunnel (`worked perfect`; automated WAN throughput/latency benchmarks were not run against a dedicated VPS) |
-| **macOS `arm64`** | **Not executed locally** | Defined in pinned `.github/workflows/release.yml`; no local macOS host available |
-| **Firefox / Safari / Physical Android & iOS** | **Not executed locally** | Not available on this workstation; viewport emulation is NOT counted as mobile compatibility |
-
----
-
-## 7. Remaining Release Blockers & Limitations
-
-1. **No independent third-party cryptographic audit**: Required before making high-assurance production claims beyond an experimental public release.
-2. **Maintainer offline signing key ceremony pending**: No production private signing key was generated or committed in this environment; the maintainer must run `docs/RELEASE-SIGNING.md` offline before publishing signed release binaries.
-3. **Unverified platforms & browsers**: `macOS arm64` binary execution, Firefox, Safari, physical Android/iOS browsers, and automated WAN multi-device `100 MiB`/`1 GiB` relay benchmarks remain unexecuted locally.
-4. **Documented protocol trade-offs**: Pre-rotation recipient prekey FS window (~250–700 ms until `PrekeyUpdate` + Host rekey completes), per-message `ML-DSA-87` non-repudiation (loss of deniability), and inherent relay/network timing & volume observability.
+1. **RustSec advisory audit (`cargo audit --deny warnings`)**: Executed locally via `cargo-audit 0.23.0` (`0` vulnerabilities, `0` warnings across `145` crates / `1,650` advisories) and pinned at `0.23.0` in `.github/workflows/ci.yml`.
+2. **Maintainer offline signing key ceremony**: No production signing private key was generated or committed in this environment; run `docs/RELEASE-SIGNING.md` offline before publishing signed v4.1.0 release binaries.
+3. **Unverified external environments**: Firefox, Safari, and physical Android/iOS browsers were not executed locally (desktop + `390x844` mobile-viewport Chromium E2E is verified against the loopback relay; viewport emulation is not counted as physical mobile device validation; `macos-14` arm64, `ubuntu-latest`, and `windows-latest` portable builds are built and verified in `.github/workflows/release.yml`).
+4. **Independent external cryptographic audit**: Required before making high-assurance production claims beyond an experimental public release.

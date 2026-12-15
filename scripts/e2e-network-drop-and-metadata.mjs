@@ -93,8 +93,17 @@ const openWs = (label) =>
 
 const aliceWs = await openWs('alice');
 const bobWs = await openWs('bob');
-await aliceWs.next(); // hello
-await bobWs.next(); // hello
+const completeAttest = async (client) => {
+  const firstFrame = await client.next();
+  if (firstFrame.t === 'challenge_ready') {
+    const nonce = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString('base64url');
+    client.send({ t: 'attest_challenge', version: 41, random_128_bit_nonce: nonce, issued_at_ms: Date.now() });
+    return client.next();
+  }
+  return firstFrame;
+};
+await completeAttest(aliceWs); // challenge_ready -> attest_challenge -> hello
+await completeAttest(bobWs); // challenge_ready -> attest_challenge -> hello
 
 const CANARY_ROOM = 'CANARY_ROOM_TOP_SECRET';
 const CANARY_ALICE = 'CANARY_ALICE_DISPLAY';
