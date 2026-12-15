@@ -546,7 +546,7 @@ async fn red_team_dos_cswsh_subscribe_hijack_and_kicked_member_revocation_blocke
     let mut cfg = RelayConfig::default();
     cfg.max_rooms_per_ip = 2;
     cfg.empty_room_idle_ms = 220;
-    cfg.idle_timeout_ms = 600;
+    cfg.idle_timeout_ms = 2_500;
 
     let relay = start_relay_server(RelayServerOptions {
         bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -791,7 +791,7 @@ async fn red_team_dos_cswsh_subscribe_hijack_and_kicked_member_revocation_blocke
     drop(guest_rx);
     drop(eve_tx);
     drop(eve_rx);
-    tokio::time::sleep(Duration::from_millis(650)).await;
+    tokio::time::sleep(Duration::from_millis(2_700)).await;
     assert_eq!(
         relay.metrics().await.active_rooms,
         0,

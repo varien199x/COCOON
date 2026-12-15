@@ -149,7 +149,7 @@ jobs:
                   issued_at_ms: Date.now(),
                 }));
               } else if (stage === 1) {
-                if (f.t !== "hello" || !f.attestation || !f.attestation.signature_b64 || f.attestation.nonce !== sentNonce) {
+                if (f.t !== "hello" || !f.attestation || !f.attestation.signature_b64 || f.attestation.challenge_nonce !== sentNonce || f.nonce !== sentNonce) {
                   console.error("Expected attested hello v41 matching client nonce, got:", f);
                   process.exit(1);
                 }
